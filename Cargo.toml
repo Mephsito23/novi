@@ -5,14 +5,24 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1"
+arboard = { version = "3", default-features = false, features = ["image-data"] }
+base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["now", "serde"] }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
-nix = { version = "0.31", features = ["signal"] }
+crossterm = { version = "0.29", default-features = false, features = ["event-stream", "bracketed-paste"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+ignore = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+nix = { version = "0.31", features = ["signal", "term"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+shlex = "2"
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
+tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
+unicode-segmentation = "1.12"
+unicode-width = "0.2"
 
-[dev-dependencies]
-nix = { version = "0.31", features = ["term"] }
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"

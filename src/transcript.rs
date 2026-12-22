@@ -1,4 +1,7 @@
-use crate::session::{read, write};
+use crate::{
+    context::Size,
+    session::{read, write},
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,6 +38,7 @@ pub struct Transcript {
     history: History,
     saved: Vec<u8>,
     fallback: Option<History>,
+    edit: Option<(Size, Size)>,
 }
 
 impl Transcript {
@@ -44,6 +48,7 @@ impl Transcript {
             history: History::default(),
             saved: Vec::new(),
             fallback: None,
+            edit: None,
         }
     }
 
@@ -55,7 +60,12 @@ impl Transcript {
         if let Some(old) = read(&dir.join("last_good.json"))?
             && old != bytes
         {
-            transcript.fallback = Some(parse(&old).context("invalid last_good.json")?);
+            let saved = parse(&old).context("invalid last_good.json")?;
+            transcript.edit = Some((
+                Size::measure(&saved.items),
+                Size::measure(&transcript.history.items),
+            ));
+            transcript.fallback = Some(saved);
         }
         transcript.saved = bytes;
         Ok(transcript)
@@ -84,6 +94,63 @@ impl Transcript {
         &self.history.items
     }
 
+    // A transcript edit is data, never authorization to open a local file.
+    // Resolve once, confirm the canonical target, then persist an inline snapshot.
+    pub async fn attach_local_images(&mut self) -> Result<()> {
+        let mut targets = vec![];
+        for (i, item) in self.history.items.iter().enumerate() {
+            let Some(parts) = item["content"].as_array() else {
+                continue;
+            };
+            for (j, part) in parts.iter().enumerate() {
+                if part["type"] != "input_image" || part.get("path").is_none() {
+                    continue;
+                }
+                ensure!(
+                    item["role"] == "user" && part["image_url"].is_null(),
+                    "use input_image.path in a user message without image_url"
+                );
+                ensure!(
+                    crate::tui::active(),
+                    "local image paths require terminal confirmation"
+                );
+                ensure!(
+                    targets.len() < 8
+                        && parts.iter().filter(|p| p["type"] == "input_image").count() <= 8,
+                    "too many local images"
+                );
+                let path = Path::new(part["path"].as_str().context("expected an image path")?)
+                    .canonicalize()?;
+                ensure!(
+                    path.starts_with(std::env::current_dir()?) && path.is_file(),
+                    "image must be a project file"
+                );
+                targets.push((i, j, path));
+            }
+        }
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let mut images = vec![];
+        for (i, j, path) in targets {
+            let prompt = format!(
+                "cwd: {:?}\nRead {path:?}, save a snapshot in this session and send it to the model? [y/N]",
+                std::env::current_dir()?
+            );
+            ensure!(
+                crate::tui::confirm(prompt).await?,
+                "image denied; remove the path with /context to continue"
+            );
+            ensure!(path.canonicalize()? == path, "image target changed");
+            images.push((i, j, crate::tui::project_image(&path)?));
+        }
+        self.check_unchanged()?;
+        for (i, j, url) in images {
+            self.history.items[i]["content"][j] = json!({"type":"input_image","image_url":url});
+        }
+        self.save()
+    }
+
     fn save(&mut self) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(&self.history)?;
         let good = self.dir.join("last_good.json");
@@ -103,15 +170,10 @@ impl Transcript {
             let bytes = read(&self.path())?.context("missing transcript.json")?;
             if bytes != self.saved {
                 match parse(&bytes) {
-                    Ok(edited) => {
-                        let old = std::mem::replace(&mut self.history, edited);
-                        self.fallback.get_or_insert(old);
-                    }
+                    Ok(edited) => self.apply_edit(edited),
                     Err(_) => {
-                        let mut backup = NamedTempFile::new_in(&self.dir)?;
-                        backup.write_all(&bytes)?;
-                        let (_, path) = backup.keep()?;
-                        eprintln!("invalid transcript edit saved to {}", path.display());
+                        let path = self.backup_invalid(&bytes)?;
+                        crate::tui::line!("invalid transcript edit saved to {}", path.display());
                         self.history.items.push(message("developer", "[harness] Invalid transcript.json edit ignored. Expected an object with an items array of objects."));
                     }
                 }
@@ -121,6 +183,82 @@ impl Transcript {
             old.items.extend_from_slice(&tail);
         }
         self.history.items.extend(tail);
+        self.save()
+    }
+
+    fn apply_edit(&mut self, edited: History) {
+        // Measure the replaced history before appending any new tool results.
+        self.edit = Some((
+            Size::measure(&self.history.items),
+            Size::measure(&edited.items),
+        ));
+        let old = std::mem::replace(&mut self.history, edited);
+        self.fallback.get_or_insert(old);
+    }
+
+    pub fn take_edit_estimate(&mut self, previous: Option<u64>) -> Option<u64> {
+        let (before, after) = self.edit.take()?;
+        Some(before.estimate(previous.filter(|&n| n > 0)?, &after))
+    }
+
+    fn backup_invalid(&self, bytes: &[u8]) -> Result<PathBuf> {
+        let mut backup = NamedTempFile::new_in(&self.dir)?;
+        backup.write_all(bytes)?;
+        Ok(backup.keep()?.1)
+    }
+
+    // Reload immediately for the meter. A valid edit stays byte-for-byte intact
+    // until the next append and remains provisional until accepted by the API.
+    pub fn refresh(&mut self) -> Result<bool> {
+        let path = self.path();
+        let bytes = read(&path)?.context("missing transcript.json")?;
+        if bytes == self.saved {
+            return Ok(false);
+        }
+        let edited = match parse(&bytes) {
+            Ok(edited) => edited,
+            Err(error) => {
+                let backup = self.backup_invalid(&bytes)?;
+                ensure!(
+                    read(&path)?.as_ref() == Some(&bytes),
+                    "transcript changed again; kept the new edit"
+                );
+                write(&path, &self.saved)?;
+                return Err(error.context(format!(
+                    "Invalid context ignored. Edit saved to {}",
+                    backup.display()
+                )));
+            }
+        };
+        self.apply_edit(edited);
+        self.saved = bytes;
+        Ok(true)
+    }
+
+    pub fn check_unchanged(&self) -> Result<()> {
+        ensure!(
+            read(&self.path())?.as_deref() == Some(self.saved.as_slice()),
+            "transcript changed during compaction; kept the edit, resume to continue"
+        );
+        Ok(())
+    }
+
+    pub fn archive(&self) -> Result<PathBuf> {
+        self.check_unchanged()?;
+        let mut file = tempfile::Builder::new()
+            .prefix("compaction-")
+            .suffix(".json")
+            .tempfile_in(&self.dir)?;
+        file.write_all(&self.saved)?;
+        Ok(file.keep()?.1)
+    }
+
+    // Delay replacing both the editable transcript and its fallback until the
+    // service accepts the compacted input. A failed request needs no rollback.
+    pub fn accept_compaction(&mut self, items: Vec<Value>) -> Result<()> {
+        self.check_unchanged()?;
+        self.history.items = items;
+        self.accepted();
         self.save()
     }
 

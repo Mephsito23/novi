@@ -1,10 +1,21 @@
+mod account;
+mod acp;
 mod agent;
 mod bash;
 mod cli;
+mod compaction;
 mod config;
+mod context;
+mod extensions;
+mod markdown;
 mod model;
+mod project;
 mod session;
+mod style;
+mod trace;
 mod transcript;
+mod tui;
+mod ui;
 
 use anyhow::Result;
 use std::{
@@ -29,15 +40,30 @@ async fn read_input(all: bool) -> Result<String> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    tokio::select! {
+    // Drop the active editor or spinner before printing the interruption notice.
+    let result = tokio::select! {
         biased;
-        _ = tokio::signal::ctrl_c() => {
-            eprintln!("novi: interrupted. Earlier commands may have changed files. Check the working tree.");
+        _ = tokio::signal::ctrl_c() => None,
+        result = cli::run() => Some(result),
+    };
+    match result {
+        None => {
+            eprintln!(
+                "novi: interrupted. Earlier commands may have changed files. Check the working tree."
+            );
             ExitCode::from(130)
         }
-        result = cli::run() => match result {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => { eprintln!("novi: {e:#}"); ExitCode::FAILURE }
+        Some(Ok(())) => ExitCode::SUCCESS,
+        Some(Err(e))
+            if e.downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::Interrupted) =>
+        {
+            eprintln!("novi: interrupted");
+            ExitCode::from(130)
+        }
+        Some(Err(e)) => {
+            eprintln!("novi: {}", style::clean(&format!("{e:#}")));
+            ExitCode::FAILURE
         }
     }
 }

@@ -24,29 +24,38 @@ pub struct Info {
     pub updated_at: DateTime<Utc>,
     pub turns: u64,
     pub input_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_context_tokens: Option<u64>,
     pub cached_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd: Option<f64>,
     pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_usage: Option<crate::compaction::Usage>,
 }
 
-fn root(trash: bool) -> Result<PathBuf> {
-    let home = PathBuf::from(env::var_os("HOME").context("HOME is required")?).canonicalize()?;
-    let mut path = home;
-    for part in [".novi", if trash { "trash" } else { "sessions" }] {
-        path.push(part);
-        if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&path)
-            && e.kind() != ErrorKind::AlreadyExists
-        {
-            return Err(e.into());
-        }
-        ensure!(
-            path.symlink_metadata()?.is_dir(),
-            "expected a real directory: {}",
-            path.display()
-        );
+fn directory(path: PathBuf) -> Result<PathBuf> {
+    if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&path)
+        && e.kind() != ErrorKind::AlreadyExists
+    {
+        return Err(e.into());
     }
+    ensure!(
+        path.symlink_metadata()?.is_dir(),
+        "expected a real directory: {}",
+        path.display()
+    );
     Ok(path)
+}
+pub fn home() -> Result<PathBuf> {
+    directory(
+        PathBuf::from(env::var_os("HOME").context("HOME is required")?)
+            .canonicalize()?
+            .join(".novi"),
+    )
+}
+fn root(trash: bool) -> Result<PathBuf> {
+    directory(home()?.join(if trash { "trash" } else { "sessions" }))
 }
 
 pub fn read(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -83,7 +92,10 @@ fn title(text: &str) -> String {
 }
 
 fn text(item: &Value) -> String {
-    let content = &item["content"];
+    content_text(&item["content"])
+}
+
+pub fn content_text(content: &Value) -> String {
     if let Some(s) = content.as_str() {
         return s.to_owned();
     }
@@ -107,10 +119,12 @@ impl Info {
             updated_at: now,
             turns: 0,
             input_tokens: 0,
+            last_context_tokens: None,
             cached_tokens: 0,
             output_tokens: 0,
             cost_usd: Some(0.),
             parent: None,
+            compaction_usage: None,
         })
     }
 
@@ -181,7 +195,7 @@ pub fn list(all: bool, trash: bool) -> Result<Vec<Info>> {
         match Info::load(&path) {
             Ok(info) if all || info.cwd.as_ref() == Some(&cwd) => rows.push(info),
             Ok(_) => (),
-            Err(err) => eprintln!("skipping {}: {err:#}", path.display()),
+            Err(err) => crate::tui::line!("skipping {}: {err:#}", path.display()),
         }
     }
     rows.sort_by_key(|i| std::cmp::Reverse(i.updated_at));
@@ -270,6 +284,10 @@ impl Session {
     }
 
     pub fn trash(&self) -> Result<()> {
+        write(
+            &self.transcript.dir.join("trashed_at"),
+            Utc::now().to_rfc3339().as_bytes(),
+        )?;
         move_dir(&self.transcript.dir, &root(true)?.join(&self.info.id))
     }
 
@@ -357,12 +375,12 @@ impl Session {
                 }
             }
             self.append(items)?;
-            eprintln!("novi: recovered interrupted tools without running them again");
+            crate::tui::line!("novi: recovered interrupted tools without running them again");
         }
         self.finish_tools()
     }
 
-    pub fn start(&mut self, task: &str, model: &str) -> Result<()> {
+    pub fn start(&mut self, task: &str, model: &str, draft: &crate::tui::Draft) -> Result<()> {
         self.check_cwd()?;
         self.info.cwd = Some(env::current_dir()?);
         if self.info.title.is_empty() {
@@ -370,9 +388,17 @@ impl Session {
         }
         if !self.info.model.is_empty() && self.info.model != model {
             self.transcript.drop_reasoning();
+            self.info.last_context_tokens = None;
         }
         self.info.model = model.to_owned();
-        self.append(vec![message("user", task)])
+        let mut item = message("user", task);
+        let parts = item["content"]
+            .as_array_mut()
+            .context("invalid user message")?;
+        for url in draft.images() {
+            parts.push(json!({"type":"input_image","image_url":url}));
+        }
+        self.append(vec![item])
     }
 
     pub fn append(&mut self, items: Vec<Value>) -> Result<()> {
@@ -397,7 +423,7 @@ impl Session {
         self.save_info()
     }
 
-    fn visit_history(&self, mut visit: impl FnMut(&Value)) -> Result<()> {
+    pub fn visit_history(&self, mut visit: impl FnMut(&Value)) -> Result<()> {
         let path = self.transcript.dir.join("history.jsonl");
         let file = OpenOptions::new()
             .read(true)
@@ -431,24 +457,6 @@ impl Session {
         self.visit_history(&mut collect)?;
         self.transcript.items().iter().for_each(collect);
         Ok(seen)
-    }
-
-    pub fn preview(&self) {
-        eprintln!("{}", self.info.label());
-        if let Some(last) = self
-            .transcript
-            .items()
-            .iter()
-            .rev()
-            .find(|it| it["role"] == "assistant")
-        {
-            let excerpt: String = text(last)
-                .chars()
-                .filter(|c| !c.is_control() || *c == '\n')
-                .take(500)
-                .collect();
-            eprintln!("novi: {excerpt}");
-        }
     }
 
     pub fn markdown(&self) -> Result<String> {
@@ -486,4 +494,124 @@ fn render(out: &mut String, item: &Value) {
     } else if let Some(output) = item["output"].as_str() {
         out.push_str(&format!("````text\n{output}\n````\n\n"));
     }
+}
+
+// Read only the current project's journal, not the editable model context.
+pub fn input_history() -> Result<Vec<String>> {
+    let mut history = Vec::new();
+    for row in list(false, false)?.into_iter().take(100) {
+        let path = root(false)?.join(row.id).join("history.jsonl");
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(path)
+        else {
+            continue;
+        };
+        if !file.metadata()?.is_file() {
+            continue;
+        }
+        let mut batch = vec![];
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
+            if line.len() <= 128000
+                && let Ok(item) = serde_json::from_str::<Value>(&line)
+                && item["role"] == "user"
+                && !item["content"]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().any(|p| p["type"] == "input_image"))
+            {
+                let s = crate::style::clean(&text(&item));
+                // Recalling a message must not turn it into a local command.
+                if !s.is_empty()
+                    && s.len() <= 65536
+                    && !s.trim_start().starts_with(['!', '/'])
+                    && !s.starts_with("I ran this command myself:")
+                {
+                    batch.push(s);
+                }
+            }
+        }
+        for s in batch.into_iter().rev() {
+            if !history.contains(&s) {
+                history.push(s);
+                if history.len() == 300 {
+                    break;
+                }
+            }
+        }
+        if history.len() == 300 {
+            break;
+        }
+    }
+    history.reverse();
+    Ok(history)
+}
+
+/// Only purge explicitly trashed sessions with a known trash time. Directory
+/// mtimes alone are unsafe: renaming an old session doesn't reset its mtime.
+pub fn gc(days: u32, apply: bool) -> Result<()> {
+    let min_age = std::time::Duration::from_secs(u64::from(days) * 86400);
+    let old = |path: &Path| -> bool {
+        path.symlink_metadata().is_ok_and(|m| {
+            m.is_file()
+                && m.modified()
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age >= min_age)
+        })
+    };
+    let mut count = 0;
+    for trash in [false, true] {
+        for dir in dirs(trash)? {
+            let Ok(_guard) = lock(&dir) else { continue };
+            if !dir.symlink_metadata()?.is_dir() {
+                continue;
+            }
+            let Ok(info) = Info::load(&dir) else { continue };
+            if trash {
+                if !old(&dir.join("trashed_at")) {
+                    continue;
+                }
+                println!("trash/{}", info.id);
+                count += 1;
+                if apply {
+                    fs::remove_dir_all(&dir)?;
+                    let trace = home()?.join(format!("trace-{}.jsonl", info.id));
+                    if trace.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                        fs::remove_file(trace)?;
+                    }
+                }
+            } else {
+                for entry in fs::read_dir(&dir)? {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if name.starts_with("output-") && name.ends_with(".txt") && old(&entry.path()) {
+                        println!("sessions/{}/{}", info.id, crate::style::single(&name));
+                        count += 1;
+                        if apply {
+                            fs::remove_file(entry.path())?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let cache = home()?.join("models.json");
+    if old(&cache) {
+        count += 1;
+        println!("models.json");
+        if apply {
+            fs::remove_file(cache)?;
+        }
+    }
+    println!(
+        "{} · {count} entries",
+        if apply {
+            "Removed"
+        } else {
+            "Dry run · use --apply to permanently delete"
+        }
+    );
+    Ok(())
 }

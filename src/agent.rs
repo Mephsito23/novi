@@ -1,10 +1,22 @@
-use crate::{bash, config::Config, model::Model, session::Session, transcript::message};
+use crate::{
+    bash, compaction,
+    config::{Config, model_label},
+    model::{ApiError, Model},
+    session::Session,
+    style::Ui,
+    transcript::message,
+    ui::{Footer, Preview},
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{collections::HashSet, time::Instant};
 
 pub struct Agent {
-    model: Model,
+    pub model: Model,
+    warned: bool,
+    started_hooks: bool,
+    pub ui: Ui,
+    context_estimate: Option<u64>,
     pub session: Session,
     yes: bool,
     terminal: bool,
@@ -20,82 +32,357 @@ impl Agent {
         yes: bool,
         terminal: bool,
         max_turns: usize,
+        ui: Ui,
+        context: &str,
     ) -> Result<Self> {
         session.check_cwd()?;
         session.recover()?;
         let transcript = &session.transcript;
         let seen = session.seen_calls()?;
-        let model = Model::new(
+        let mut model = Model::new(
             config,
             transcript
                 .path()
                 .to_str()
                 .context("session path isn't UTF-8")?,
         )?;
-        eprintln!(
-            "model: {} | session: {}",
-            model.config.model,
-            transcript.path().display()
-        );
-        Ok(Self {
+        model.instructions += &model.redact(context.into());
+        if ui.live {
+            ui.notice(&format!(
+                "{} · session {}",
+                model.config.model, session.info.id
+            ));
+        } else {
+            crate::tui::line!(
+                "model: {} | session: {}",
+                crate::style::single(&model.config.model),
+                transcript.path().display()
+            );
+        }
+        if session.info.model != model.config.model {
+            session.info.last_context_tokens = None;
+        }
+        let mut agent = Self {
             model,
+            warned: false,
+            started_hooks: false,
+            ui,
+            context_estimate: None,
             session,
             yes,
             terminal,
             max_turns,
             start: Instant::now(),
             seen,
-        })
+        };
+        agent.estimate_context();
+        Ok(agent)
     }
 
-    pub async fn submit(&mut self, task: &str) -> Result<String> {
+    pub fn switch_model(&mut self, model: &str) -> Result<()> {
+        self.model.config.select(model)?;
+        if self.session.info.model != model {
+            self.session.info.last_context_tokens = None;
+            self.context_estimate = None;
+            self.warned = false;
+        }
+        Ok(())
+    }
+    pub fn keep_interrupted(&mut self) -> Result<()> {
+        let partial = crate::tui::interrupted();
+        if partial.trim().is_empty() {
+            return Ok(());
+        }
+        let partial = self.model.redact(partial);
+        self.session.append(vec![json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":format!("{partial}\n[interrupted]")} ]})])
+    }
+    pub async fn shell(&mut self, cmd: &str) -> Result<()> {
+        let out = self
+            .ui
+            .activity("Running Bash")
+            .wait(bash::execute(
+                cmd,
+                Some(&self.session.transcript.dir),
+                120,
+                self.model.config.key.as_deref(),
+            ))
+            .await?;
+        let cmd = self.model.redact(cmd.to_owned());
+        let out = self.model.redact(out);
+        if self.ui.live {
+            self.ui.result(&out);
+        } else {
+            crate::tui::line!("{}", crate::style::clean(&bash::for_model(out.clone())));
+        }
+        self.session.start(
+            &format!(
+                "I ran this command myself:\n$ {cmd}\n{}",
+                bash::for_model(out)
+            ),
+            &self.model.config.model,
+            &Default::default(),
+        )?;
+        self.ui
+            .notice("The model will see the output with your next message");
+        Ok(())
+    }
+    pub fn estimate_context(&mut self) {
+        let base = self
+            .context_estimate
+            .filter(|&n| n > 0)
+            .or(self.session.info.last_context_tokens);
+        if let Some(estimate) = self.session.transcript.take_edit_estimate(base)
+            && self.model.config.context_window.is_some()
+        {
+            if let Some(before) = base
+                && let Some(w) = self.model.config.context_window
+                && self.ui.live
+            {
+                self.ui.notice(&format!(
+                    "Context {before} → ≈{estimate} ({:+} tokens · {:.1}% → {:.1}%)",
+                    estimate as i128 - before as i128,
+                    100. * before as f64 / w as f64,
+                    100. * estimate as f64 / w as f64
+                ));
+            }
+            self.context_estimate = Some(estimate);
+            crate::tui::usage(self.footer());
+        }
+    }
+
+    pub fn footer(&self) -> Footer {
+        let cfg = &self.model.config;
+        Footer {
+            model: model_label(&cfg.model, cfg.reasoning_effort.as_deref()),
+            context: self
+                .context_estimate
+                .or(self.session.info.last_context_tokens),
+            estimated: self.context_estimate.is_some(),
+            bar: cfg.context_bar,
+            window: cfg.context_window,
+            cost: self.session.info.cost_usd,
+        }
+    }
+
+    pub async fn submit(&mut self, task: &str, draft: &crate::tui::Draft) -> Result<()> {
+        if !self.started_hooks {
+            self.started_hooks = true;
+            let payload = json!({
+                "event": "on_session_start", "session": self.session.info.id,
+                "cwd": std::env::current_dir()?
+            });
+            crate::extensions::notify(&self.model.config.hooks.on_session_start, payload).await;
+        }
+        crate::cli::emit(
+            json!({"type":"start","session":self.session.info.id,"model":self.model.config.model}),
+        )?;
+        let result = self.turn(task, draft).await;
+        crate::extensions::notify(
+            &self.model.config.hooks.post_turn,
+            json!({"event":"post_turn","session":self.session.info.id,"ok":result.is_ok()}),
+        )
+        .await;
+        result
+    }
+    async fn turn(&mut self, task: &str, draft: &crate::tui::Draft) -> Result<()> {
         self.session.start(
             &self.model.redact(task.to_owned()),
             &self.model.config.model,
+            draft,
         )?;
+        let started = Instant::now();
         let mut empty = 0;
-        for _ in 0..self.max_turns {
-            self.session.info.turns += 1;
-            let response = match self.model.call(self.session.transcript.items()).await {
+        let mut remaining = self.max_turns;
+        let mut forced = None;
+        let mut retries = 0;
+        while remaining > 0 {
+            // The next model step, never an unfinished tool batch, receives follow-ups.
+            if forced.is_none() && remaining < self.max_turns {
+                for line in crate::tui::queued() {
+                    self.ui.user(&line.text);
+                    let expanded = line.expanded();
+                    let task = crate::cli::literal_task(expanded.trim());
+                    self.session.start(
+                        &self.model.redact(task.to_owned()),
+                        &self.model.config.model,
+                        &line,
+                    )?;
+                }
+            }
+            self.session.transcript.attach_local_images().await?;
+            self.estimate_context();
+            let budget_before_compaction = remaining;
+            let compacted = match forced.take() {
+                Some(items) => Some(items),
+                None => self.compact(false, &mut remaining).await?,
+            };
+            let summary_requested = remaining < budget_before_compaction;
+            let mut preview = Preview::new(self.ui, self.model.config.stream);
+            self.session.info.turns = self.session.info.turns.saturating_add(1);
+            remaining -= 1;
+            let input = compacted
+                .as_deref()
+                .unwrap_or_else(|| self.session.transcript.items());
+            let activity = self.ui.activity("Thinking");
+            let request = self.model.call(input, |delta| {
+                activity.stop();
+                if crate::cli::events() {
+                    crate::cli::emit(
+                        json!({"type":"text","delta":self.model.redact(delta.to_owned())}),
+                    )?;
+                } else {
+                    preview.show(delta)?;
+                }
+                Ok(())
+            });
+            let response = match activity.wait(request).await {
                 Ok(response) => response,
                 Err(e) => {
-                    let status = e.downcast_ref::<reqwest::Error>().and_then(|e| e.status());
-                    if matches!(status.map(|s| s.as_u16()), Some(400 | 422))
-                        && self.session.transcript.revert()?
-                    {
-                        eprintln!("novi: rejected transcript edit; restored previous context");
+                    preview.close_line();
+                    if compacted.is_some() {
+                        return Err(
+                            e.context("compacted request failed; original context retained")
+                        );
+                    }
+                    // Retry only pre-connect failures or explicit HTTP rejections. Never replay a broken stream.
+                    let transient = e.downcast_ref::<ApiError>().is_some_and(|api| {
+                        !api.overflow && matches!(api.status, Some(429 | 502 | 503 | 504))
+                    }) || e
+                        .downcast_ref::<reqwest::Error>()
+                        .is_some_and(|err| err.is_connect() && !err.is_timeout());
+                    if transient && retries < 2 && remaining > 0 {
+                        let wait = 1 << retries;
+                        retries += 1;
+                        for left in (1..=wait).rev() {
+                            self.ui
+                                .notice(&format!("Network error · retry {retries}/2 in {left}s"));
+                            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        }
+                        continue;
+                    }
+                    let Some(api) = e.downcast_ref::<ApiError>() else {
+                        return Err(e);
+                    };
+                    if api.overflow {
+                        // Never pay twice for a summary of the same input.
+                        if !summary_requested {
+                            forced = self.compact(true, &mut remaining).await?;
+                            if forced.is_some() {
+                                continue;
+                            }
+                        }
+                        return Err(e.context("context too large; unable to compact further"));
+                    }
+                    if matches!(api.status, Some(400 | 422)) && self.session.transcript.revert()? {
+                        self.context_estimate = None;
+                        crate::tui::usage(self.footer());
+                        crate::tui::line!(
+                            "novi: rejected transcript edit; restored previous context"
+                        );
                         continue;
                     }
                     return Err(e);
                 }
             };
-            self.session.transcript.accepted();
+            crate::tui::committed();
+            retries = 0;
+            let used = input_tokens(&response.usage);
+            crate::cli::emit(
+                json!({"type":"usage","input_tokens":used,"output_tokens":response.usage["output_tokens"].as_u64()}),
+            )?;
+            let high = self
+                .model
+                .config
+                .context_window
+                .is_some_and(|w| used as f64 / w as f64 >= 0.85);
+            if high && !self.warned {
+                self.ui
+                    .notice("Context ≥85% · /context to edit or /new to start fresh");
+            }
+            self.warned = high;
+            self.session.info.compaction_usage = self.model.config.compaction.enabled.then(|| {
+                compaction::Usage::new(
+                    &self.model.config.model,
+                    &self.model.instructions,
+                    input,
+                    used,
+                )
+            });
+            self.session.info.last_context_tokens = Some(used);
+            self.context_estimate = None;
+            let steered = response.steered;
+            for usage in &response.prior_usage {
+                self.account(usage);
+            }
             let status = self.account(&response.usage);
+            crate::tui::usage(self.footer());
             self.session.save_info()?;
             let mut turn = response.digest(&mut self.seen)?;
+            if let Some(items) = compacted {
+                self.session.transcript.accept_compaction(items)?;
+            } else {
+                self.session.transcript.accepted();
+            }
             let done = turn.calls.is_empty() && !turn.incomplete;
             if done && turn.reply.trim().is_empty() {
+                if steered > 0 {
+                    self.session.append(turn.items)?;
+                    crate::tui::consume_steered(steered);
+                }
                 empty += 1;
                 ensure!(empty < 3, "model returned 3 empty responses");
                 continue;
             }
             empty = 0;
-            if !done && !turn.reply.is_empty() {
-                eprintln!("{}", turn.reply);
+            if !done {
+                preview.finish(&turn.reply, false)?;
             }
             let tools = !turn.calls.is_empty();
             if tools {
                 self.session.checkpoint(&turn.items)?;
+                crate::tui::consume_steered(steered);
             }
             for index in turn.calls {
                 let call = &turn.items[index];
-                let output =
-                    bash::invoke(call, &self.session.transcript.dir, self.yes, self.terminal)
-                        .await?;
+                crate::cli::emit(
+                    json!({"type":"tool_request","call_id":call["call_id"],"name":call["name"]}),
+                )?;
+                let output = bash::invoke(
+                    call,
+                    &self.session.transcript.dir,
+                    self.yes,
+                    self.terminal,
+                    self.ui,
+                    &self.model.config,
+                )
+                .await?;
+                let output = bash::for_model(self.model.redact(output));
+                if crate::tui::active() {
+                    let args = serde_json::from_str::<Value>(
+                        call["arguments"].as_str().unwrap_or_default(),
+                    )
+                    .unwrap_or_default();
+                    crate::tui::tool(
+                        &self.model.redact(
+                            args["command"]
+                                .as_str()
+                                .unwrap_or("[invalid tool]")
+                                .to_owned(),
+                        ),
+                        &output,
+                    );
+                } else {
+                    self.ui.result(&output);
+                }
+                if crate::cli::events() {
+                    crate::cli::emit(
+                        json!({"type":"tool_result","call_id":call["call_id"],"output":output}),
+                    )?;
+                }
                 turn.items.push(json!({
                     "type": "function_call_output",
                     "call_id": call["call_id"],
-                    "output": self.model.redact(output)
+                    "output": output
                 }));
                 self.session.checkpoint(&turn.items)?;
             }
@@ -107,28 +394,155 @@ impl Agent {
             }
             turn.items.push(message("developer", &status));
             self.session.append(turn.items)?;
+            if !tools {
+                crate::tui::consume_steered(steered);
+            }
+            self.estimate_context();
             if tools {
                 self.session.finish_tools()?;
             }
-            eprintln!("{status}");
             if done {
-                return Ok(turn.reply);
+                if crate::cli::events() {
+                    crate::cli::emit(
+                        json!({"type":"result","status":"ok","summary":self.model.redact(turn.reply)}),
+                    )?;
+                } else {
+                    preview.finish(&turn.reply, true)?;
+                }
+            }
+            if self.ui.live {
+                if done {
+                    self.ui.receipt(
+                        &self.session.info,
+                        started.elapsed(),
+                        self.session.info.last_context_tokens,
+                    );
+                }
+            } else {
+                crate::tui::line!("{status}");
+            }
+            if done {
+                return Ok(());
             }
         }
         bail!("max_turns={} reached", self.max_turns)
     }
 
+    async fn compact(&mut self, force: bool, remaining: &mut usize) -> Result<Option<Vec<Value>>> {
+        let cfg = &self.model.config;
+        let policy = &cfg.compaction;
+        if !force && policy.limit.is_none() {
+            return Ok(None);
+        }
+        let items = self.session.transcript.items();
+        let before = compaction::context_tokens(
+            &cfg.model,
+            &self.model.instructions,
+            items,
+            self.session
+                .info
+                .compaction_usage
+                .as_ref()
+                .filter(|_| policy.enabled),
+        );
+        if !force && policy.limit.is_some_and(|limit| before <= limit) {
+            return Ok(None);
+        }
+        let Some(plan) = compaction::prepare(items, policy.keep) else {
+            return Ok(None);
+        };
+        // Reserve one request for the actual task. Do not buy half a split summary.
+        if plan.prompts.len() >= *remaining
+            || plan.prompts.iter().any(|p| p.cap(cfg.context_window) < 256)
+        {
+            crate::tui::line!("novi: skipping compaction; insufficient request or context budget");
+            return Ok(None);
+        }
+        let reason = if force {
+            "overflow"
+        } else if policy.enabled {
+            "threshold"
+        } else {
+            "window edge"
+        };
+        self.ui.notice(&format!(
+            "novi: compacting context ({reason}, ~{before} tokens)"
+        ));
+        let mut parts = Vec::new();
+        for prompt in plan.prompts {
+            let cap = prompt.cap(self.model.config.context_window);
+            *remaining -= 1;
+            let result = self
+                .ui
+                .activity("Compacting context")
+                .wait(self.model.summarize(prompt.input, cap))
+                .await;
+            if let Ok(response) = &result {
+                self.account(&response.usage);
+                self.session.save_info()?;
+            }
+            self.session.transcript.check_unchanged()?;
+            let summary = result.and_then(|response| response.digest(&mut HashSet::new()));
+            let turn = match summary {
+                Ok(turn) => turn,
+                Err(error) => {
+                    crate::tui::line!(
+                        "novi: compaction failed, kept original context ({})",
+                        crate::style::clean(&self.model.redact(error.to_string()))
+                    );
+                    return Ok(None);
+                }
+            };
+            if turn.incomplete || !turn.calls.is_empty() || turn.reply.trim().is_empty() {
+                crate::tui::line!("novi: invalid summary; kept original context");
+                return Ok(None);
+            }
+            let label = if prompt.split {
+                "## Current Task (Early Messages)\n"
+            } else {
+                ""
+            };
+            parts.push(format!("{label}{}", turn.reply.trim()));
+        }
+        let Some(replacement) =
+            compaction::replace(self.session.transcript.items(), plan.cut, parts)
+        else {
+            crate::tui::line!("novi: summary would not reduce the context; kept original context");
+            return Ok(None);
+        };
+        let archive = self.session.transcript.archive()?;
+        let after = compaction::context_tokens(
+            &self.model.config.model,
+            &self.model.instructions,
+            &replacement,
+            None,
+        );
+        self.ui.notice(&format!(
+            "novi: compacted context to ~{after} tokens; original archived at {}",
+            archive.display()
+        ));
+        Ok(Some(replacement))
+    }
+
     fn account(&mut self, usage: &Value) -> String {
         let info = &mut self.session.info;
-        let context = usage["input_tokens"].as_u64().unwrap_or_default();
-        info.input_tokens += context;
-        info.cached_tokens += usage["input_tokens_details"]["cached_tokens"]
-            .as_u64()
-            .unwrap_or_default();
-        info.output_tokens += usage["output_tokens"].as_u64().unwrap_or_default();
+        let context = input_tokens(usage);
+        info.input_tokens = info.input_tokens.saturating_add(context);
+        info.cached_tokens = info.cached_tokens.saturating_add(
+            usage["input_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .unwrap_or_default(),
+        );
+        info.output_tokens = info
+            .output_tokens
+            .saturating_add(usage["output_tokens"].as_u64().unwrap_or_default());
         info.cost_usd = info
             .cost_usd
-            .zip(usage["cost_usd"].as_f64())
+            .zip(
+                usage["cost_usd"]
+                    .as_f64()
+                    .or_else(|| self.model.config.metadata.cost(usage)),
+            )
             .map(|(a, b)| a + b);
         let cost = info
             .cost_usd
@@ -149,4 +563,12 @@ impl Agent {
             self.start.elapsed().as_secs_f64() / 60.
         )
     }
+}
+
+fn input_tokens(usage: &Value) -> u64 {
+    let input = &usage["input_tokens"];
+    input
+        .as_u64()
+        .or_else(|| input.as_str()?.trim().parse().ok())
+        .unwrap_or_default()
 }

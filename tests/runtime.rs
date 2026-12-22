@@ -1,4 +1,4 @@
-//! FreeHand tests/test_runtime.py scenarios for novi's non-streaming Responses loop.
+//! FreeHand tests/test_runtime.py scenarios for novi's Responses loop.
 //! Only HTTP replies are scripted. The CLI, PTY, Bash, and session files are real.
 mod common;
 
@@ -401,4 +401,242 @@ async fn invalid_settings_fail_before_creating_a_session() {
         assert!(!error.contains("do-not-log-this"));
         assert!(!dir.path().join(".novi/sessions").exists());
     }
+}
+
+#[tokio::test]
+async fn trust_gates_layered_context_templates_and_skills() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path();
+    let repo = home.join("project");
+    let cwd = repo.join("sub");
+    for d in [".git", ".novi/commands", ".agents/skills/tester", "sub"] {
+        fs::create_dir_all(repo.join(d)).unwrap();
+    }
+    fs::create_dir(home.join(".novi")).unwrap();
+    fs::write(home.join(".novi/AGENTS.md"), "always-global").unwrap();
+    fs::write(repo.join("AGENTS.md"), "repo-rule").unwrap();
+    fs::write(repo.join("CLAUDE.md"), "wrong-fallback").unwrap();
+    fs::write(cwd.join("CLAUDE.md"), "inner-rule").unwrap();
+    fs::write(
+        repo.join(".novi/commands/explain.md"),
+        "---\ndescription: demo\n---\nexplain $ARGUMENTS",
+    )
+    .unwrap();
+    fs::write(
+        repo.join(".agents/skills/tester/SKILL.md"),
+        "---\nname: tester\ndescription: run tests\n---\nread-on-demand",
+    )
+    .unwrap();
+    for (args, expected) in [
+        (vec!["--yes", "/explain main"], "/explain main"),
+        (vec!["--trust-project", "/explain main"], "explain main"),
+        (vec!["--trust-project", "use /tester now"], "read-on-demand"),
+    ] {
+        let (out, req) = run_with(&cwd, &args, vec![complete(vec![text("ok")])], |cmd| {
+            cmd.env("HOME", home);
+        })
+        .await;
+        assert!(out.status.success());
+        let prompt = req[0]["instructions"].as_str().unwrap();
+        assert!(prompt.contains("always-global"));
+        assert!(!prompt.contains("wrong-fallback") && !prompt.contains("read-on-demand"));
+        for note in ["repo-rule", "inner-rule", "run tests"] {
+            assert_eq!(prompt.contains(note), args[0] == "--trust-project");
+        }
+        assert!(
+            req[0]["input"][0]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(expected)
+        );
+    }
+}
+#[tokio::test]
+async fn hook_blocks_execution_even_with_yes() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    write_config(
+        dir,
+        json!({"hooks":{"pre_bash":["exit 1"],"post_turn":["cat > receipt"]}}),
+    );
+    let (out, req) = run(
+        dir,
+        &["--yes", "go"],
+        vec![
+            complete(vec![call("a", "touch forbidden")]),
+            complete(vec![text("blocked")]),
+        ],
+    )
+    .await;
+    assert!(out.status.success());
+    assert!(!dir.join("forbidden").exists());
+    assert!(req[1]["input"].to_string().contains("pre_bash rejected"));
+    assert!(
+        fs::read_to_string(dir.join("receipt"))
+            .unwrap()
+            .contains("post_turn")
+    );
+}
+#[test]
+fn mcp_initializes_then_calls_once() {
+    let dir = tempdir().unwrap();
+    let script = r#"read init; echo "$init" > handshake
+ echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}'
+ read ready; echo "$ready" >> handshake; read call; echo "$call" >> handshake
+ echo '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"mock answer"}]}}'"#;
+    write_config(
+        dir.path(),
+        json!({"mcp_servers":{"mock":{"command":"/bin/sh","args":["-c",script]}}}),
+    );
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_novi"))
+        .args(["mcp", "call", "mock", "demo", r#"{"n":4}"#])
+        .env_clear()
+        .env("HOME", dir.path())
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("mock answer"));
+    let log = fs::read_to_string(dir.path().join("handshake")).unwrap();
+    assert!(
+        log.contains("notifications/initialized")
+            && log.contains("tools/call")
+            && log.contains("\"n\":4")
+    );
+    assert_eq!(log.lines().count(), 3);
+}
+
+#[tokio::test]
+async fn http_retry_is_bounded_and_does_not_replay_tools() {
+    use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
+    let home = tempdir().unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_novi"))
+        .args(["--yes", "run"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env(
+            "OPENAI_BASE_URL",
+            format!("http://{}/v1", server.local_addr().unwrap()),
+        )
+        .current_dir(home.path())
+        .kill_on_drop(true)
+        .output();
+    let respond = async {
+        let mut requests = vec![];
+        for i in 0..4 {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let req = common::read_request(&mut socket, None).await;
+            requests.push(req);
+            let (status, body) = if i == 0 {
+                ("200 OK", complete(vec![call("once", "echo once >> log")]))
+            } else {
+                ("502 Bad Gateway", json!({"error":{"message":"retryable"}}))
+            };
+            let body = body.to_string();
+            socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+        }
+        requests
+    };
+    let (out, requests) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        tokio::join!(child, respond)
+    })
+    .await
+    .unwrap();
+    let out = out.unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("retry 2/2"));
+    assert_eq!(requests[1], requests[2]);
+    assert_eq!(requests[2], requests[3]);
+    assert_eq!(
+        fs::read_to_string(home.path().join("log")).unwrap(),
+        "once\n"
+    );
+}
+
+#[tokio::test]
+async fn trace_is_opt_in_and_omits_media_reasoning_and_keys() {
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    write_config(path, json!({"trace_requests":true}));
+    let (out, req) = run(
+        path,
+        &["--yes", "hello"],
+        vec![
+            complete(vec![
+                json!({"type":"reasoning","encrypted_content":"opaque-secret","summary":[]}),
+                call("a", "echo hi"),
+            ]),
+            complete(vec![text("ok")]),
+        ],
+    )
+    .await;
+    assert!(out.status.success());
+    let id = transcript_path(path)
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_owned();
+    let trace = std::process::Command::new(env!("CARGO_BIN_EXE_novi"))
+        .env_clear()
+        .env("HOME", path)
+        .current_dir(path)
+        .arg("trace")
+        .arg(id)
+        .args(["--request", "2"])
+        .output()
+        .unwrap();
+    assert!(
+        trace.status.success() && trace.stderr.is_empty(),
+        "{trace:?}"
+    );
+    let data = String::from_utf8(trace.stdout).unwrap();
+    assert!(!data.contains("opaque-secret") && !data.contains("unit-secret"));
+    let saved: Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(req[1]["model"], saved["model"]);
+    assert_eq!(req[1]["input"][0], saved["input"][0]);
+    assert_eq!(saved["input"][1]["encrypted_content"], "[redacted]");
+}
+
+#[tokio::test]
+async fn copilot_adapter_does_not_grant_permission_or_inherit_openai_credentials() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    write_config(dir, json!({"provider":"copilot","model":"mock"}));
+    let bin = dir.join("mock-sdk");
+    let reply = json!({"result":{"status":"completed","usage":{"input_tokens":10},"output":{"role":"assistant","content":"","tool_calls":[{"id":"one","type":"function","function":{"name":"bash","arguments":"{\"command\":\"touch forbidden\"}"}}]}}});
+    fs::write(&bin,format!("#!/bin/sh\n[ -z \"$OPENAI_API_KEY\" ] && [ \"$COPILOT_GITHUB_TOKEN\" = mock ] || exit 1\ncat > \"$HOME/request\"\nprintf '%s\\n' '{reply}'\n")).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let (out, _) = run_with(dir, &["hi"], vec![], |cmd| {
+        cmd.env("NOVI_COPILOT_PYTHON", bin)
+            .env("COPILOT_GITHUB_TOKEN", "mock");
+    })
+    .await;
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("requires terminal confirmation"),
+        "{out:?}"
+    );
+    assert!(!dir.join("forbidden").exists());
+    let req: Value = serde_json::from_slice(&fs::read(dir.join("request")).unwrap()).unwrap();
+    assert_eq!(req["items"][0]["content"], "hi");
+}
+
+#[tokio::test]
+async fn transcript_local_paths_cannot_authorize_upload_in_headless_mode() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let session = home.join(".novi/sessions/old");
+    fs::create_dir_all(&session).unwrap();
+    fs::write(session.join("transcript.json"),json!({"items":[{"type":"message","role":"user","content":[{"type":"input_image","path":"shot.png"}]}]}).to_string()).unwrap();
+    image::RgbImage::new(1, 1)
+        .save(home.join("shot.png"))
+        .unwrap();
+    let (out, _) = run(home, &["--yes", "--resume", "old", "continue"], vec![]).await;
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("image paths require terminal confirmation")
+    );
 }

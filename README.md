@@ -14,6 +14,56 @@ cargo build --locked
 printf '解释 Rust 的 Result' | ./target/debug/novi
 ```
 
+## 终端界面
+
+运行 `cargo run -q` 进入对话。支持终端交互时，novi 使用独立的终端屏幕，对话在上方滚动，活动提示、输入框和页脚固定在底部。退出时恢复原有终端并回写最近的对话（最多 5,000 行）。欢迎区显示版本、工作目录和 Bash 授权模式。输入栏下方显示模型、已配置的推理强度和快捷键。收到模型用量后，页脚显示最近一次任务请求的输入 Token 数。这个值与累计用量分开统计。已知窗口时显示占用条或百分比，空间足够且有费用数据时显示累计费用。
+
+| 按键 | 作用 |
+| --- | --- |
+| `/` | 筛选本地命令；↑ ↓ 选择、Tab 填入、Enter 确认、Esc 收起 |
+| `?` | 空输入时显示或隐藏快捷键 |
+| ↑ ↓、Ctrl+R | 浏览和搜索当前目录最近 100 个会话中的文本输入，最多 300 个去重条目。跳过图片、命令、超过 64 KiB 的消息 |
+| PgUp / PgDn、鼠标滚轮、End | 翻阅对话；End 回到最新位置 |
+| Ctrl+F | 搜索对话，Enter 后用 n/N 或 ↑↓ 按匹配项跳转，Esc 退出 |
+| Ctrl+O | 展开或收起所有命令组，查看各条命令与输出 |
+| ← →、Home / End | 按字形移动，跳到输入开头或末尾 |
+| Alt+Enter、Ctrl+J 或反斜杠后按 Enter | 插入换行；支持终端的括号粘贴模式，多行粘贴后按 Enter 发送 |
+| 鼠标拖动、双击 | 拖动高亮，释放后复制。双击选词或路径。复制时去除线程线并连接软换行 |
+| Alt+↑↓、Ctrl+L | 按用户消息跳转、强制清屏重绘 |
+| Ctrl+_、Ctrl+Y | 撤销、重做，最多保留 100 步。折叠文本和图片可整体移动光标、删除、恢复 |
+| Ctrl/Alt+←→、Alt+B/F | 按空白分隔的词移动。Ctrl+W、Alt+退格向前删除，Alt+D 向后删除 |
+| Ctrl+G、Ctrl+X 后 Ctrl+E | 空闲时用 `$VISUAL`、`$EDITOR` 或 vi 编辑纯文本草稿，折叠文本会展开。含图片时保留草稿并提示 |
+| Ctrl+Z | 空闲时挂起，在支持作业控制的 shell 中用 `fg` 恢复 |
+| Ctrl+V | 从系统剪贴板读取图片，插入 `[Image #1]` |
+| Alt+P | 空草稿时打开模型选择器 |
+| Ctrl+U | 清空正在编辑的内容 |
+| Esc、Ctrl+C | 任务运行时停止当前轮并返回输入框。Esc 优先收起菜单；空闲时 Ctrl+C 清空草稿，空输入时中断退出 |
+| Ctrl+D | 空闲且输入为空时退出 |
+
+粘贴超过 1,500 个字符或 20 行的文本会显示 `[Pasted text #1 +60 lines]` 一类占位符，发送时恢复原文。输入 `@` 触发路径补全，Tab 或 Enter 选中，目录可继续下钻。按路径前缀、文件名前缀、子串、字符顺序匹配排序。索引缓存 15 秒，最多访问 30,000 个目录项，遵守忽略规则，跳过隐藏项、符号链接、常见凭据和生成目录。和 FreeHand 一样，文件引用只插入路径，需要读取文件时仍走工具授权。
+
+在支持括号粘贴的终端拖入一张当前目录内的图片，或用 Ctrl+V 粘贴截图。文件支持 PNG、JPEG、GIF、WebP，单文件最多 20 MB、40 MP，每条消息最多 8 张。超过 4 MB 或长边 4096 像素时缩小，重新编码可能丢失动画或元数据。发送时随 `input_image` 写入会话，恢复和分支直接复用快照。`/context show` 隐藏图片数据，编辑器会显示完整的 data URL。不要把凭据截图作为附件。也可在会话的 user 消息中加入 `{"type":"input_image","path":"shot.png"}`。下次请求前会确认实际路径，批准后转换为内嵌快照。非交互或目录外路径会被拒绝，`--yes` 不代替图片确认。
+
+**请求期间仍可输入。** 输入普通消息后按 Enter 排队；输入框为空时按 ↑ 可撤回最后一条尚未交付的消息。工具批次结束后，追问随下一次模型请求发送。如果模型已经给出最终回复，排队消息会合并为下一轮。仅输入但未按 Enter 的草稿不会自动发送。授权确认使用独立输入区，不会把草稿、队列或括号粘贴内容当成确认答复。
+
+**请求失败不会关闭交互会话。** 例如网关返回 `response.failed` / 502 时，novi 在对话中显示错误，保留已经提交的用户消息，未交付的追问放回输入框。HTTP 429/502/503/504 或建连失败在请求预算内最多重试两次，等待 1、2 秒，可用 Esc 中断。流内 `response.failed`、断流、超时和压缩后的请求失败不自动重试。单次命令和管道任务出错时仍返回非零退出码。
+
+`/resume` 和 `--resume` 可用方向键选择会话，也可以输入编号、ID 或标题筛选，Enter 确认、Esc 取消。`/theme auto`、`/theme dark`、`/theme light` 只改变当前进程的配色。要持久设置，在 `~/.novi/config.json` 顶层加入 `"theme": "light"` 等。`auto` 根据 `COLORFGBG` 的背景色选择，无法判断时用深色。
+
+全屏界面实时预览文本，回复完成后渲染标题、粗体、链接、引用、列表、分隔线、表格及围栏代码。按终端单元格计算列宽并处理常见中文标点。代码支持 Rust、Python、JS/TS、Go、C/C++、Java、Shell、JSON 的基础词法着色。表格太宽时保留原文。表格列宽按消息完成时的终端宽度计算。
+
+工具运行时预览已脱敏的完整行，连续命令聚合为读取、搜索、列目录和其他命令的计数，失败时显示命令和末尾输出。分类只用于显示。授权提示仍展示完整命令。`!command` 在本地执行，结果随下一条消息发送。`!!command` 只在终端显示，不写入会话、输入历史或逐命令输出文件。两种方式均沿用 Bash 确认和环境限制，私有模式不会隔离命令本身的文件和网络副作用。
+
+设置 `NO_COLOR=1`、`TERM=dumb` 或未设置 `TERM` 时，使用原有的纯文本输入和状态行。stderr 不是终端时不启用交互编辑器或动态显示。重定向 stdout 保留最终答案的原始 Markdown，不插入界面装饰。
+
+### 上下文用量条
+
+页脚沿用 FreeHand 的计算方式。用最近一次主请求的 `usage.input_tokens` 除以 `context_window`，最高显示 100%，按最接近的整数显示百分比，恰好在两个整数之间时取偶数。输入量已包含缓存，输出 Token、会话累计用量、压缩摘要请求和预留空间不参与这个比例。窗口未知或本次没有报告正输入量时隐藏用量条。恢复同一模型的会话时读取最近保存的输入量。
+
+在 `~/.novi/config.json` 顶层可设置 `"context_bar": "wide"`（默认）、`"line"`（短线）或 `"block"`（块状）。填充按未取整的比例计算，线条达到 0.5% 时至少亮一格。窗口为 922,000 时，389 和 506 个输入 Token 都显示 0%，空间足够时旁边的数字会随请求更新。
+
+编辑上下文后，如有上次的实际输入量和窗口大小，页脚暂时用 `≈` 显示[编辑后的估算](src/context.rs)。文本按编辑前后 JSON 字符数的比例缩放，排除图片数据，每张图片约计 1,500 Token。连续编辑以上次估算为基准。下一次主请求返回后，恢复使用服务报告的用量。此估算只用于显示。`/status` 可查看最近报告的实际输入量、窗口大小和会话累计用量。
+
 ## 会话管理
 
 下面用 `novi` 表示已安装的命令。在源码目录也可以用 `cargo run -q --` 或 `./target/debug/novi` 代替。例如 `cargo run -q -- -c`。
@@ -50,14 +100,29 @@ novi sessions restore ID
 | 命令 | 作用 |
 | --- | --- |
 | `/sessions`、`/sessions --all` | 查看当前目录或所有会话 |
-| `/resume [ID]` | 选择或切换会话，显示最近回复摘要 |
+| `/resume [ID]` | 按编号、ID 或标题筛选，全屏时回放消息与工具记录。Ctrl+A 切换全部项目，Ctrl+R 改名，Ctrl+D 确认后移入回收站。已打开的会话用 `/rename` 和 `/delete` 管理，跨目录恢复仍须切换目录 |
 | `/new`、`/clear` | 回到空上下文，原会话仍可恢复 |
 | `/rename 标题` | 修改当前标题，默认用第一条消息的首行，不额外请求模型 |
-| `/fork` | 创建并进入当前会话的分支 |
-| `/context` | 查看会话路径、用量及上下文（不显示加密推理项） |
+| `/fork`、`/branch` | 创建并进入当前会话的分支 |
+| `/status`、`/usage` | 模型、用量与上下文窗口。状态页另列服务地址、凭据配置状态及扩展数 |
+| `/model [ID]` | 无参数时向当前服务获取模型并可搜索，输入 ID 可直接切换。仅本进程生效 |
+| `/effort 等级` | `default` 清除覆盖，或 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`。实际支持取决于模型协议 |
+| `/thinking [titles/full/off]` | 全屏模式显示服务返回的推理摘要标题、完整摘要或关闭，无参数轮换。任务期间也可用 |
+| `/copy [N]`、`/copy code [N]` | 倒数第 N 条回复，默认最近一条。多段代码先列出编号，再按显示顺序选择 |
+| `/vim [on/off]` | 基础 Vim 模式。Esc 进入 Normal，支持 `h l w b 0 $ x u` 和 Ctrl+R，`i a I A` 返回 Insert |
+| `/trust`、`/skills` | 显示信任状态、列出技能。可用 `/技能名` 或在文中引用技能名 |
+| `/init`、`/review` | 发送项目指令编写、未提交变更审查模板，消耗模型用量 |
+| `/mcp [服务器 [工具]]` | 查看服务器、工具列表或工具详情 |
+| `/login openai`、`/logout openai` | macOS 钥匙串保存或删除已有环境变量中的 API 密钥，也支持 `anthropic`。需在终端确认 |
+| `/mouse [on/off]` | 开关鼠标捕获；关闭后可用终端原生选择复制 |
+| `/context` | 在终端编辑器中打开当前会话的 `transcript.json`，纯文本模式下只读查看 |
+| `/context show` | 在对话内只读查看会话路径、用量及上下文，隐藏加密推理项 |
 | `/export [文件名]` | 导出当前历史；不指定路径时打印 Markdown |
 | `/delete` | 确认后将当前会话移到回收站 |
-| `/help`、`/exit` | 查看帮助、退出 |
+| `/theme auto\|dark\|light` | 切换当前运行的终端配色 |
+| `/help`、`/exit` | 查看帮助、退出。`/quit` 也可退出 |
+
+在全屏对话中执行 `/context`，novi 依次选用 `$VISUAL`、`$EDITOR`、`vi`。编辑器会看到完整的会话文件，包括服务返回的加密推理项。使用图形编辑器时请设置等待关闭的参数，例如 `EDITOR="code --wait"`。退出编辑器后回到对话，已保存的有效修改随下一条消息发送，格式错误的内容会单独备份并恢复之前的文件。打开编辑器本身不会请求模型。
 
 交互时用 `//` 开头发送以 `/` 开头的普通消息。会话目录同一时间仅允许一个进程操作；另一个终端仍可以列出会话。恢复不会自动重跑未完成的命令，遇到执行结果未知的操作，请先核实文件状态。
 
@@ -67,7 +132,45 @@ novi sessions restore ID
 
 ## 模型配置
 
-novi 在新会话首次发送消息或恢复会话时读取 `~/.novi/config.json`。只读取当前用户的配置，不加载项目目录、会话目录或 FreeHand 的设置。首版采用 FreeHand 当前连接的字段，保存一个生效的连接。暂时只支持 OpenAI Responses API。
+novi 在启动时读取 `~/.novi/config.json` 的主题与模型标签，首次发送消息或恢复会话时重新读取并验证模型配置。只从用户配置文件加载服务、凭据来源和可执行扩展。`--model ID` 优先于 `NOVI_MODEL` 和配置文件。
+
+### 流式输出
+
+默认请求 Responses API 的 SSE 流。终端会逐段显示助手文本，工具参数和加密推理项不会作为预览输出。若网关直接返回 `application/json`，novi 仍能读取完整回复。若服务不接受流式请求，在 `~/.novi/config.json` 顶层添加 `"stream": false`，下次启动时生效。
+
+预览写入连接终端的 stderr。stdout 和 stderr 指向同一终端时，只补上尚未显示的答案。将 stdout 重定向到文件或管道时，它只收到完整的最终答案。将 stderr 重定向时关闭预览，仍记录中途说明、用量和错误。
+
+[流式读取](src/model/stream.rs) 只在收到结束事件后提交本轮响应。`response.incomplete` 会丢弃本轮工具调用并继续请求。流内失败、连接提前结束或 300 秒内没有有效事件时停止本次请求，交互会话仍能继续。主动按 Esc 或 Ctrl+C 时，已预览的助手文本带 `[interrupted]` 标记保存。网关断流不提交预览。
+
+### 上下文压缩
+
+novi 在每次任务请求前检查上下文大小。默认不设置提前压缩的阈值。和 FreeHand 一样，**即使 `enabled` 为 `false`，接近已知窗口上限或服务明确报告上下文过长时仍会尝试压缩**。压缩会额外请求当前模型一次或两次，消耗 Token，可能产生费用。没有已知窗口且未启用固定阈值时，只在服务报告超限后尝试。
+
+需要提前压缩时，将下面的 `compaction` 对象合并到 `~/.novi/config.json` 顶层，保留现有模型和网关设置。
+
+```json
+{
+  "compaction": {
+    "enabled": true,
+    "threshold_tokens": 100000,
+    "reserve_tokens": 16384,
+    "keep_recent_tokens": 20000,
+    "model_overrides": {
+      "openai-responses/auto/gpt-6.3-astra": { "threshold_tokens": 300000 }
+    }
+  }
+}
+```
+
+- `threshold_tokens` 默认为 `null`，设置时必须是正整数，且仅在 `enabled` 为 `true` 时生效。已知窗口时，窗口预警线为 `max(1, context_window - reserve_tokens)`。两条线都存在时取较小值，估算量超过该值才触发。
+- `reserve_tokens` 和 `keep_recent_tokens` 均可为零，默认分别为 16,384 和 20,000。后者是保留近期原文的目标。切分时会保留完整的助手输出、工具调用及对应结果。若只有一条长消息、工具结果缺失或找不到合适的切分点，则跳过压缩。
+- `model_overrides` 可省略。键为 `openai-responses/` 加完整模型 ID，也可以使用其他协议名作为前缀，每项只覆盖上述三个 Token 数值。启用提前压缩时，novi 会保存服务报告的输入用量，模型、提示词、工具和历史前缀仍匹配时只估算新增部分。其他情况按约四个字符一个 Token、每张图约 1,200 Token 估算。
+
+[压缩逻辑](src/compaction.rs) 将早期对话和上次摘要合并成一条摘要。若切分点在任务中间，单独总结该任务的前半段。摘要请求禁用工具，不显示流式预览，跳过推理项和图片，单条工具结果最多取前 2,000 个字符。摘要用量计入会话和 `NOVI_MAX_TURNS` 的请求预算，不增加任务轮次。
+
+生成更短的摘要后，novi 在会话目录保存 `compaction-*.json` 原文副本。服务接受压缩后的请求后才替换 `transcript.json`。`history.jsonl` 仍保留原始历史，导出和重复调用检查不受影响。可以用 `/context show` 查看当前上下文。
+
+摘要失败或没有缩短上下文时保留原文。服务明确报告超限后，最多尝试一次压缩并重新请求，限流不触发这项重试。如果压缩后的请求失败，或压缩期间 `transcript.json` 被其他程序修改，novi 保留原文件并停止本次任务。
 
 ### 使用本机 Magpie
 
@@ -90,7 +193,7 @@ novi 在新会话首次发送消息或恢复会话时读取 `~/.novi/config.json
 
 `gateway.api_base` 填带版本号的地址，novi 追加 `/responses`。`gateway.api_key_env` 只填环境变量名。对回环地址，变量未设置时不发 Authorization 头，使用 `novi/<版本号>` 作为 User-Agent。其他地址要求 HTTPS 和非空密钥。网关连接不会自动借用直连 OpenAI 的密钥。
 
-`reasoning_effort` 可选，按 `reasoning.effort` 传给模型。选择不支持推理强度的模型时省略此字段。`context_window` 是可选正整数，用于状态行显示，不会改变模型的实际容量。
+`reasoning_effort` 可选，按 `reasoning.effort` 传给模型。选择不支持推理强度的模型时省略此字段。`context_window` 是可选正整数，用于状态行显示和[上下文压缩](#上下文压缩)，不会改变模型的实际容量。
 
 ### 直连 OpenAI
 
@@ -109,7 +212,7 @@ novi 在新会话首次发送消息或恢复会话时读取 `~/.novi/config.json
 | --- | --- |
 | `NOVI_MODEL` | 覆盖配置文件的 `model`。两处均未设置时使用 `gpt-6-astra`。 |
 | `OPENAI_BASE_URL` | 优先于 `gateway` 并切换到 `OPENAI_API_KEY`。不设置此变量且没有网关时，默认使用 `https://api.openai.com/v1`。 |
-| `NOVI_MAX_TURNS` | 每条用户消息最多请求模型 1000 次，可设为更小的正整数。 |
+| `NOVI_MAX_TURNS` | 每条用户消息默认最多请求模型 1000 次，包含摘要和超限重试，可设为正整数。 |
 
 切换地址时请同时核对模型名、推理强度和上下文窗口。不要将密钥写进 JSON。无法解析配置、存在未知字段或协议不受支持时，novi 会在发送请求前报错。
 
@@ -124,22 +227,67 @@ novi 在新会话首次发送消息或恢复会话时读取 `~/.novi/config.json
 沿 [main.rs](src/main.rs) → [cli.rs](src/cli.rs) → [Agent::submit](src/agent.rs) 阅读。一次 `submit` 可以包含多次模型请求。例如，用户要求检查依赖时会经历以下步骤。
 
 1. 把任务作为 `user` 消息写入会话。[Model::call](src/model.rs) 将提示词、会话中的 `items` 和 Bash 定义一起发送至 Responses API。
-2. 模型返回 `function_call`，例如 `cat Cargo.toml`。[Response::digest](src/model.rs) 提取本轮文本和工具调用。只执行新响应中的调用，不执行会话文件里的历史记录。
-3. [bash::invoke](src/bash.rs) 依次校验、确认和执行命令，将输出和退出状态按 `call_id` 配成 `function_call_output`。非零退出码也交给模型判断。默认超时 120 秒，最多保留前 40,000 字节并标记截断。
+2. 流式响应按 `output_index` 组装 `response.output_item.done`，从结束事件读取状态和用量。模型返回 `function_call`，例如 `cat Cargo.toml`。[Response::digest](src/model.rs) 提取本轮文本和工具调用。只执行新响应中的调用，不执行会话文件里的历史记录。
+3. [bash::invoke](src/bash.rs) 依次校验、确认和执行命令，将输出和退出状态按 `call_id` 配成 `function_call_output`。非零退出码也交给模型判断。默认超时 120 秒。工具回传保留前 40,000 字节及状态，另存脱敏输出至 `output-*.txt`，每条最多捕获 4 MB，超限标记截断。
 4. [Transcript::append](src/transcript.rs) 合并上下文编辑、模型响应、工具结果和状态行。下一次模型请求带上更新后的历史。只有完成的非空纯文本回复且没有工具调用时才正常结束。中途说明和状态写 stderr，最终答案写 stdout。
 
 每个会话的上下文位于 `~/.novi/sessions/<ID>/transcript.json`，首次发言或恢复时显示路径。Bash 可通过 `$NOVI_SESSION/transcript.json` 访问。文件为 `{"items": [...]}`，内容是 Responses API 的输入项。工具执行期间若编辑了文件，替换的是旧历史，本轮新结果仍保留。格式错误的编辑会另存备份。若服务以 HTTP 400/422 拒绝编辑，恢复先前历史并保留本轮工具结果，不重新运行命令。会话文件保留模型返回的条目 `id` 和 `status`，再次提交时去掉这些字段，保留用于配对的 `call_id`。
 
-## 与 FreeHand 的边界
+## 项目指令、技能和用户扩展
 
-- [prompt.md](src/prompt.md) 来自 FreeHand，原文随程序编译，启动时填入会话路径和 `input_image` 类型。原项目许可见 [LICENSE-FreeHand](LICENSE-FreeHand)。运行 novi 不需要 Python 或 FreeHand。
-- 使用非流式 Responses API。响应整体或其中的输出项标记为未完成时，丢弃该轮工具请求并继续，连续三次空响应则报错。费用只在服务返回 `usage.cost_usd` 时累计，不猜测价格。
-- 支持在上下文中直接放入 API 接受的 `input_image` 项，未实现本地图片路径自动转换、自动压缩或其他模型协议。
+每次启动构建环境说明，包含 cwd、操作系统与架构、shell、UTC 日期和 Git 根目录。自动读取 `~/.novi/AGENTS.md`、`~/.novi/skills/*/SKILL.md` 和 `~/.novi/commands/*.md`。项目默认未信任，`--trust-project` 仅本次启用，或在配置 `trusted_projects` 数组中列出规范化的绝对 Git 根目录（非 Git 项目为工作目录）。`--yes` 不授予项目信任。
+
+信任后从根到当前目录读取分层 `AGENTS.md`，每层缺失时尝试 `CLAUDE.md`。在根目录和当前目录发现 `.agents/skills/`、`.novi/skills/` 与 `.novi/commands/`。项目可覆盖同名用户模板，内置命令优先。模板的 `$ARGUMENTS` 替换为参数，没有该标记时追加参数。技能前言支持 `name`、`description` 和 `disable-model-invocation`。模型默认只收到技能目录信息，显式引用才附正文。项目文本不能批准命令。未知斜杠命令会回填并提示相近命令。
+
+可选配置示例，以下程序仅在你主动配置后运行。脚本以当前用户权限在项目目录执行，应使用可信的绝对路径。
+
+```json
+{
+  "trusted_projects": ["/absolute/project"],
+  "show_thinking": "titles",
+  "notify": "bell",
+  "status_line": {"command": "printf 'local status'", "timeout_s": 2},
+  "hooks": {"pre_bash": ["/absolute/check-command"], "post_turn": ["/absolute/report"]},
+  "mcp_servers": {"demo": {"command": "/absolute/mcp-server", "args": []}}
+}
+```
+
+`status_line` 每隔 5 秒刷新，输出只显示在页脚上方。任务超过 30 秒默认响铃，`notify` 可设 `off` 或 macOS 的 `system`。`on_session_start`、`pre_bash`、`post_bash`、`post_turn` 从 stdin 接收 JSON，`pre_bash` 失败会阻止模型命令，即使指定 `--yes`。手动的 `!`、`!!` 不触发模型钩子。钩子默认 5 秒，输出限 64 KiB。MCP 使用 stdio JSON-RPC，每次调用独立启动，超时 120 秒，输出限 4 MB。模型仍通过获准的 Bash 调用 `novi mcp`，需要将 novi 放入 PATH。
+
+## 其他协议和工具
+
+- `provider` 默认 `openai-responses`，另支持 `openai-chat` 和 `anthropic`。三者支持普通 JSON 及 SSE，分别追加 `/responses`、`/chat/completions`、`/messages`。Anthropic 直连使用 `ANTHROPIC_API_KEY`，地址覆盖用 `ANTHROPIC_BASE_URL`（含 `/v1`）。Anthropic 暂未映射 `/effort`。设置 `keychain: true` 后，仅在官方直连且未设置对应环境变量时读取 macOS 钥匙串。网关不使用钥匙串。登录命令只管理 API Key，不发起 OAuth。
+- `mid_turn_steering: true` 仅对全屏 Responses 流式请求启用 WebSocket。服务需支持 `response.steer`。文本插话确认并开始续答后计入历史，图片仍排队。服务明确拒绝插话时留在队列。握手或连接失败时不自动重放，请关闭此项恢复 HTTP。
+- `provider: "copilot"` 使用[可选 SDK 适配器](integrations/copilot/bridge.py)。需设置可用模型、`COPILOT_GITHUB_TOKEN` 和 `NOVI_COPILOT_PYTHON`，后者为已安装 `microsoft-copilot-sdk==2.0.6` 的 Python 3.11+ 解释器绝对路径。SDK 使用独立临时目录，只声明工具，不执行命令。无法确定组织策略时拒绝。其他协议不依赖 Python。
+- `/model`、`novi models` 和 `novi check` 查询服务目录并缓存 24 小时，检查目录不代表已验证推理请求。已知模型自动补充窗口。费用优先使用服务 `cost_usd`，其次使用目录中 `cost.input/output/cache_read`（每百万 Token 美元）或 `pricing.prompt/completion/input_cache_read`（每 Token 美元）。无价格时不报告费用。
+- `trace_requests: true` 可选记录脱敏的请求体到 `~/.novi/trace-ID.jsonl`，单会话 100 MB，不含认证头、图片或加密推理。仍可能包含代码与对话，请妥善保存。`novi trace ID --request N` 从 1 开始编号，查看脱敏版本。
+- `novi acp` 在启动目录提供 ACP v1 标准输入输出服务，支持单个活动文本会话、加载、新建、提示、取消和最终文本更新。客户端传入的 MCP 配置不生效。默认拒绝模型命令，`novi acp --yes` 明确授权。
+
+```sh
+novi -p --json --model MODEL '分析项目'    # 每行一个 JSON 事件，可含 start、text、usage、tool_request、tool_result、result
+novi mcp list
+novi mcp tools SERVER [TOOL]
+novi mcp call SERVER TOOL '{}'
+novi stats --all
+novi doctor
+novi gc --days 30                       # 默认只预览，加 --apply 永久删除候选
+novi update                             # 显示更新方式，不修改源码或安装
+```
+
+`gc` 只处理有移入时间标记的过期回收站会话和对应追踪、过期逐命令输出与目录缓存，跳过锁定会话，保留活动会话历史。`update --rev` 需要完整的 40 位 Git 提交号和终端确认，通过 Cargo 从 `Mephsito23/novi` 构建并覆盖 Cargo 安装的可执行文件。构建脚本会执行，请先审阅提交。运行源码版不会自动更新工作树。
+
+## 来源和依赖
+
+初始 [prompt.md](src/prompt.md)、终端交互、压缩及 Copilot 适配器参考 FreeHand，压缩部分含 pi-mono 算法与提示词，许可见 [LICENSE-FreeHand](LICENSE-FreeHand) 和 [LICENSE-pi-mono](LICENSE-pi-mono)。使用 `ignore` 处理项目忽略规则，`arboard` 访问剪贴板，`image` 和 `base64` 校验、缩放和编码附件，`tokio-tungstenite` 实现可选 WebSocket，macOS 的 `security-framework` 访问钥匙串。
 
 ## 验证
 
 ```sh
+cargo test --locked --test protocols # Chat、Anthropic 和 ACP 本地模拟
+cargo test --locked --test tui      # 常驻输入、错误恢复、消息排队、授权、终端恢复和重定向
 cargo test --locked --test sessions # 会话管理、跨进程恢复及伪终端测试
+cargo test --locked --test compaction # 压缩边界、超限恢复、会话及工具历史保护
+cargo test --locked --test stream   # 终端实时显示、流式工具调用和断流处理
 cargo test --locked --test runtime  # 运行参考 FreeHand 的核心流程测试
 cargo test --locked                 # 运行全部测试
 ```

@@ -1,0 +1,1069 @@
+//! The binary and editor run on a real PTY. Synchronize on visible output,
+//! not elapsed time, and keep stdout separate to verify script compatibility.
+mod common;
+use common::{call, complete, run_with, text, transcript_path};
+use nix::{
+    pty::{Winsize, openpty},
+    sys::termios::tcgetattr,
+};
+use std::{
+    fs,
+    io::{Read, Write},
+    process::{Command, Stdio},
+    time::Duration,
+};
+use tempfile::tempdir;
+
+fn pty() -> nix::pty::OpenptyResult {
+    openpty(
+        Some(&Winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        }),
+        None,
+    )
+    .unwrap()
+}
+
+fn interact(
+    master: std::os::fd::OwnedFd,
+    script: &[(&'static str, &'static str)],
+) -> std::thread::JoinHandle<String> {
+    let script = script.to_vec();
+    std::thread::spawn(move || {
+        let mut master = fs::File::from(master);
+        let mut bytes = Vec::new();
+        let mut start = 0;
+        let mut buf = [0; 2048];
+        for (marker, keys) in script {
+            loop {
+                if let Some(at) = bytes[start..]
+                    .windows(marker.len())
+                    .position(|w| w == marker.as_bytes())
+                {
+                    start += at + marker.len();
+                    master.write_all(keys.as_bytes()).unwrap();
+                    break;
+                }
+                let n = master.read(&mut buf).unwrap_or(0);
+                assert!(
+                    n > 0,
+                    "missing {marker}: {}",
+                    String::from_utf8_lossy(&bytes)
+                );
+                bytes.extend_from_slice(&buf[..n]);
+            }
+        }
+        // EOF on macOS, EIO on Linux.
+        let _ = master.read_to_end(&mut bytes);
+        String::from_utf8(bytes).unwrap()
+    })
+}
+
+#[tokio::test]
+async fn editor_paste_history_completion_and_clean_piped_answers() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "/he"),
+            ("Tab fill", "\t\r"),
+            ("Ctrl+U", ""),
+            ("Ask novi anything", "\x1b[200~中文\nline 2\x1b[201~\r"),
+            ("Done in", ""),
+            ("Ask novi anything", "\x1b[A!\r"),
+            ("Done in", ""),
+            ("Ask novi anything", "\x04"),
+        ],
+    );
+    let (out, requests) = run_with(
+        dir,
+        &[],
+        vec![
+            complete(vec![text("**answer**")]),
+            complete(vec![text("`ok`")]),
+        ],
+        |cmd| {
+            cmd.env("TERM", "xterm-256color")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    assert_eq!(out.stdout, b"**answer**\n`ok`\n");
+    assert!(log.contains("novi  v") && log.contains("test-model") && log.contains("\x1b[?2004l"));
+    assert!(!log.contains("[harness]"));
+    assert_eq!(
+        requests[0]["input"][0]["content"][0]["text"],
+        "中文\nline 2"
+    );
+    assert_eq!(
+        requests[1]["input"].as_array().unwrap().last().unwrap()["content"][0]["text"],
+        "中文\nline 2!"
+    );
+    let saved = fs::read_to_string(transcript_path(dir)).unwrap();
+    assert!(saved.contains("[harness]") && !saved.contains("\\u001b"));
+}
+
+#[tokio::test]
+async fn styled_confirmation_shows_the_entire_command_and_denial_runs_nothing() {
+    let home = tempdir().unwrap();
+    let p = pty();
+    let reader = interact(p.master, &[("[y/N]", "n\r")]);
+    let command = format!("echo {} && touch forbidden", "abc".repeat(60));
+    let (out, _) = run_with(
+        home.path(),
+        &["task"],
+        vec![complete(vec![call("one", &command)])],
+        |cmd| {
+            cmd.env("TERM", "xterm-256color")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(
+        log.contains(&command) && log.contains("cwd:") && log.contains("Bash denied"),
+        "{log}"
+    );
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(!home.path().join("forbidden").exists());
+}
+
+#[tokio::test]
+async fn interrupt_restores_terminal_and_plain_mode_never_paints() {
+    for plain in [true, false] {
+        let dir = tempdir().unwrap();
+        let p = pty();
+        let attrs = tcgetattr(&p.slave).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_novi"));
+        cmd.env_clear()
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .env("TERM", "xterm-256color")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave.try_clone().unwrap())
+            .stdout(Stdio::piped());
+        let reader = if plain {
+            cmd.env("NO_COLOR", "1");
+            interact(p.master, &[("novi> ", "/exit\r")])
+        } else {
+            interact(p.master, &[("Ask novi anything", "\x03")])
+        };
+        let out = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::process::Command::from(cmd)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap()
+                .wait_with_output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(attrs, tcgetattr(&p.slave).unwrap());
+        drop(p.slave);
+        let log = reader.join().unwrap();
+        assert!(out.stdout.is_empty());
+        if plain {
+            assert!(out.status.success() && !log.contains('\x1b'));
+        } else {
+            assert_eq!(out.status.code(), Some(130));
+            assert!(log.contains("\x1b[?2004l") && log.contains("interrupted"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn piped_stream_and_json_keep_original_markdown_and_usage() {
+    let home = tempdir().unwrap();
+    let answer = "## Title\n**bold** `code`";
+    let response = complete(vec![text(answer)]);
+    let stream = format!(
+        "data: {}\n\ndata: {}\n\n",
+        serde_json::json!({"type":"response.output_text.delta","delta":answer}),
+        serde_json::json!({"type":"response.completed","response":response})
+    );
+    for reply in [response, stream.into()] {
+        let (out, _) = common::run(home.path(), &["task"], vec![reply]).await;
+        assert!(out.status.success());
+        assert_eq!(out.stdout, format!("{answer}\n").as_bytes());
+        assert!(!out.stderr.contains(&27));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("[harness]"));
+    }
+}
+
+#[tokio::test]
+async fn picker_and_theme_are_local_and_do_not_change_configuration() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    fs::create_dir(dir.join(".novi")).unwrap();
+    let config = dir.join(".novi/config.json");
+    let settings = r#"{"theme":"dark","context_window":120}"#;
+    fs::write(&config, settings).unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "first\r"),
+            ("Done in", ""),
+            ("25%", "/theme light\r"),
+            ("Theme: light", ""),
+            ("Ask novi anything", "/resume\r"),
+            ("Enter resume", "\r"),
+            ("Already in this session", ""),
+            ("Ask novi anything", "/new\r"),
+            ("previous session kept", ""),
+            ("Ask novi anything", "/resume\r"),
+            ("Enter resume", "1\r"),
+            ("one", ""),
+            ("Ask novi anything", "\x04"),
+        ],
+    );
+    let (out, requests) = run_with(dir, &[], vec![complete(vec![text("one")])], |cmd| {
+        cmd.env("TERM", "xterm-256color")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(out.stdout, b"one\n");
+    assert!(log.contains("\x1b[1;38;5;141m") && log.contains("\x1b[1;38;5;62m"));
+    assert_eq!(fs::read_to_string(config).unwrap(), settings);
+}
+
+#[tokio::test]
+async fn gateway_failure_closes_the_turn_and_keeps_the_session_open() {
+    let dir = tempdir().unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "hello\r"),
+            ("502", ""),
+            ("Ask novi anything", "next message\r"),
+            ("Done in", ""),
+            ("Ask novi anything", "\x04"),
+        ],
+    );
+    let failure = "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"ChatGPT: EOF (502: you can retry your request)\"}}}\n\n";
+    let (out, requests) = run_with(
+        dir.path(),
+        &[],
+        vec![failure.into(), complete(vec![text("recovered")])],
+        |cmd| {
+            cmd.env("TERM", "xterm-256color")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    assert_eq!(out.stdout, b"recovered\n");
+    assert_eq!(requests[1]["input"].as_array().unwrap().len(), 2);
+    assert_eq!(requests[1]["input"][0]["content"][0]["text"], "hello");
+    assert_eq!(
+        requests[1]["input"][1]["content"][0]["text"],
+        "next message"
+    );
+}
+
+#[tokio::test]
+async fn prompt_stays_editable_during_stream_and_unsent_text_survives_a_failed_turn() {
+    use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
+    let home = tempdir().unwrap();
+    let p = pty();
+    let srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_novi"))
+        .env_clear()
+        .env("TERM", "xterm-256color")
+        .env("HOME", home.path())
+        .env(
+            "OPENAI_BASE_URL",
+            format!("http://{}/v1", srv.local_addr().unwrap()),
+        )
+        .current_dir(home.path())
+        .stdin(p.slave.try_clone().unwrap())
+        .stderr(p.slave)
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let reader = std::thread::spawn(move || {
+        let mut terminal = fs::File::from(p.master);
+        let mut buf = [0; 4096];
+        let mut log = Vec::new();
+        let mut wait = |marker: &str, keys: &str| {
+            while !log.windows(marker.len()).any(|s| s == marker.as_bytes()) {
+                let n = terminal.read(&mut buf).unwrap();
+                assert_ne!(n, 0, "missing {marker}");
+                log.extend_from_slice(&buf[..n]);
+            }
+            let at = log
+                .windows(marker.len())
+                .position(|w| w == marker.as_bytes())
+                .unwrap();
+            log.drain(..at + marker.len());
+            terminal.write_all(keys.as_bytes()).unwrap();
+        };
+        wait("Ask novi anything", "hello\r");
+        wait("Write to the model", "follow-up\r");
+        wait("↑ take back", "draft");
+        wait("draft", "");
+        tx.send(()).unwrap();
+        wait("502", "");
+        wait("back in the input", "\x15\x04");
+        let _ = terminal.read_to_end(&mut log);
+    });
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), srv.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    common::read_request(&mut socket, None).await;
+    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n").await.unwrap();
+    if tokio::time::timeout(Duration::from_secs(3), rx)
+        .await
+        .is_err()
+    {
+        child.kill().await.unwrap();
+        let _ = reader.join();
+        panic!("no editable prompt while streaming");
+    }
+    socket.write_all(b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"502\"}}}\n\n").await.unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    reader.join().unwrap();
+    assert!(out.status.success() && out.stdout.is_empty());
+    let saved = fs::read_to_string(transcript_path(home.path())).unwrap();
+    assert!(saved.contains("hello") && !saved.contains("partial") && !saved.contains("follow-up"));
+}
+
+#[tokio::test]
+async fn stopping_a_running_command_keeps_the_editor_and_does_not_replay_it() {
+    let home = tempdir().unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "first\r"),
+            ("Running Bash", "\x1b"),
+            ("Interrupted", ""),
+            ("Ask novi anything", "continue\r"),
+            ("Done in", ""),
+            ("Ask novi anything", "\x04"),
+        ],
+    );
+    let (out, req) = run_with(
+        home.path(),
+        &["--yes"],
+        vec![
+            complete(vec![
+                call("a", "echo once >> marker; sleep 60"),
+                call("b", "touch forbidden"),
+            ]),
+            complete(vec![text("finished")]),
+        ],
+        |cmd| {
+            cmd.env("TERM", "xterm-256color")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    assert_eq!(out.stdout, b"finished\n");
+    assert!(!home.path().join("forbidden").exists());
+    // Cancellation may arrive before the shell writes the marker, never twice.
+    if let Ok(log) = fs::read_to_string(home.path().join("marker")) {
+        assert_eq!(log, "once\n");
+    }
+    assert!(req[1]["input"].to_string().contains("result unknown"));
+    assert!(
+        !transcript_path(home.path())
+            .with_file_name("pending.json")
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn failed_turn_cannot_turn_a_paste_into_approval() {
+    let home = tempdir().unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "task\r"),
+            ("[y/N]", "\x1b[200~yes\x1b[201~\r"),
+            ("Bash denied", ""),
+            ("Ask novi anything", "\x04"),
+        ],
+    );
+    let (out, _) = run_with(
+        home.path(),
+        &[],
+        vec![complete(vec![call("a", "touch forbidden")])],
+        |cmd| {
+            cmd.env("TERM", "xterm-256color")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    assert!(out.stdout.is_empty());
+    assert!(!home.path().join("forbidden").exists());
+}
+
+#[tokio::test]
+async fn plain_chat_continues_after_failure_but_one_shot_still_fails() {
+    let dir = tempdir().unwrap();
+    let failure = serde_json::json!({"error":{"message":"gateway 502"}});
+    let (out, _) = common::run(dir.path(), &["hello"], vec![failure.clone()]).await;
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("gateway 502"));
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("novi> ", "hello\r"),
+            ("gateway 502", ""),
+            ("novi> ", "continue\r"),
+            ("novi> ", "/exit\r"),
+        ],
+    );
+    let (out, req) = run_with(
+        dir.path(),
+        &[],
+        vec![failure, complete(vec![text("ok")])],
+        |cmd| {
+            cmd.env("NO_COLOR", "1")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(!log.contains('\x1b') && out.status.success());
+    assert_eq!(req[1]["input"].as_array().unwrap().len(), 2);
+    assert_eq!(out.stdout, b"ok\n");
+}
+
+#[tokio::test]
+async fn context_uses_visual_and_reloads_edits_without_a_model_call() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    let editor = dir.join("test editor");
+    fs::write(
+        &editor,
+        r#"#!/bin/sh
+[ "$1" = --wait ] || exit 2
+[ -t 0 ] && [ -t 1 ] || exit 3
+[ "${2##*/}" = transcript.json ] || exit 4
+if [ -f visited ]; then
+  echo '{"items":[{"role":"user","content":"shortened"}]}' > "$2"
+else
+  touch visited
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&editor, fs::Permissions::from_mode(0o700)).unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "first\r"),
+            ("Done in", ""),
+            ("Ask novi anything", "/context\r"),
+            ("The context is unchanged.", ""),
+            ("Ask novi anything", "/context\r"),
+            ("Your edits are sent", ""),
+            ("Ask novi anything", "next\r"),
+            ("Done in", ""),
+            ("Ask novi anything", "\x04"),
+        ],
+    );
+    let (out, req) = run_with(
+        dir,
+        &[],
+        vec![complete(vec![text("one")]), complete(vec![text("two")])],
+        |cmd| {
+            cmd.env("TERM", "xterm-256color")
+                .env("EDITOR", "false")
+                .env("VISUAL", format!("'{}' --wait", editor.display()))
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    assert_eq!(out.stdout, b"one\ntwo\n");
+    assert_eq!(req[1]["input"][0]["content"], "shortened");
+    assert_eq!(req[1]["input"][1]["content"][0]["text"], "next");
+    assert!(!log.contains("\"input_text\""));
+}
+
+#[tokio::test]
+async fn meter_tracks_last_input_hides_missing_usage_and_survives_resume() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    fs::create_dir(dir.join(".novi")).unwrap();
+    fs::write(
+        dir.join(".novi/config.json"),
+        r#"{"context_window":922000,"context_bar":"wide"}"#,
+    )
+    .unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "hi\r"),
+            ("389 · 0%", "second\r"),
+            ("506 · 0%", "no usage\r"),
+            ("Done in", ""),
+            ("Ask novi anything", "/status\r"),
+            ("0 tokens of 922000 (0%)", "fourth\r"),
+            ("131300 · 14%", "\x04"),
+        ],
+    );
+    let mut responses = Vec::new();
+    for n in [Some(389), Some(506), None, Some(131300)] {
+        let mut response = complete(vec![text("answer")]);
+        response["usage"]["input_tokens"] = serde_json::json!(n);
+        if n == Some(131300) {
+            response["usage"]["input_tokens_details"] = serde_json::json!({"cached_tokens":100000});
+            response["usage"]["output_tokens"] = serde_json::json!(30000);
+        }
+        responses.push(serde_json::Value::String(format!(
+            "data: {}\n\n",
+            serde_json::json!({"type":"response.completed","response":response})
+        )));
+    }
+    let (out, req) = run_with(dir, &[], responses, |cmd| {
+        cmd.env("TERM", "xterm-256color")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    assert_eq!(req.len(), 4);
+    assert!(!log.contains("≈"));
+    assert!(log.contains("\x1b[1;38;5;141m━━\x1b[0m\x1b[38;5;240m━"));
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("131300 · 14%", "/status\r"),
+            ("131300 tokens of 922000", "\x04"),
+        ],
+    );
+    let (out, _) = run_with(dir, &["-c"], vec![], |cmd| {
+        cmd.env("TERM", "xterm-256color")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success() && out.stdout.is_empty(), "{log}");
+}
+
+#[tokio::test]
+async fn invalid_edit_and_editor_start_failure_return_to_input_without_losing_context() {
+    for (editor, notice) in [
+        (
+            "/bin/sh -c 'echo malformed > \"$1\"' editor",
+            "Invalid context ignored",
+        ),
+        ("/no/such/editor", "could not open"),
+    ] {
+        let home = tempdir().unwrap();
+        let p = pty();
+        let reader = interact(
+            p.master,
+            &[
+                ("Ask novi anything", "hi\r"),
+                ("Done in", ""),
+                ("Ask novi anything", "/context\r"),
+                (notice, ""),
+                ("Ask novi anything", "again\r"),
+                ("Done in", ""),
+                ("Ask novi anything", "\x04"),
+            ],
+        );
+        let (out, req) = run_with(
+            home.path(),
+            &[],
+            vec![complete(vec![text("kept")]), complete(vec![text("ok")])],
+            |cmd| {
+                cmd.env("TERM", "xterm-256color")
+                    .env("EDITOR", editor)
+                    .stdin(p.slave.try_clone().unwrap())
+                    .stderr(p.slave);
+            },
+        )
+        .await;
+        let log = reader.join().unwrap();
+        assert!(out.status.success(), "{log}");
+        assert_eq!(out.stdout, b"kept\nok\n");
+        assert_eq!(req[1]["input"][1], text("kept"));
+        assert!(!req[1]["input"].to_string().contains("malformed"));
+    }
+}
+
+#[tokio::test]
+async fn paste_undo_file_completion_and_image_survive_a_fork() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    fs::create_dir(dir.join("src")).unwrap();
+    fs::write(dir.join("src/demo.rs"), "not automatically uploaded").unwrap();
+    image::RgbImage::new(2, 2)
+        .save(dir.join("test image.png"))
+        .unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            (
+                "Ask novi anything",
+                "\x1b[200~1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n21\x1b[201~",
+            ),
+            ("[Pasted text #1 +21 lines]", "\x7f\x1f see @src/"),
+            ("src/demo.rs", "\t\x1b[200~'test image.png'\x1b[201~"),
+            ("[Image #1]", "\r"),
+            ("Done in", "/fork\r"),
+            ("session ", "next\r"),
+            ("Done in", "\x04"),
+        ],
+    );
+    let (out, req) = run_with(
+        dir,
+        &[],
+        vec![complete(vec![text("ok")]), complete(vec![text("done")])],
+        |cmd| {
+            cmd.env("TERM", "xterm")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    let parts = &req[0]["input"][0]["content"];
+    assert!(
+        parts[0]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("20\n21 see @src/demo.rs [Image #1]"),
+        "{parts}"
+    );
+    assert!(
+        parts[1]["image_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,")
+    );
+    assert_eq!(req[1]["input"][0]["content"], *parts);
+}
+
+#[tokio::test]
+async fn private_shell_never_reaches_session_or_model_and_shared_waits() {
+    let home = tempdir().unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "!!echo private-only\r"),
+            ("exit 0,", "!echo shared-value\r"),
+            ("with your next message", "what happened?\r"),
+            ("Done in", "\x04"),
+        ],
+    );
+    let (out, req) = run_with(
+        home.path(),
+        &["--yes"],
+        vec![complete(vec![text("ok")])],
+        |cmd| {
+            cmd.env("TERM", "xterm")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    assert_eq!(out.stdout, b"ok\n");
+    let input = req[0]["input"].to_string();
+    assert!(input.contains("shared-value") && !input.contains("private-only"));
+    let root = transcript_path(home.path());
+    for file in fs::read_dir(root.parent().unwrap()).unwrap().flatten() {
+        assert!(
+            !fs::read_to_string(file.path())
+                .unwrap()
+                .contains("private-only")
+        );
+    }
+}
+
+#[tokio::test]
+async fn history_and_thinking_are_local_across_processes() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    let (out, _) = common::run(dir, &["previous prompt"], vec![complete(vec![text("one")])]).await;
+    assert!(out.status.success());
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "/thinking full\r"),
+            ("Thinking · full", "\x12prev"),
+            ("previous prompt", "\r!\r"),
+            ("Done in", "\x04"),
+        ],
+    );
+    let summary = serde_json::json!({"type":"reasoning","summary":[{"type":"summary_text","text":"**Inspecting**\npublic summary"}],"encrypted_content":"opaque-secret"});
+    let (out, req) = run_with(
+        dir,
+        &[],
+        vec![complete(vec![
+            summary,
+            text("| A | B |\n| --- | --- |\n| 一 | 二 |"),
+        ])],
+        |cmd| {
+            cmd.env("TERM", "xterm")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    assert!(
+        log.contains("public summary") && !log.contains("opaque-secret") && log.contains('┌'),
+        "{log}"
+    );
+    assert_eq!(req[0]["input"][0]["content"][0]["text"], "previous prompt!");
+    assert_eq!(req[0]["reasoning"]["summary"], "auto");
+}
+
+#[tokio::test]
+async fn tool_batches_expand_and_collapse_together() {
+    let home = tempdir().unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "go\r"),
+            ("Done in", "\x0f"),
+            ("second-body", "\x0f\x04"),
+        ],
+    );
+    let (out, _) = run_with(
+        home.path(),
+        &["--yes"],
+        vec![
+            complete(vec![
+                call("a", "echo first-body"),
+                call("b", "echo second-body"),
+                call("c", "echo broken;exit 3"),
+            ]),
+            complete(vec![text("done")]),
+        ],
+        |cmd| {
+            cmd.env("TERM", "xterm")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(
+        out.status.success()
+            && log.contains("Ran 3 commands · 1 failed")
+            && log.contains("first-body")
+            && log.contains("exit 3"),
+        "{log}"
+    );
+}
+
+#[tokio::test]
+async fn esc_keeps_visible_text_but_never_executes_incomplete_call() {
+    use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
+    let home = tempdir().unwrap();
+    let p = pty();
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "hello\r"),
+            ("visible-fragment", "\x1b"),
+            ("Interrupted", "\x04"),
+        ],
+    );
+    let child = Command::new(env!("CARGO_BIN_EXE_novi"))
+        .arg("--yes")
+        .env_clear()
+        .env("TERM", "xterm-256color")
+        .env("HOME", home.path())
+        .env(
+            "OPENAI_BASE_URL",
+            format!("http://{}/v1", server.local_addr().unwrap()),
+        )
+        .current_dir(home.path())
+        .stdin(p.slave.try_clone().unwrap())
+        .stderr(p.slave)
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), server.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    common::read_request(&mut socket, None).await;
+    let tool = serde_json::json!({"type":"response.output_item.done","item":call("bad","touch forbidden")});
+    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {tool}\n\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"visible-fragment\"}}\n\n").as_bytes()).await.unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    reader.join().unwrap();
+    assert!(output.status.success() && output.stdout.is_empty());
+    let saved = fs::read_to_string(transcript_path(home.path())).unwrap();
+    assert!(
+        saved.contains("visible-fragment")
+            && saved.contains("[interrupted]")
+            && !saved.contains("forbidden")
+    );
+    assert!(!home.path().join("forbidden").exists());
+}
+
+#[tokio::test]
+async fn word_delete_redo_external_editor_and_model_switch() {
+    let home = tempdir().unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "/model other\r"),
+            ("Model: other", "/effort low\r"),
+            ("Effort: low", "keep delete\x17\x1f\x19\x07"),
+            ("keep edited", "\r"),
+            ("Done in", "\x04"),
+        ],
+    );
+    let (out, req) = run_with(home.path(), &[], vec![complete(vec![text("ok")])], |cmd| {
+        cmd.env("TERM", "xterm")
+            .env("VISUAL", "/bin/sh -c 'printf edited >> \"$1\"' editor")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    assert_eq!(req[0]["model"], "other");
+    assert_eq!(req[0]["reasoning"]["effort"], "low");
+    assert_eq!(req[0]["input"][0]["content"][0]["text"], "keep edited");
+}
+
+#[tokio::test]
+async fn websocket_steer_waits_for_continuation_and_records_once() {
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{Value, json};
+    use tokio::{net::TcpListener, process::Command};
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    fs::create_dir(dir.join(".novi")).unwrap();
+    fs::write(
+        dir.join(".novi/config.json"),
+        r#"{"mid_turn_steering":true}"#,
+    )
+    .unwrap();
+    let p = pty();
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "go\r"),
+            ("Write to the model", "follow me\r"),
+            ("Done in", "\x04"),
+        ],
+    );
+    let child = Command::new(env!("CARGO_BIN_EXE_novi"))
+        .env_clear()
+        .env("TERM", "xterm")
+        .env("HOME", dir)
+        .env(
+            "OPENAI_BASE_URL",
+            format!("http://{}/v1", server.local_addr().unwrap()),
+        )
+        .current_dir(dir)
+        .stdin(p.slave.try_clone().unwrap())
+        .stderr(p.slave)
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+        .wait_with_output();
+    let respond = async {
+        let (s, _) = server.accept().await.unwrap();
+        let mut socket = accept_async(s).await.unwrap();
+        let create: Value =
+            serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(create["type"], "response.create");
+        socket
+            .send(Message::text(
+                json!({"type":"response.created","response":{"id":"r1"}}).to_string(),
+            ))
+            .await
+            .unwrap();
+        let msg: Value =
+            serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(
+            msg,
+            json!({"type":"response.steer","previous_response_id":"r1","input":"follow me"})
+        );
+        for event in [
+            json!({"type":"response.steer.accepted"}),
+            json!({"type":"response.completed","response":complete(vec![text("first")])}),
+            json!({"type":"response.created","response":{"id":"r2"}}),
+            json!({"type":"response.completed","response":complete(vec![text("second")])}),
+        ] {
+            socket.send(Message::text(event.to_string())).await.unwrap();
+        }
+    };
+    let (out, _) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(child, respond)
+    })
+    .await
+    .unwrap();
+    let out = out.unwrap();
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    assert_eq!(out.stdout, b"firstsecond\n");
+    let saved: Value = serde_json::from_slice(&fs::read(transcript_path(dir)).unwrap()).unwrap();
+    assert_eq!(saved["items"][2]["role"], "user");
+    assert_eq!(saved["items"][2]["content"][0]["text"], "follow me");
+    assert_eq!(saved.to_string().matches("follow me").count(), 1);
+}
+
+#[tokio::test]
+async fn status_line_unknown_command_and_picker_management_are_local() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let (out, _) = common::run(home, &["first"], vec![complete(vec![text("ok")])]).await;
+    assert!(out.status.success());
+    fs::write(
+        home.join(".novi/config.json"),
+        r#"{"status_line":"echo local-footer"}"#,
+    )
+    .unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("local-footer", "/quti\r"),
+            ("Did you mean /quit?", "\x15/resume\r"),
+            ("Enter resume", "\x12"),
+            ("New session title", "new-title\r"),
+            ("new-title", "\x1b"),
+            ("Ask novi anything", "\x04"),
+        ],
+    );
+    let (out, _) = run_with(home, &[], vec![], |cmd| {
+        cmd.env("TERM", "xterm")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success() && out.stdout.is_empty(), "{log}");
+    let info = fs::read_to_string(transcript_path(home).with_file_name("session.json")).unwrap();
+    assert!(info.contains("new-title"));
+}
+
+#[tokio::test]
+async fn live_tail_after_capture_limit_can_be_cancelled_before_exit() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "go\r"),
+            ("live-tail-ready", "\x1b"),
+            ("Interrupted", "\x04"),
+        ],
+    );
+    fs::write(home.join("job"),"printf '%050000d\\n' 0; echo API_KEY=hide-this-value; echo live-tail-ready; sleep 60; touch forbidden").unwrap();
+    let command = "bash job";
+    let (out,_)=run_with(home,&["--yes"],vec![complete(vec![serde_json::json!({"type":"function_call","name":"bash","arguments":serde_json::json!({"command":command,"timeout_s":5}).to_string(),"call_id":"a"})])],|cmd|{cmd.env("TERM","xterm").stdin(p.slave.try_clone().unwrap()).stderr(p.slave);}).await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    assert!(!home.join("forbidden").exists());
+    assert!(!log.contains("hide-this-value"));
+}
+
+#[tokio::test]
+async fn local_image_snapshot_is_confirmed_once_and_survives_source_removal() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    let old = dir.join(".novi/sessions/old");
+    fs::create_dir_all(&old).unwrap();
+    image::RgbImage::new(1, 2)
+        .save(dir.join("shot.png"))
+        .unwrap();
+    fs::write(old.join("transcript.json"),serde_json::json!({"items":[{"type":"message","role":"user","content":[{"type":"input_image","path":"shot.png"}]}]}).to_string()).unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "inspect\r"),
+            ("send it to the model? [y/N]", "y\r"),
+            ("Done in", "\x04"),
+        ],
+    );
+    let (out, req) = run_with(
+        dir,
+        &["--resume", "old"],
+        vec![complete(vec![text("ok")])],
+        |cmd| {
+            cmd.env("TERM", "xterm")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    let image = &req[0]["input"][0]["content"][0];
+    assert!(
+        image["image_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,")
+    );
+    assert!(image.get("path").is_none());
+    fs::remove_file(dir.join("shot.png")).unwrap();
+    let (out, resumed) = common::run(dir, &["-c", "again"], vec![complete(vec![text("ok")])]).await;
+    assert!(out.status.success());
+    assert_eq!(resumed[0]["input"][0]["content"][0], *image);
+}

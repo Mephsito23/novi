@@ -35,7 +35,14 @@ struct Bash {
     timeout_s: Option<u64>,
 }
 
-pub async fn invoke(call: &Value, dir: &Path, yes: bool, terminal: bool) -> Result<String> {
+pub async fn invoke(
+    call: &Value,
+    dir: &Path,
+    yes: bool,
+    terminal: bool,
+    ui: crate::style::Ui,
+    cfg: &crate::config::Config,
+) -> Result<String> {
     if call["name"] != "bash" {
         return Ok("Unknown tool. Only bash is available; nothing was run.".into());
     }
@@ -50,7 +57,11 @@ pub async fn invoke(call: &Value, dir: &Path, yes: bool, terminal: bool) -> Resu
     {
         return Ok("bash: expected a command and timeout_s in 1..86400; nothing was run".into());
     }
-    if let Some(description) = args.description {
+    if crate::tui::active() {
+        crate::tui::live_tool(&format!("$ {}", crate::style::single(&args.command)));
+    } else if ui.live {
+        ui.command(&args.command, args.description.as_deref(), timeout, !yes);
+    } else if let Some(description) = args.description {
         eprintln!("bash: {description:?}");
     }
     if !yes {
@@ -58,22 +69,57 @@ pub async fn invoke(call: &Value, dir: &Path, yes: bool, terminal: bool) -> Resu
             terminal,
             "Bash requires terminal confirmation or --yes; nothing was run"
         );
-        eprint!(
-            "cwd: {:?}\ncommand: {:?}\nRun without sandbox and send output to the model? [y/N] ",
-            env::current_dir()?,
-            args.command
-        );
-        if !matches!(crate::read_input(false).await?.trim(), "y" | "Y" | "yes") {
+        let allowed = if crate::tui::active() {
+            confirm(&args.command, timeout, true).await?
+        } else {
+            if ui.live {
+                eprintln!(" │  cwd: {:?}", env::current_dir()?);
+                eprint!(
+                    "{} ",
+                    ui.paint(
+                        crate::style::Tone::Warn,
+                        " ├─ Run without sandbox and send output to the model? [y/N]"
+                    )
+                );
+            } else {
+                eprint!(
+                    "cwd: {:?}\ncommand: {:?}\nRun without sandbox and send output to the model? [y/N] ",
+                    env::current_dir()?,
+                    args.command
+                );
+            }
+            matches!(crate::read_input(false).await?.trim(), "y" | "Y" | "yes")
+        };
+        if !allowed {
             bail!("Bash denied; command not run");
         }
     }
-    Ok(execute(&args.command, dir, timeout)
+    let payload = json!({"event":"pre_bash","cwd":env::current_dir()?,"command":args.command,"timeout_s":timeout});
+    for hook in &cfg.hooks.pre_bash {
+        if hook.run(&payload).await.is_err() {
+            return Ok("pre_bash rejected or failed; command not run".into());
+        }
+    }
+    let output = ui
+        .activity("Running Bash")
+        .wait(execute(
+            &args.command,
+            Some(dir),
+            timeout,
+            cfg.key.as_deref(),
+        ))
         .await
-        .unwrap_or_else(|e| format!("bash: {e}; check for partial effects before retrying")))
+        .unwrap_or_else(|e| format!("bash: {e}; check for partial effects before retrying"));
+    crate::extensions::notify(
+        &cfg.hooks.post_bash,
+        json!({"event":"post_bash","command":args.command,"status":output.lines().last()}),
+    )
+    .await;
+    Ok(output)
 }
 
 // Ctrl-C drops the task future; kill the whole group, not just the shell.
-struct ProcessGroup(tokio::process::Child);
+pub struct ProcessGroup(pub tokio::process::Child);
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
         let Some(id) = self.0.id() else { return };
@@ -92,7 +138,41 @@ impl Drop for ProcessGroup {
     }
 }
 
-async fn execute(command: &str, dir: &Path, seconds: u64) -> Result<String> {
+pub async fn confirm(command: &str, timeout: u64, share: bool) -> Result<bool> {
+    let msg = format!(
+        "cwd: {:?} · {timeout}s\n$ {command:?}\nRun without sandbox{}? [y/N]",
+        env::current_dir()?,
+        if share {
+            " and send output to the model"
+        } else {
+            " privately"
+        }
+    );
+    if crate::tui::active() {
+        let (w, h) = crate::style::size();
+        if unicode_width::UnicodeWidthStr::width(msg.as_str()) / w.max(1) + 8 >= h {
+            crate::tui::line!("{msg}");
+            return crate::tui::confirm(
+                "Review the entire command above before approving [y/N]".into(),
+            )
+            .await;
+        }
+        crate::tui::confirm(msg).await
+    } else {
+        eprint!("{msg} ");
+        Ok(matches!(
+            crate::read_input(false).await?.trim(),
+            "y" | "Y" | "yes"
+        ))
+    }
+}
+
+pub async fn execute(
+    command: &str,
+    dir: Option<&Path>,
+    seconds: u64,
+    key: Option<&str>,
+) -> Result<String> {
     let start = Instant::now();
     let (write, mut read) = pipe::pipe()?;
     let fd = write.into_blocking_fd()?;
@@ -105,7 +185,7 @@ async fn execute(command: &str, dir: &Path, seconds: u64) -> Result<String> {
                 Some("HOME" | "PATH" | "LANG" | "USER" | "TMPDIR" | "LC_ALL" | "SHELL" | "TZ")
             )
         }))
-        .env("NOVI_SESSION", dir)
+        .envs(dir.map(|p| ("NOVI_SESSION", p)))
         .stdin(Stdio::null())
         .stdout(fd.try_clone()?)
         .stderr(fd)
@@ -115,6 +195,9 @@ async fn execute(command: &str, dir: &Path, seconds: u64) -> Result<String> {
     let mut group = ProcessGroup(child);
     let mut output = Vec::new();
     let mut truncated = false;
+    let mut last = 0;
+    let mut withheld = false;
+    let mut preview = String::new();
     let capture = async {
         let mut buf = [0; 8192];
         loop {
@@ -122,9 +205,33 @@ async fn execute(command: &str, dir: &Path, seconds: u64) -> Result<String> {
             if n == 0 {
                 break;
             }
-            let keep = n.min(OUTPUT_LIMIT - output.len());
+            let keep = n.min(4_000_000 - output.len());
             output.extend_from_slice(&buf[..keep]);
             truncated |= n != keep;
+            // Redact whole lines before trimming. A label or private key header can cross reads.
+            if crate::tui::active()
+                && !withheld
+                && let Some(newline) = buf[..keep].iter().rposition(|&b| b == b'\n')
+            {
+                let end = output.len() - keep + newline + 1;
+                let lines = String::from_utf8_lossy(&output[last..end]);
+                last = end;
+                withheld = lines.contains("PRIVATE KEY-----");
+                if withheld {
+                    preview.clear();
+                }
+                let mut safe = redact_output(&lines);
+                if let Some(secret) = key {
+                    safe = safe.replace(secret, "[redacted]");
+                }
+                preview += &safe;
+                if preview.len() > OUTPUT_LIMIT {
+                    let cut = preview.ceil_char_boundary(preview.len() - OUTPUT_LIMIT);
+                    preview.drain(..cut);
+                    preview.insert_str(0, "[earlier output omitted]\n");
+                }
+                crate::tui::live_tool(&preview);
+            }
         }
         group.0.wait().await
     };
@@ -144,18 +251,44 @@ async fn execute(command: &str, dir: &Path, seconds: u64) -> Result<String> {
         }
     };
     let mut text = redact_output(&String::from_utf8_lossy(&output));
+    if let Some(secret) = key {
+        text = text.replace(secret, "[redacted]");
+    }
     if truncated {
-        text.push_str("\n[output truncated at 40000 bytes]");
+        text.push_str("\n[output truncated at 4000000 bytes]");
     }
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
     text.push_str(&tail);
+    if let Some(dir) = dir {
+        let save = || -> Result<()> {
+            use std::io::Write;
+            let mut file = tempfile::Builder::new()
+                .prefix("output-")
+                .suffix(".txt")
+                .tempfile_in(dir)?;
+            file.write_all(text.as_bytes())?;
+            file.keep()?;
+            Ok(())
+        };
+        if let Err(err) = save() {
+            crate::tui::line!("novi: could not save tool output: {err}");
+        }
+    }
     Ok(text)
 }
 
+pub fn for_model(mut text: String) -> String {
+    if text.len() > OUTPUT_LIMIT {
+        let tail = text.lines().last().unwrap_or_default().to_owned();
+        text.truncate(text.floor_char_boundary(OUTPUT_LIMIT));
+        text += &format!("\n[output truncated at 40000 bytes]\n{tail}");
+    }
+    text
+}
 // Best effort for accidental disclosure in command output, not a shell sandbox.
-fn redact_output(output: &str) -> String {
+pub fn redact_output(output: &str) -> String {
     if output.contains("PRIVATE KEY-----") {
         return "[output withheld: private key]".into();
     }

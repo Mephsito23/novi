@@ -36,7 +36,9 @@ async fn ordered_calls_edit_context_and_finish_only_on_text() {
     let expected = include_str!("../src/prompt.md")
         .replace("{transcript_path}", path.to_str().unwrap())
         .replace("{image_part}", "an input_image part");
-    assert_eq!(req[0]["instructions"], expected);
+    let prompt = req[0]["instructions"].as_str().unwrap();
+    assert!(prompt.starts_with(&expected));
+    assert!(prompt.contains("<environment>") && prompt.contains("cwd: "));
     let items = &req[1]["input"];
     assert_eq!(items[0]["content"], "short");
     assert_eq!(items[4]["call_id"], "a");

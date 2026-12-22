@@ -81,36 +81,22 @@ pub async fn run_with(
     let mut requests = vec![];
     let server = async {
         loop {
-            let (socket, _) = listener.accept().await.unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
             let response = responses
                 .get(requests.len())
                 .expect("unexpected extra model request");
-            let mut socket = BufReader::new(socket);
-            let mut headers = String::new();
-            while !headers.ends_with("\r\n\r\n") {
-                assert_ne!(socket.read_line(&mut headers).await.unwrap(), 0);
-            }
-            assert!(headers.starts_with("POST /v1/responses "));
-            let header = |name: &str| {
-                headers
-                    .lines()
-                    .filter_map(|line| line.split_once(':'))
-                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                    .map(|(_, v)| v.trim())
-            };
-            assert_eq!(header("authorization"), auth.as_deref());
-            let size = header("content-length").unwrap().parse().unwrap();
-            let mut body = vec![0; size];
-            socket.read_exact(&mut body).await.unwrap();
-            requests.push(serde_json::from_slice(&body).unwrap());
+            requests.push(read_request(&mut socket, auth.as_deref()).await);
             let status = if response.get("error").is_some() {
                 "400 Bad Request"
             } else {
                 "200 OK"
             };
-            let body = response.to_string();
+            let (content_type, body) = match response {
+                Value::String(events) => ("text/event-stream; charset=utf-8", events.clone()),
+                _ => ("application/json", response.to_string()),
+            };
             let reply = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             socket.write_all(reply.as_bytes()).await.unwrap();
@@ -128,4 +114,25 @@ pub async fn run_with(
         String::from_utf8_lossy(&out.stderr)
     );
     (out, requests)
+}
+
+pub async fn read_request(socket: &mut tokio::net::TcpStream, auth: Option<&str>) -> Value {
+    let mut socket = BufReader::new(socket);
+    let mut headers = String::new();
+    while !headers.ends_with("\r\n\r\n") {
+        assert_ne!(socket.read_line(&mut headers).await.unwrap(), 0);
+    }
+    assert!(headers.starts_with("POST /v1/responses "));
+    let header = |name: &str| {
+        headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim())
+    };
+    assert_eq!(header("authorization"), auth);
+    let size = header("content-length").unwrap().parse().unwrap();
+    let mut body = vec![0; size];
+    socket.read_exact(&mut body).await.unwrap();
+    serde_json::from_slice(&body).unwrap()
 }

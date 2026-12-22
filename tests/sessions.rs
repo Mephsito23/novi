@@ -399,3 +399,33 @@ async fn stale_model_reasoning_is_not_sent_after_switching_models() {
     );
     assert_eq!(list(dir)[0]["model"], "new-model");
 }
+
+#[test]
+fn gc_requires_apply_and_never_follows_links_or_removes_active_history() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    legacy(dir, "current", json!({"items":[]}));
+    legacy(dir, "old", json!({"items":[]}));
+    let live = dir.join(".novi/sessions/current");
+    let retained = dir.join("keep.txt");
+    fs::write(&retained, "keep").unwrap();
+    symlink(&retained, live.join("output-link.txt")).unwrap();
+    fs::write(live.join("output-demo.txt"), "demo").unwrap();
+    ok(local(dir, &["sessions", "rm", "old", "-y"]));
+    let trash = dir.join(".novi/trash/old");
+    assert!(trash.is_dir());
+    let preview = ok(local(dir, &["gc", "--days", "0"]));
+    assert!(
+        preview.contains("trash/old")
+            && preview.contains("output-demo.txt")
+            && !preview.contains("output-link")
+    );
+    assert!(trash.exists() && live.join("output-demo.txt").exists());
+    ok(local(dir, &["gc", "--days", "0", "--apply"]));
+    assert!(!trash.exists() && !live.join("output-demo.txt").exists());
+    assert!(retained.exists() && live.join("transcript.json").exists());
+    fails(
+        local(dir, &["update", "--rev", &"1".repeat(40)]),
+        "interactive confirmation",
+    );
+}

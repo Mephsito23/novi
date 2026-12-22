@@ -1,0 +1,171 @@
+//! Terminal-only styling. Never put escape sequences in the transcript.
+use serde::Deserialize;
+use std::{
+    env,
+    io::{self, IsTerminal},
+};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    Auto,
+    Dark,
+    Light,
+}
+
+#[derive(Clone, Copy)]
+pub struct Ui {
+    pub tty: bool,
+    pub live: bool,
+    light: bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum Tone {
+    Accent,
+    Dim,
+    Rule,
+    Success,
+    Error,
+    Warn,
+    Shell,
+    Code,
+    Bold,
+}
+
+impl Ui {
+    pub fn new(theme: Theme) -> Self {
+        let tty = io::stderr().is_terminal();
+        let live = tty
+            && env::var("TERM").is_ok_and(|t| !t.is_empty() && t != "dumb")
+            && env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
+        let light = match theme {
+            Theme::Light => true,
+            Theme::Dark => false,
+            Theme::Auto => env::var("COLORFGBG")
+                .is_ok_and(|v| matches!(v.rsplit(';').next(), Some("7" | "15"))),
+        };
+        Self { tty, live, light }
+    }
+
+    pub fn paint(self, tone: Tone, text: &str) -> String {
+        if !self.live || text.is_empty() {
+            return text.into();
+        }
+        use Tone::*;
+        let (dark, light) = match tone {
+            Accent => ("1;38;5;141", "1;38;5;62"),
+            Dim => ("38;5;247", "38;5;241"),
+            Rule => ("38;5;240", "38;5;250"),
+            Success => ("38;5;78", "38;5;28"),
+            Error => ("38;5;203", "38;5;160"),
+            Warn => ("38;5;215", "38;5;130"),
+            Shell => ("38;5;205", "38;5;162"),
+            Code => ("38;5;111", "38;5;25"),
+            Bold => ("1", "1"),
+        };
+        format!(
+            "\x1b[{}m{text}\x1b[0m",
+            if self.light { light } else { dark }
+        )
+    }
+}
+
+// Leave the last column free so an inline redraw cannot trigger autowrap.
+pub fn size() -> (usize, usize) {
+    let (w, h) = crossterm::terminal::window_size()
+        .map(|s| (s.columns, s.rows))
+        .unwrap_or_default();
+    (
+        if w == 0 {
+            79
+        } else {
+            usize::from(w).saturating_sub(1)
+        },
+        if h == 0 { 24 } else { usize::from(h) },
+    )
+}
+
+pub fn fit(s: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if s.width() <= width {
+        return s.into();
+    }
+    let mut room = width - 1;
+    let mut out = String::new();
+    for g in s.graphemes(true) {
+        if g.width() > room {
+            break;
+        }
+        room -= g.width();
+        out.push_str(g);
+    }
+    out.push('…');
+    out
+}
+
+// Control sequences (including OSC clipboard commands) can span network deltas.
+#[derive(Default)]
+pub enum Filter {
+    #[default]
+    Text,
+    Escape,
+    Csi,
+    String,
+    StringEscape,
+}
+
+impl Filter {
+    pub fn feed(&mut self, text: &str) -> String {
+        let mut out = String::new();
+        for c in text.chars() {
+            *self = match (&*self, c) {
+                (Self::Text, '\x1b') => Self::Escape,
+                (Self::Escape, '[') | (Self::Text, '\u{9b}') => Self::Csi,
+                (Self::Escape, ']' | 'P' | '_' | '^' | 'X') | (Self::Text, '\u{9d}') => {
+                    Self::String
+                }
+                (Self::Escape, _) | (Self::Csi, '@'..='~') => Self::Text,
+                (Self::Csi, _) => Self::Csi,
+                (Self::StringEscape, '\\') | (Self::String, '\x07' | '\u{9c}') => Self::Text,
+                (Self::String, '\x1b') => Self::StringEscape,
+                (Self::String | Self::StringEscape, _) => Self::String,
+                (Self::Text, _) => {
+                    if c == '\n' || c == '\t' || !c.is_control() {
+                        out.push(c);
+                    }
+                    Self::Text
+                }
+            };
+        }
+        out
+    }
+}
+
+pub fn clean(s: &str) -> String {
+    Filter::default().feed(s)
+}
+pub fn single(s: &str) -> String {
+    clean(s).replace(['\n', '\t'], " ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn width_and_control_sequences_use_display_cells() {
+        assert_eq!(fit("测试AB", 5), "测试…");
+        assert_eq!(fit("👩‍💻测试", 3), "👩‍💻…");
+        let mut filter = Filter::default();
+        assert_eq!(filter.feed("ok\x1b[2"), "ok");
+        assert_eq!(filter.feed("J\x1b]52;c;"), "");
+        assert_eq!(filter.feed("private\x1b"), "");
+        assert_eq!(filter.feed("\\done\r\n"), "done\n");
+    }
+}
