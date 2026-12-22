@@ -1,32 +1,30 @@
-use crate::{
-    bash,
-    config::Config,
-    model::Model,
-    transcript::{Transcript, message},
-};
+use crate::{bash, config::Config, model::Model, session::Session, transcript::message};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{collections::HashSet, time::Instant};
 
 pub struct Agent {
     model: Model,
-    transcript: Transcript,
+    pub session: Session,
     yes: bool,
     terminal: bool,
     max_turns: usize,
-    turn: usize,
     start: Instant,
-    input: u64,
-    cached: u64,
-    output: u64,
-    cost: Option<f64>,
     seen: HashSet<String>,
 }
 
 impl Agent {
-    pub fn new(yes: bool, terminal: bool, max_turns: usize) -> Result<Self> {
-        let config = Config::load()?;
-        let transcript = Transcript::new()?;
+    pub fn new(
+        mut session: Session,
+        config: Config,
+        yes: bool,
+        terminal: bool,
+        max_turns: usize,
+    ) -> Result<Self> {
+        session.check_cwd()?;
+        session.recover()?;
+        let transcript = &session.transcript;
+        let seen = session.seen_calls()?;
         let model = Model::new(
             config,
             transcript
@@ -41,32 +39,29 @@ impl Agent {
         );
         Ok(Self {
             model,
-            transcript,
+            session,
             yes,
             terminal,
             max_turns,
-            turn: 0,
             start: Instant::now(),
-            input: 0,
-            cached: 0,
-            output: 0,
-            cost: Some(0.),
-            seen: HashSet::new(),
+            seen,
         })
     }
 
     pub async fn submit(&mut self, task: &str) -> Result<String> {
-        self.transcript
-            .append(vec![message("user", &self.model.redact(task.to_owned()))])?;
+        self.session.start(
+            &self.model.redact(task.to_owned()),
+            &self.model.config.model,
+        )?;
         let mut empty = 0;
         for _ in 0..self.max_turns {
-            self.turn += 1;
-            let response = match self.model.call(self.transcript.items()).await {
+            self.session.info.turns += 1;
+            let response = match self.model.call(self.session.transcript.items()).await {
                 Ok(response) => response,
                 Err(e) => {
                     let status = e.downcast_ref::<reqwest::Error>().and_then(|e| e.status());
                     if matches!(status.map(|s| s.as_u16()), Some(400 | 422))
-                        && self.transcript.revert()?
+                        && self.session.transcript.revert()?
                     {
                         eprintln!("novi: rejected transcript edit; restored previous context");
                         continue;
@@ -74,8 +69,9 @@ impl Agent {
                     return Err(e);
                 }
             };
-            self.transcript.accepted();
+            self.session.transcript.accepted();
             let status = self.account(&response.usage);
+            self.session.save_info()?;
             let mut turn = response.digest(&mut self.seen)?;
             let done = turn.calls.is_empty() && !turn.incomplete;
             if done && turn.reply.trim().is_empty() {
@@ -87,15 +83,21 @@ impl Agent {
             if !done && !turn.reply.is_empty() {
                 eprintln!("{}", turn.reply);
             }
+            let tools = !turn.calls.is_empty();
+            if tools {
+                self.session.checkpoint(&turn.items)?;
+            }
             for index in turn.calls {
                 let call = &turn.items[index];
                 let output =
-                    bash::invoke(call, &self.transcript.dir, self.yes, self.terminal).await?;
+                    bash::invoke(call, &self.session.transcript.dir, self.yes, self.terminal)
+                        .await?;
                 turn.items.push(json!({
                     "type": "function_call_output",
                     "call_id": call["call_id"],
                     "output": self.model.redact(output)
                 }));
+                self.session.checkpoint(&turn.items)?;
             }
             if turn.incomplete {
                 turn.items.push(message(
@@ -104,7 +106,10 @@ impl Agent {
                 ));
             }
             turn.items.push(message("developer", &status));
-            self.transcript.append(turn.items)?;
+            self.session.append(turn.items)?;
+            if tools {
+                self.session.finish_tools()?;
+            }
             eprintln!("{status}");
             if done {
                 return Ok(turn.reply);
@@ -114,17 +119,21 @@ impl Agent {
     }
 
     fn account(&mut self, usage: &Value) -> String {
+        let info = &mut self.session.info;
         let context = usage["input_tokens"].as_u64().unwrap_or_default();
-        self.input += context;
-        self.cached += usage["input_tokens_details"]["cached_tokens"]
+        info.input_tokens += context;
+        info.cached_tokens += usage["input_tokens_details"]["cached_tokens"]
             .as_u64()
             .unwrap_or_default();
-        self.output += usage["output_tokens"].as_u64().unwrap_or_default();
-        self.cost = self
-            .cost
+        info.output_tokens += usage["output_tokens"].as_u64().unwrap_or_default();
+        info.cost_usd = info
+            .cost_usd
             .zip(usage["cost_usd"].as_f64())
             .map(|(a, b)| a + b);
-        let cost = self.cost.map(|c| format!(" | ${c:.4}")).unwrap_or_default();
+        let cost = info
+            .cost_usd
+            .map(|c| format!(" | ${c:.4}"))
+            .unwrap_or_default();
         let window = self
             .model
             .config
@@ -133,10 +142,10 @@ impl Agent {
             .unwrap_or_default();
         format!(
             "[harness] turn {} | context {context}{window} tokens | total in {} (cached {}) out {}{cost} | {:.1} min elapsed",
-            self.turn,
-            self.input,
-            self.cached,
-            self.output,
+            info.turns,
+            info.input_tokens,
+            info.cached_tokens,
+            info.output_tokens,
             self.start.elapsed().as_secs_f64() / 60.
         )
     }

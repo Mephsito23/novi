@@ -1,11 +1,9 @@
+use crate::session::{read, write};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::Write;
-use std::{
-    env, fs,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
 pub fn message(role: &str, text: &str) -> Value {
@@ -17,6 +15,21 @@ struct History {
     items: Vec<Value>,
 }
 
+fn parse(bytes: &[u8]) -> Result<History> {
+    let history: History = if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[') {
+        History {
+            items: serde_json::from_slice(bytes)?,
+        }
+    } else {
+        serde_json::from_slice(bytes)?
+    };
+    ensure!(
+        history.items.iter().all(Value::is_object),
+        "expected a list of objects"
+    );
+    Ok(history)
+}
+
 pub struct Transcript {
     pub dir: PathBuf,
     history: History,
@@ -25,21 +38,43 @@ pub struct Transcript {
 }
 
 impl Transcript {
-    pub fn new() -> Result<Self> {
-        let home = env::var_os("HOME").context("HOME is required")?;
-        let sessions = Path::new(&home).join(".novi/sessions");
-        fs::create_dir_all(&sessions)?;
-        let dir = tempfile::Builder::new()
-            .prefix("session-")
-            .tempdir_in(sessions)?
-            .keep()
-            .canonicalize()?;
-        Ok(Self {
-            dir,
+    pub fn new(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_owned(),
             history: History::default(),
             saved: Vec::new(),
             fallback: None,
-        })
+        }
+    }
+
+    pub fn open(dir: &Path) -> Result<Self> {
+        let mut transcript = Self::new(dir);
+        let bytes = read(&transcript.path())?.context("missing transcript.json")?;
+        transcript.history =
+            parse(&bytes).context("invalid transcript.json; original left untouched")?;
+        if let Some(old) = read(&dir.join("last_good.json"))?
+            && old != bytes
+        {
+            transcript.fallback = Some(parse(&old).context("invalid last_good.json")?);
+        }
+        transcript.saved = bytes;
+        Ok(transcript)
+    }
+
+    pub fn copy_from(&mut self, src: &Self) -> Result<()> {
+        self.history = parse(&src.saved)?;
+        if let Some(old) = &src.fallback {
+            self.fallback = Some(History {
+                items: old.items.clone(),
+            });
+        }
+        self.save()
+    }
+
+    pub fn drop_reasoning(&mut self) {
+        for h in std::iter::once(&mut self.history).chain(self.fallback.iter_mut()) {
+            h.items.retain(|item| item["type"] != "reasoning");
+        }
     }
 
     pub fn path(&self) -> PathBuf {
@@ -51,30 +86,28 @@ impl Transcript {
 
     fn save(&mut self) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(&self.history)?;
-        let mut tmp = NamedTempFile::new_in(&self.dir)?;
-        tmp.write_all(&bytes)?;
-        tmp.persist(self.path())?;
+        let good = self.dir.join("last_good.json");
+        if let Some(old) = &self.fallback {
+            write(&good, &serde_json::to_vec_pretty(old)?)?;
+        } else {
+            write(&good, &bytes)?;
+        }
+        write(&self.path(), &bytes)?;
         self.saved = bytes;
         Ok(())
     }
 
-    // The file contains the previous request. An edit replaces that prefix only.
-    // Preserve this turn's tool results even if the API later rejects the edit.
+    // An edit replaces only the prefix on disk, never the new model or tool results.
     pub fn append(&mut self, tail: Vec<Value>) -> Result<()> {
-        let path = self.path();
         if !self.saved.is_empty() {
-            ensure!(
-                path.symlink_metadata()?.is_file(),
-                "expected a regular transcript file"
-            );
-            let bytes = fs::read(&path)?;
+            let bytes = read(&self.path())?.context("missing transcript.json")?;
             if bytes != self.saved {
-                match serde_json::from_slice::<History>(&bytes) {
-                    Ok(edited) if edited.items.iter().all(Value::is_object) => {
+                match parse(&bytes) {
+                    Ok(edited) => {
                         let old = std::mem::replace(&mut self.history, edited);
                         self.fallback.get_or_insert(old);
                     }
-                    _ => {
+                    Err(_) => {
                         let mut backup = NamedTempFile::new_in(&self.dir)?;
                         backup.write_all(&bytes)?;
                         let (_, path) = backup.keep()?;
