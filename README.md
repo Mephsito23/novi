@@ -16,43 +16,59 @@ printf '解释 Rust 的 Result' | ./target/debug/novi
 
 ## 终端界面
 
-运行 `cargo run -q` 进入对话。支持终端交互时，novi 使用独立的终端屏幕，对话在上方滚动，活动提示、输入框和页脚固定在底部。退出时恢复原有终端并回写最近的对话（最多 5,000 行）。欢迎区显示版本、工作目录和 Bash 授权模式。输入栏下方显示模型、已配置的推理强度和快捷键。收到模型用量后，页脚显示最近一次任务请求的输入 Token 数。这个值与累计用量分开统计。已知窗口时显示占用条或百分比，空间足够且有费用数据时显示累计费用。
+运行 `cargo run -q` 进入对话。支持终端交互时，novi 使用独立的终端屏幕，对话在上方滚动，活动提示、输入框和页脚固定在底部。退出时恢复原有终端并回写最近的对话（最多 5,000 行）。欢迎区显示版本、工作目录、Bash 授权模式、模型、协议、主机和凭据来源，不显示密钥值。输入栏下方显示模型、已配置的推理强度和快捷键。收到模型用量后，页脚显示最近一次任务请求的输入 Token 数。这个值与累计用量分开统计。已知窗口时显示占用条或百分比，空间足够且有费用数据时显示累计费用。
 
 | 按键 | 作用 |
 | --- | --- |
-| `/` | 筛选本地命令；↑ ↓ 选择、Tab 填入、Enter 确认、Esc 收起 |
-| `?` | 空输入时显示或隐藏快捷键 |
-| ↑ ↓、Ctrl+R | 浏览和搜索当前目录最近 100 个会话中的文本输入，最多 300 个去重条目。跳过图片、命令、超过 64 KiB 的消息 |
-| PgUp / PgDn、鼠标滚轮、End | 翻阅对话；End 回到最新位置 |
-| Ctrl+F | 搜索对话，Enter 后用 n/N 或 ↑↓ 按匹配项跳转，Esc 退出 |
+| `/` | 按前缀和内部子串筛选命令，↑↓ 或 Ctrl+P/N 选择，Tab 填入，Enter 确认，Esc 收起 |
+| `?` | 空输入时打开帮助，↑↓ 翻页，Esc 或 `?` 关闭 |
+| ↑ ↓、Ctrl+R | 多行草稿先按显示列上下移动，到边界后浏览历史。Ctrl+R 搜索，选中后按 ↑ 可找回被替换的草稿 |
+| PgUp / PgDn、滚轮、End | 翻阅对话，End 返回最新位置 |
+| Ctrl+F | 搜索对话，Enter 后用 n/N、Ctrl+P/N 或 ↑↓ 按匹配项跳转，Esc 退出 |
 | Ctrl+O | 展开或收起所有命令组，查看各条命令与输出 |
 | ← →、Home / End | 按字形移动，跳到输入开头或末尾 |
-| Alt+Enter、Ctrl+J 或反斜杠后按 Enter | 插入换行；支持终端的括号粘贴模式，多行粘贴后按 Enter 发送 |
-| 鼠标拖动、双击 | 拖动高亮，释放后复制。双击选词或路径。复制时去除线程线并连接软换行 |
-| Alt+↑↓、Ctrl+L | 按用户消息跳转、强制清屏重绘 |
-| Ctrl+_、Ctrl+Y | 撤销、重做，最多保留 100 步。折叠文本和图片可整体移动光标、删除、恢复 |
-| Ctrl/Alt+←→、Alt+B/F | 按空白分隔的词移动。Ctrl+W、Alt+退格向前删除，Alt+D 向后删除 |
-| Ctrl+G、Ctrl+X 后 Ctrl+E | 空闲时用 `$VISUAL`、`$EDITOR` 或 vi 编辑纯文本草稿，折叠文本会展开。含图片时保留草稿并提示 |
+| Alt+Enter、Ctrl+J 或反斜杠后按 Enter | 插入换行 |
+| 鼠标拖动、双击 | 拖动高亮，释放后复制。双击选词或路径 |
+| Alt+↑↓、Ctrl+↑↓、Ctrl+L | 按用户消息跳转、强制清屏重绘 |
+| Ctrl+_、Ctrl+Y | 撤销、重做，最多 100 步。折叠文本和图片可整体删除和恢复 |
+| Ctrl/Alt+←→、Alt+B/F | 按词移动。Ctrl+W、Alt+退格向前删除，Alt+D 向后删除 |
+| Shift+方向键 | 选择输入文本。Ctrl+C 复制、Ctrl+X 剪切到内部寄存器，Ctrl+Y 优先重做，没有重做记录时粘贴 |
+| Ctrl+G、Ctrl+X 后 Ctrl+E | 用 `$VISUAL`、`$EDITOR` 或 vi 编辑草稿，任务运行中也可用。折叠文本会展开，保留图片标记即可保留附件。Vim、nano、Emacs、VS Code 等支持末尾定位 |
 | Ctrl+Z | 空闲时挂起，在支持作业控制的 shell 中用 `fg` 恢复 |
 | Ctrl+V | 从系统剪贴板读取图片，插入 `[Image #1]` |
-| Alt+P | 空草稿时打开模型选择器 |
-| Ctrl+U | 清空正在编辑的内容 |
-| Esc、Ctrl+C | 任务运行时停止当前轮并返回输入框。Esc 优先收起菜单；空闲时 Ctrl+C 清空草稿，空输入时中断退出 |
-| Ctrl+D | 空闲且输入为空时退出 |
+| Alt+P | 空闲时打开模型选择器，切换或取消后恢复原草稿和光标 |
+| Ctrl+U、Esc Esc | 清空草稿。两次 Esc 需在 1 秒内，Esc 优先关闭菜单 |
+| Esc、Ctrl+C | 任务运行时停止当前轮。空闲时 Ctrl+C 清空草稿，空输入时在 1.5 秒内连按两次 Ctrl+C 中断退出 |
+| Ctrl+D | 空闲且输入为空时退出。任务运行且输入为空时，在 3 秒内连按两次停止任务并退出 |
+
+默认从当前目录的最近 100 个会话读取最多 300 条去重输入历史。可在用户配置中设置 `"cross_project_history": true`，当前目录优先，其他目录排在后面。文件图片在输入历史中还原为路径，剪贴板图片只保留随附文字。重新发送路径时从当前目录读取，恢复会话时使用已保存的快照。
 
 粘贴超过 1,500 个字符或 20 行的文本会显示 `[Pasted text #1 +60 lines]` 一类占位符，发送时恢复原文。输入 `@` 触发路径补全，Tab 或 Enter 选中，目录可继续下钻。按路径前缀、文件名前缀、子串、字符顺序匹配排序。索引缓存 15 秒，最多访问 30,000 个目录项，遵守忽略规则，跳过隐藏项、符号链接、常见凭据和生成目录。和 FreeHand 一样，文件引用只插入路径，需要读取文件时仍走工具授权。
 
-在支持括号粘贴的终端拖入一张当前目录内的图片，或用 Ctrl+V 粘贴截图。文件支持 PNG、JPEG、GIF、WebP，单文件最多 20 MB、40 MP，每条消息最多 8 张。超过 4 MB 或长边 4096 像素时缩小，重新编码可能丢失动画或元数据。发送时随 `input_image` 写入会话，恢复和分支直接复用快照。`/context show` 隐藏图片数据，编辑器会显示完整的 data URL。不要把凭据截图作为附件。也可在会话的 user 消息中加入 `{"type":"input_image","path":"shot.png"}`。下次请求前会确认实际路径，批准后转换为内嵌快照。非交互或目录外路径会被拒绝，`--yes` 不代替图片确认。
+**全屏输入中的图片路径会作为附件发送。** 可在消息中写 `对比 a.png 和 "b b.jpg"`，用 `@` 补全，或在支持括号粘贴的终端一次拖入多张图片。Ctrl+V 可粘贴截图。只允许读取当前工作目录内的文件，符号链接解析后也必须在目录内。若只想提及路径，请用反引号包住文件名。代码围栏和折叠粘贴的正文不扫描图片。不要发送含凭据的截图。
+
+支持 PNG、JPEG、GIF、WebP，单文件最多 20 MB、40 MP，每条消息最多 8 张。自动校正 EXIF 方向，长边超过 4096 像素或文件超过发送预算时缩小。重新编码可能丢失动画或元数据。发送预算默认每张 4 MB，可用 `image_max_bytes` 设置全局值，用 `model_image_max_bytes` 按完整模型 ID 覆盖。最终不超过 4 MB 和服务目录报告的 `image_max_bytes`。
+
+```json
+{
+  "image_max_bytes": 3000000,
+  "model_image_max_bytes": {"local/vision": 1500000}
+}
+```
+
+输入和历史回放显示图片名、像素尺寸和大小。新附件在会话 `images/` 中单独保存，历史日志记录引用，分支复制快照。`transcript.json` 仍使用兼容 API 的内嵌 data URL。`/context show` 隐藏图片数据。若服务以 HTTP 400/422 拒绝图片，优先回滚尚未确认的上下文编辑，否则将当前上下文中的图片替换为文字标记，保留原始附件，在请求预算内尝试一次纯文本请求。
+
+也可在会话的 user 消息中加入 `{"type":"input_image","path":"shot.png"}`。下次请求前会确认实际路径，批准后转换为内嵌快照。非交互或目录外路径会被拒绝，`--yes` 不代替图片确认。
 
 **请求期间仍可输入。** 输入普通消息后按 Enter 排队；输入框为空时按 ↑ 可撤回最后一条尚未交付的消息。工具批次结束后，追问随下一次模型请求发送。如果模型已经给出最终回复，排队消息会合并为下一轮。仅输入但未按 Enter 的草稿不会自动发送。授权确认使用独立输入区，不会把草稿、队列或括号粘贴内容当成确认答复。
 
 **请求失败不会关闭交互会话。** 例如网关返回 `response.failed` / 502 时，novi 在对话中显示错误，保留已经提交的用户消息，未交付的追问放回输入框。HTTP 429/502/503/504 或建连失败在请求预算内最多重试两次，等待 1、2 秒，可用 Esc 中断。流内 `response.failed`、断流、超时和压缩后的请求失败不自动重试。单次命令和管道任务出错时仍返回非零退出码。
 
-`/resume` 和 `--resume` 可用方向键选择会话，也可以输入编号、ID 或标题筛选，Enter 确认、Esc 取消。`/theme auto`、`/theme dark`、`/theme light` 只改变当前进程的配色。要持久设置，在 `~/.novi/config.json` 顶层加入 `"theme": "light"` 等。`auto` 根据 `COLORFGBG` 的背景色选择，无法判断时用深色。
+`/resume` 和 `--resume` 可用方向键选择会话，也可以输入编号、ID 或标题筛选，Enter 确认、Esc 取消。`/theme` 打开主题选择器。`/theme auto`、`/theme dark`、`/theme light`、`/mouse` 和 `/vim` 的选择会保存到 `~/.novi/config.json`，对应 `theme`、`mouse` 和 `editor_mode`（`emacs` 或 `vim`）。自动主题在启动、获得焦点和每隔约 3 秒通过 OSC 11 查询终端背景，不支持时回退到 `COLORFGBG`，再回退到深色。
 
-全屏界面实时预览文本，回复完成后渲染标题、粗体、链接、引用、列表、分隔线、表格及围栏代码。按终端单元格计算列宽并处理常见中文标点。代码支持 Rust、Python、JS/TS、Go、C/C++、Java、Shell、JSON 的基础词法着色。表格太宽时保留原文。表格列宽按消息完成时的终端宽度计算。
+全屏界面在流式预览、回复完成和历史回放时共用 Markdown 渲染。标题、粗体、链接、引用、列表、分隔线、表格及围栏代码会在接收期间显示。终端宽度改变时用原文重新排版，表格太宽时保留原文。围栏代码用 syntect 识别多行注释、字符串和语法作用域。TS/TSX 复用 JavaScript 语法。未知语言及超过 8192 字节的单行使用普通代码色。
 
-工具运行时预览已脱敏的完整行，连续命令聚合为读取、搜索、列目录和其他命令的计数，失败时显示命令和末尾输出。分类只用于显示。授权提示仍展示完整命令。`!command` 在本地执行，结果随下一条消息发送。`!!command` 只在终端显示，不写入会话、输入历史或逐命令输出文件。两种方式均沿用 Bash 确认和环境限制，私有模式不会隔离命令本身的文件和网络副作用。
+工具运行时预览已脱敏的完整行，连续命令聚合为读取、搜索、列目录和其他命令的计数，失败时显示命令和末尾输出。分类只用于显示。授权提示仍展示完整命令。命令前留空格可按普通文本发送。`!command` 在本地执行，结果随下一条消息发送。`!!command` 只在终端显示，不写入会话、输入历史或逐命令输出文件。两种方式均沿用 Bash 确认和环境限制，私有模式不会隔离命令本身的文件和网络副作用。
 
 设置 `NO_COLOR=1`、`TERM=dumb` 或未设置 `TERM` 时，使用原有的纯文本输入和状态行。stderr 不是终端时不启用交互编辑器或动态显示。重定向 stdout 保留最终答案的原始 Markdown，不插入界面装饰。
 
@@ -62,7 +78,7 @@ printf '解释 Rust 的 Result' | ./target/debug/novi
 
 在 `~/.novi/config.json` 顶层可设置 `"context_bar": "wide"`（默认）、`"line"`（短线）或 `"block"`（块状）。填充按未取整的比例计算，线条达到 0.5% 时至少亮一格。窗口为 922,000 时，389 和 506 个输入 Token 都显示 0%，空间足够时旁边的数字会随请求更新。
 
-编辑上下文后，如有上次的实际输入量和窗口大小，页脚暂时用 `≈` 显示[编辑后的估算](src/context.rs)。文本按编辑前后 JSON 字符数的比例缩放，排除图片数据，每张图片约计 1,500 Token。连续编辑以上次估算为基准。下一次主请求返回后，恢复使用服务报告的用量。此估算只用于显示。`/status` 可查看最近报告的实际输入量、窗口大小和会话累计用量。
+编辑上下文后，如有上次的实际输入量和窗口大小，页脚暂时用 `≈` 显示[编辑后的估算](src/context.rs)。文本按编辑前后 JSON 字符数的比例缩放，排除图片数据，每张图片约计 1,500 Token。连续编辑以上次估算为基准。下一次主请求返回后，恢复使用服务报告的用量。此估算只用于显示。手动编辑和模型编辑分别标明来源，显示 Token 差额、相对变化和图片数量变化。已知窗口、占用变化超过 0.5 个百分点且空间足够时，进度条会移到输入框上方演示变化，再回到页脚。按键可跳过动画。`/status` 可查看最近报告的实际输入量、窗口大小和会话累计用量。
 
 ## 会话管理
 
@@ -88,6 +104,7 @@ novi sessions rename ID '项目分析'
 novi sessions fork ID                # 仅创建分支，输出新 ID
 novi sessions export ID              # Markdown 输出到 stdout
 novi sessions export ID -o notes.md  # 不覆盖已有文件
+novi sessions export ID --html -o notes.html  # 自包含网页，包含历史图片
 novi sessions rm ID                  # 确认后移至回收站；脚本需显式加 -y
 novi sessions --trash
 novi sessions restore ID
@@ -109,7 +126,7 @@ novi sessions restore ID
 | `/effort 等级` | `default` 清除覆盖，或 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`。实际支持取决于模型协议 |
 | `/thinking [titles/full/off]` | 全屏模式显示服务返回的推理摘要标题、完整摘要或关闭，无参数轮换。任务期间也可用 |
 | `/copy [N]`、`/copy code [N]` | 倒数第 N 条回复，默认最近一条。多段代码先列出编号，再按显示顺序选择 |
-| `/vim [on/off]` | 基础 Vim 模式。Esc 进入 Normal，支持 `h l w b 0 $ x u` 和 Ctrl+R，`i a I A` 返回 Insert |
+| `/vim [on/off]` | Esc 进入 Normal。支持 `hjkl`、`w b e 0 $ G`、`dd dw ciw yy p P`、`u` 和 Ctrl+R，`v/V` 选择字符或整行，`i a I A o O` 进入 Insert。仅覆盖常用 Vim 编辑操作 |
 | `/trust`、`/skills` | 显示信任状态、列出技能。可用 `/技能名` 或在文中引用技能名 |
 | `/init`、`/review` | 发送项目指令编写、未提交变更审查模板，消耗模型用量 |
 | `/mcp [服务器 [工具]]` | 查看服务器、工具列表或工具详情 |
@@ -117,9 +134,9 @@ novi sessions restore ID
 | `/mouse [on/off]` | 开关鼠标捕获；关闭后可用终端原生选择复制 |
 | `/context` | 在终端编辑器中打开当前会话的 `transcript.json`，纯文本模式下只读查看 |
 | `/context show` | 在对话内只读查看会话路径、用量及上下文，隐藏加密推理项 |
-| `/export [文件名]` | 导出当前历史；不指定路径时打印 Markdown |
+| `/export [文件名]` | 指定 `.html` 文件时内嵌图片，其他文件及无参数时导出 Markdown |
 | `/delete` | 确认后将当前会话移到回收站 |
-| `/theme auto\|dark\|light` | 切换当前运行的终端配色 |
+| `/theme auto\|dark\|light` | 打开选择器或直接设置并保存主题 |
 | `/help`、`/exit` | 查看帮助、退出。`/quit` 也可退出 |
 
 在全屏对话中执行 `/context`，novi 依次选用 `$VISUAL`、`$EDITOR`、`vi`。编辑器会看到完整的会话文件，包括服务返回的加密推理项。使用图形编辑器时请设置等待关闭的参数，例如 `EDITOR="code --wait"`。退出编辑器后回到对话，已保存的有效修改随下一条消息发送，格式错误的内容会单独备份并恢复之前的文件。打开编辑器本身不会请求模型。
@@ -246,13 +263,13 @@ novi 在每次任务请求前检查上下文大小。默认不设置提前压缩
   "trusted_projects": ["/absolute/project"],
   "show_thinking": "titles",
   "notify": "bell",
-  "status_line": {"command": "printf 'local status'", "timeout_s": 2},
+  "status_line": {"command": "printf 'local status'", "timeout_s": 2, "refresh_s": 5},
   "hooks": {"pre_bash": ["/absolute/check-command"], "post_turn": ["/absolute/report"]},
   "mcp_servers": {"demo": {"command": "/absolute/mcp-server", "args": []}}
 }
 ```
 
-`status_line` 每隔 5 秒刷新，输出只显示在页脚上方。任务超过 30 秒默认响铃，`notify` 可设 `off` 或 macOS 的 `system`。`on_session_start`、`pre_bash`、`post_bash`、`post_turn` 从 stdin 接收 JSON，`pre_bash` 失败会阻止模型命令，即使指定 `--yes`。手动的 `!`、`!!` 不触发模型钩子。钩子默认 5 秒，输出限 64 KiB。MCP 使用 stdio JSON-RPC，每次调用独立启动，超时 120 秒，输出限 4 MB。模型仍通过获准的 Bash 调用 `novi mcp`，需要将 novi 放入 PATH。
+`status_line` 默认每隔 5 秒刷新，可用 `refresh_s` 调整（1 到 86400 秒）。标准输入为 JSON，包含 cwd、模型、忙闲状态、耗时，以及会话建立后的会话 ID、协议、推理强度、上下文、累计输入输出和费用等。输出只显示在页脚上方。任务超过 30 秒默认响铃，`notify` 可设 `off` 或 macOS 的 `system`。`on_session_start`、`pre_bash`、`post_bash`、`post_turn` 从 stdin 接收 JSON，`pre_bash` 失败会阻止模型命令，即使指定 `--yes`。手动的 `!`、`!!` 不触发模型钩子。钩子默认 5 秒，输出限 64 KiB。MCP 使用 stdio JSON-RPC，每次调用独立启动，超时 120 秒，输出限 4 MB。模型仍通过获准的 Bash 调用 `novi mcp`，需要将 novi 放入 PATH。
 
 ## 其他协议和工具
 
@@ -278,7 +295,7 @@ novi update                             # 显示更新方式，不修改源码�
 
 ## 来源和依赖
 
-初始 [prompt.md](src/prompt.md)、终端交互、压缩及 Copilot 适配器参考 FreeHand，压缩部分含 pi-mono 算法与提示词，许可见 [LICENSE-FreeHand](LICENSE-FreeHand) 和 [LICENSE-pi-mono](LICENSE-pi-mono)。使用 `ignore` 处理项目忽略规则，`arboard` 访问剪贴板，`image` 和 `base64` 校验、缩放和编码附件，`tokio-tungstenite` 实现可选 WebSocket，macOS 的 `security-framework` 访问钥匙串。
+初始 [prompt.md](src/prompt.md)、终端交互、压缩及 Copilot 适配器参考 FreeHand，压缩部分含 pi-mono 算法与提示词，许可见 [LICENSE-FreeHand](LICENSE-FreeHand) 和 [LICENSE-pi-mono](LICENSE-pi-mono)。使用 `syntect` 解析多语言语法，`rustix` 获取实际显示终端的窗口尺寸，`ignore` 处理项目忽略规则，`arboard` 访问剪贴板，`image` 和 `base64` 校验、缩放和编码附件，`tokio-tungstenite` 实现可选 WebSocket，macOS 的 `security-framework` 访问钥匙串。
 
 ## 验证
 

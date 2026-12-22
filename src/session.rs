@@ -34,7 +34,7 @@ pub struct Info {
     pub compaction_usage: Option<crate::compaction::Usage>,
 }
 
-fn directory(path: PathBuf) -> Result<PathBuf> {
+pub(crate) fn directory(path: PathBuf) -> Result<PathBuf> {
     if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&path)
         && e.kind() != ErrorKind::AlreadyExists
     {
@@ -327,6 +327,7 @@ impl Session {
             ..self.info.clone()
         };
         branch.transcript.copy_from(&self.transcript)?;
+        crate::attachments::copy(&self.transcript.dir, &branch.transcript.dir)?;
         for name in ["history.jsonl", "pending.json"] {
             if let Some(bytes) = read(&self.transcript.dir.join(name))? {
                 write(&branch.transcript.dir.join(name), &bytes)?;
@@ -380,13 +381,19 @@ impl Session {
         self.finish_tools()
     }
 
-    pub fn start(&mut self, task: &str, model: &str, draft: &crate::tui::Draft) -> Result<()> {
+    pub fn start(
+        &mut self,
+        task: &str,
+        service: &crate::model::Model,
+        draft: &crate::tui::Draft,
+    ) -> Result<()> {
+        let model = &service.config.model;
         self.check_cwd()?;
         self.info.cwd = Some(env::current_dir()?);
         if self.info.title.is_empty() {
             self.info.title = title(task);
         }
-        if !self.info.model.is_empty() && self.info.model != model {
+        if !self.info.model.is_empty() && self.info.model != *model {
             self.transcript.drop_reasoning();
             self.info.last_context_tokens = None;
         }
@@ -396,12 +403,21 @@ impl Session {
             .as_array_mut()
             .context("invalid user message")?;
         for url in draft.images() {
+            let url = crate::tui::fit_image(url, service.config.image_limit)?;
             parts.push(json!({"type":"input_image","image_url":url}));
         }
-        self.append(vec![item])
+        if draft.images().next().is_some() {
+            let entry = crate::attachments::journal(&self.transcript.dir, &item, draft, service)?;
+            self.append_record(vec![item], Some(entry))
+        } else {
+            self.append(vec![item])
+        }
     }
 
     pub fn append(&mut self, items: Vec<Value>) -> Result<()> {
+        self.append_record(items, None)
+    }
+    fn append_record(&mut self, items: Vec<Value>, entry: Option<Value>) -> Result<()> {
         let path = self.transcript.dir.join("history.jsonl");
         let mut journal = OpenOptions::new()
             .append(true)
@@ -416,7 +432,7 @@ impl Session {
             }
         }
         for item in &items {
-            record(&mut journal, item)?;
+            record(&mut journal, entry.as_ref().unwrap_or(item))?;
         }
         self.transcript.append(items)?;
         self.info.updated_at = Utc::now();
@@ -476,7 +492,7 @@ fn record(file: &mut File, item: &Value) -> Result<()> {
     Ok(())
 }
 
-fn render(out: &mut String, item: &Value) {
+pub(crate) fn render(out: &mut String, item: &Value) {
     if matches!(item["role"].as_str(), Some("user" | "assistant")) {
         let role = if item["role"] == "user" {
             "You"
@@ -496,10 +512,13 @@ fn render(out: &mut String, item: &Value) {
     }
 }
 
-// Read only the current project's journal, not the editable model context.
-pub fn input_history() -> Result<Vec<String>> {
+// Read user journals in project order. Other folders are opt-in.
+pub fn input_history(all: bool) -> Result<Vec<String>> {
     let mut history = Vec::new();
-    for row in list(false, false)?.into_iter().take(100) {
+    let cwd = env::current_dir()?;
+    let mut rows = list(all, false)?;
+    rows.sort_by_key(|r| r.cwd.as_ref() != Some(&cwd));
+    for row in rows.into_iter().take(100) {
         let path = root(false)?.join(row.id).join("history.jsonl");
         let Ok(file) = OpenOptions::new()
             .read(true)
@@ -516,11 +535,13 @@ pub fn input_history() -> Result<Vec<String>> {
             if line.len() <= 128000
                 && let Ok(item) = serde_json::from_str::<Value>(&line)
                 && item["role"] == "user"
-                && !item["content"]
-                    .as_array()
-                    .is_some_and(|parts| parts.iter().any(|p| p["type"] == "input_image"))
             {
-                let s = crate::style::clean(&text(&item));
+                let s = crate::style::clean(
+                    &item["input_history"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| text(&item)),
+                );
                 // Recalling a message must not turn it into a local command.
                 if !s.is_empty()
                     && s.len() <= 65536

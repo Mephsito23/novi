@@ -284,3 +284,35 @@ impl Project {
         Ok((!notes.is_empty()).then(|| format!("{text}\n\n{}", notes.join("\n"))))
     }
 }
+
+// Used before interpreting a typed reference. Fences and unfinished inline
+// examples must not trigger file attachments or skill suggestions.
+pub fn in_prose(text: &str) -> bool {
+    let mut fence = None;
+    let mut inline = 0;
+    for line in text.split('\n') {
+        let t = line.trim_start();
+        if let Some(marker) = fence {
+            if t.starts_with(marker) && t.trim_start_matches(marker).trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(marker) = ["```", "~~~"].into_iter().find(|m| t.starts_with(m)) {
+            fence = Some(marker);
+            inline = 0;
+            continue;
+        }
+        let mut rest = line;
+        while let Some((_, tail)) = rest.split_once('`') {
+            rest = tail.trim_start_matches('`');
+            let n = 1 + tail.len() - rest.len();
+            if inline == 0 {
+                inline = n;
+            } else if inline == n {
+                inline = 0;
+            }
+        }
+    }
+    fence.is_none() && inline == 0
+}

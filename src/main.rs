@@ -1,6 +1,7 @@
 mod account;
 mod acp;
 mod agent;
+mod attachments;
 mod bash;
 mod cli;
 mod compaction;

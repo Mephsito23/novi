@@ -78,6 +78,11 @@ pub(super) struct Screen {
     groups: VecDeque<super::tools::Group>,
     pub live_tool: String,
     pub preview: String,
+    rendered_preview: Vec<String>,
+    preview_len: usize,
+    replies: std::collections::BTreeMap<usize, String>,
+    ui: crate::style::Ui,
+    light: bool,
     expanded: bool,
     pub(super) dirty: bool,
     pub find: Option<String>,
@@ -90,7 +95,7 @@ pub(super) struct Screen {
     last_first: usize,
 }
 impl Screen {
-    pub fn open() -> io::Result<Self> {
+    pub fn open(ui: crate::style::Ui) -> io::Result<Self> {
         let mut screen = Self {
             log: VecDeque::new(),
             partial: String::new(),
@@ -102,6 +107,11 @@ impl Screen {
             groups: VecDeque::new(),
             live_tool: String::new(),
             preview: String::new(),
+            rendered_preview: vec![],
+            preview_len: 0,
+            replies: Default::default(),
+            ui,
+            light: ui.light(),
             expanded: false,
             dirty: true,
             find: None,
@@ -128,7 +138,7 @@ impl Screen {
         self.cursor = None;
         self.dirty = true;
         let mut out = io::stderr().lock();
-        write!(out, "\x1b[?1049h\x1b[?2004h\x1b[?7l\x1b[2J")?;
+        write!(out, "\x1b[?1049h\x1b[?1004h\x1b[?2004h\x1b[?7l\x1b[2J")?;
         if self.mouse {
             queue!(out, EnableMouseCapture)?;
         }
@@ -143,7 +153,7 @@ impl Screen {
             .and_then(|_| {
                 write!(
                     out,
-                    "\x1b[0m\x1b[?7h\x1b[?2004l\x1b[?1049l\x1b[?7h\x1b[?25h"
+                    "\x1b[0m\x1b[?7h\x1b[?2004l\x1b[?1004l\x1b[?1049l\x1b[?7h\x1b[?25h"
                 )
             })
             .and_then(|_| out.flush());
@@ -168,19 +178,73 @@ impl Screen {
                 self.partial.push_str(piece);
             }
         }
-        while self.log.len() > LIMIT {
-            self.log.pop_front();
-            self.groups.retain(|g| g.at > 0);
+        let dropped = self.log.len().saturating_sub(LIMIT);
+        if dropped > 0 {
+            self.log.drain(..dropped);
+            self.groups.retain(|g| g.at >= dropped);
             for g in &mut self.groups {
-                g.at -= 1;
+                g.at -= dropped;
             }
+            self.replies = self
+                .replies
+                .split_off(&dropped)
+                .into_iter()
+                .map(|(i, s)| (i - dropped, s))
+                .collect();
         }
         while self.rows.len() > LIMIT {
             self.rows.pop_front();
         }
         self.dirty = true;
     }
+    pub fn theme(&mut self, ui: crate::style::Ui) {
+        self.ui = ui;
+        if self.light != ui.light() {
+            self.light = ui.light();
+            self.width = 0;
+            self.redraw();
+        }
+    }
+    pub fn reply(&mut self, raw: String) {
+        if raw.is_empty() {
+            return;
+        }
+        self.append("\n");
+        let at = self.log.len() - 1;
+        let rendered = crate::markdown::render(
+            self.ui,
+            &raw,
+            if self.width == 0 {
+                crate::style::size().0
+            } else {
+                self.width
+            },
+        );
+        if self.width > 0 {
+            self.rows.pop_back();
+            let before = self.rows.len();
+            self.rows
+                .extend(rendered.split('\n').flat_map(|s| wrap(s, self.width)));
+            if self.offset > 0 {
+                self.offset += self.rows.len().saturating_sub(before + 1);
+            }
+            self.rows.drain(..self.rows.len().saturating_sub(LIMIT));
+        }
+        self.log[at] = rendered;
+        self.replies.insert(at, raw);
+    }
+    pub fn finish_preview(&mut self, keep: bool) {
+        let text = std::mem::take(&mut self.preview);
+        self.rendered_preview.clear();
+        self.preview_len = 0;
+        if keep {
+            self.reply(text);
+        }
+        self.dirty = true;
+    }
     pub fn clear(&mut self) {
+        self.replies.clear();
+        self.finish_preview(false);
         self.log.clear();
         self.partial.clear();
         self.groups.clear();
@@ -190,7 +254,7 @@ impl Screen {
         self.find_text(None);
         self.redraw();
     }
-    pub fn tool(&mut self, command: &str, output: &str) {
+    pub fn tool(&mut self, command: &str, output: &str, description: &str) {
         self.live_tool.clear();
         if self
             .groups
@@ -203,7 +267,7 @@ impl Screen {
             self.groups.push_back(group);
         }
         if let Some(g) = self.groups.back_mut() {
-            g.push(command, output);
+            g.push(command, output, description);
             self.log[g.at] = g.render(self.expanded);
         }
         self.width = 0;
@@ -295,6 +359,10 @@ impl Screen {
         if self.width != width || self.last.len() != height {
             if self.width != width {
                 self.width = width;
+                self.preview_len = 0;
+                for (&at, raw) in &self.replies {
+                    self.log[at] = crate::markdown::render(self.ui, raw, width);
+                }
                 self.rows = self
                     .log
                     .iter()
@@ -312,9 +380,14 @@ impl Screen {
             if !self.partial.is_empty() {
                 extra.extend(wrap(&self.partial, width));
             }
-            for line in self.preview.lines() {
-                extra.extend(wrap(line, width));
+            if self.preview.len() != self.preview_len {
+                self.rendered_preview = crate::markdown::render(self.ui, &self.preview, width)
+                    .lines()
+                    .flat_map(|s| wrap(s, width))
+                    .collect();
+                self.preview_len = self.preview.len();
             }
+            let preview = &self.rendered_preview;
             if !self.live_tool.is_empty() {
                 let skip = if self.expanded {
                     0
@@ -325,7 +398,7 @@ impl Screen {
                     extra.extend(wrap(&format!(" │  {line}"), width));
                 }
             }
-            let len = self.rows.len() + extra.len();
+            let len = self.rows.len() + preview.len() + extra.len();
             let mut found = None;
             if let Some(query) = self.find.as_ref().filter(|q| !q.is_empty()) {
                 let matches = search(&self.log, self.rows.len(), width, query);
@@ -350,6 +423,7 @@ impl Screen {
             let mut lines: Vec<_> = self
                 .rows
                 .iter()
+                .chain(preview)
                 .chain(&extra)
                 .skip(first)
                 .take(available)
@@ -413,7 +487,14 @@ impl Drop for Screen {
     fn drop(&mut self) {
         let _ = self.leave();
         let mut out = io::stderr().lock();
-        for line in &self.log {
+        let lines = self
+            .log
+            .iter()
+            .rev()
+            .flat_map(|line| line.split('\n').rev())
+            .take(LIMIT)
+            .collect::<Vec<_>>();
+        for line in lines.into_iter().rev() {
             let _ = writeln!(out, "{}", clean(line));
         }
         if !self.partial.is_empty() {

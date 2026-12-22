@@ -17,6 +17,7 @@ pub enum Script {
     Spec {
         command: String,
         timeout_s: Option<u64>,
+        refresh_s: Option<f64>,
     },
 }
 #[derive(Default, Deserialize)]
@@ -44,10 +45,21 @@ fn program(name: &str) -> Command {
     cmd
 }
 impl Script {
+    pub fn refresh(&self) -> Duration {
+        let seconds = match self {
+            Self::Spec {
+                refresh_s: Some(n), ..
+            } => n.clamp(1., 86400.),
+            _ => 5.,
+        };
+        Duration::from_secs_f64(seconds)
+    }
     pub async fn run(&self, payload: &Value) -> Result<String> {
         let (line, seconds) = match self {
             Self::Text(s) => (s, 5),
-            Self::Spec { command, timeout_s } => (command, timeout_s.unwrap_or(5)),
+            Self::Spec {
+                command, timeout_s, ..
+            } => (command, timeout_s.unwrap_or(5)),
         };
         ensure!(
             !line.trim().is_empty() && (1..=120).contains(&seconds),

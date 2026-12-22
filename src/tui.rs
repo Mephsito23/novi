@@ -1,5 +1,8 @@
 //! One task owns the terminal for the whole conversation. Model calls and tools
 //! only publish output; the event loop is the sole reader of terminal input.
+mod appearance;
+mod editing;
+mod meter;
 mod screen;
 mod select;
 mod tools;
@@ -59,6 +62,9 @@ const COMMANDS: &[(&str, &str)] = &[
 pub fn builtin(cmd: &str) -> bool {
     COMMANDS.iter().any(|(c, _)| cmd == *c)
 }
+pub fn pick_theme() {
+    with(|v| v.editor.draft.set("/theme "));
+}
 pub fn models(names: Vec<String>) {
     if !active() {
         for name in names {
@@ -74,6 +80,13 @@ pub fn models(names: Vec<String>) {
             v.flash("Model list loaded · use /model after editing");
         }
     });
+}
+pub fn image_budget(name: &str) -> Result<()> {
+    if active() {
+        let limit = crate::config::image_limit(Some(name))?;
+        with(|v| v.image_limit = limit);
+    }
+    Ok(())
 }
 pub fn project(p: &crate::project::Project) {
     with(|v| v.commands = p.commands.clone());
@@ -123,7 +136,7 @@ pub fn help(ui: Ui) {
 }
 
 mod input;
-pub use input::{Draft, project_image};
+pub use input::{Draft, fit_image, project_image};
 tokio::task_local! { static VIEW: RefCell<View>; }
 
 // Calls outside the interactive task keep the ordinary CLI output paths.
@@ -152,13 +165,19 @@ pub(crate) use line;
 pub fn vim(arg: &str) -> Result<bool> {
     VIEW.try_with(|v| {
         let mut v = v.borrow_mut();
-        v.editor.vim = match arg {
+        let enabled = match arg {
             "" => !v.editor.vim,
             "on" => true,
             "off" => false,
             _ => anyhow::bail!("usage: /vim [on|off]"),
         };
+        crate::config::save_preference(
+            "editor_mode",
+            serde_json::json!(if enabled { "vim" } else { "emacs" }),
+        )?;
+        v.editor.vim = enabled;
         v.editor.normal = false;
+        v.editor.anchor = None;
         Ok(v.editor.vim)
     })
     .context("requires TUI")?
@@ -172,6 +191,7 @@ pub fn mouse(arg: &str) -> Result<bool> {
             "" => !view.screen.mouse,
             _ => anyhow::bail!("usage: /mouse [on|off]"),
         };
+        crate::config::save_preference("mouse", enabled.into())?;
         view.screen.mouse(enabled)?;
         Ok(enabled)
     })
@@ -185,6 +205,9 @@ pub fn phase(label: &'static str) -> bool {
             v.title.clear();
             v.partial.clear();
             v.summary_seen = false;
+        }
+        if label != "Running Bash" {
+            v.action.clear();
         }
         v.phase = label;
         v.phase_time = Instant::now();
@@ -262,16 +285,16 @@ pub fn preview(text: &str) {
     });
 }
 pub fn end_preview(keep: bool) {
-    with(|v| {
-        let text = std::mem::take(&mut v.screen.preview);
-        if keep && !text.is_empty() {
-            v.screen.append(&format!("{text}\n"));
-        }
-        v.screen.dirty = true;
-    });
+    with(|v| v.screen.finish_preview(keep));
 }
-pub fn tool(command: &str, output: &str) {
-    with(|v| v.screen.tool(command, output));
+pub fn reply(text: &str) {
+    with(|v| v.screen.reply(text.to_owned()));
+}
+pub fn tool(command: &str, output: &str, description: &str) {
+    with(|v| v.screen.tool(command, output, description));
+}
+pub fn action(text: &str) {
+    with(|v| v.action = single(text));
 }
 pub fn live_tool(text: &str) {
     with(|v| {
@@ -279,7 +302,26 @@ pub fn live_tool(text: &str) {
         v.screen.dirty = true;
     });
 }
+pub fn session_status(info: &crate::session::Info, cfg: &crate::config::Config) {
+    with(|v| {
+        v.image_limit = cfg.image_limit;
+        v.status = serde_json::json!({"model":cfg.model,"provider":cfg.provider.name(),"effort":cfg.reasoning_effort,
+        "last_context_tokens":info.last_context_tokens,"session":info.id,"input_tokens":info.input_tokens,"output_tokens":info.output_tokens,"cost_usd":info.cost_usd})
+    });
+}
+pub fn context_change(before: u64, after: u64, window: u64, doing: &'static str, note: String) {
+    if window == 0 {
+        return;
+    }
+    let a = (before as f64 / window as f64).min(1.);
+    let b = (after as f64 / window as f64).min(1.);
+    if (a - b).abs() > 0.005 {
+        with(|v| v.slam = Some(meter::Slam::new(a, b, doing, note)));
+    }
+}
 pub fn clear() {
+    with(|v| v.slam = None);
+    with(|v| v.status = serde_json::json!({}));
     with(|v| v.screen.clear());
 }
 pub fn steer() -> Option<String> {
@@ -310,20 +352,28 @@ async fn refresh_status(status: Option<crate::extensions::Script>) {
     let Some(script) = status else {
         return std::future::pending().await;
     };
+    let refresh = script.refresh();
     loop {
         let payload = VIEW.with(|v| {
             let v = v.borrow();
-            serde_json::json!({
-                "model": v.footer.model, "context_tokens": v.footer.context,
-                "cwd": std::env::current_dir().ok(), "busy": v.cancel.is_some()
-            })
+            let mut data = v.status.clone();
+            data["cwd"] = serde_json::json!(std::env::current_dir().ok());
+            data["busy"] = v.cancel.is_some().into();
+            data["status"] = if v.cancel.is_some() { v.phase } else { "idle" }.into();
+            data["elapsed_s"] = serde_json::json!(v.started.elapsed().as_secs_f64());
+            if data["model"].is_null() {
+                data["model"] = v.footer.model.clone().into();
+            }
+            data["context_tokens"] = v.footer.context.into();
+            data["context_window"] = v.footer.window.into();
+            data
         });
         let text = script.run(&payload).await.unwrap_or_default();
         with(|v| {
             v.custom_status = text;
             v.screen.dirty = true;
         });
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(refresh).await;
     }
 }
 pub async fn run(ui: Ui, label: &str, app: impl Future<Output = Result<()>>) -> Result<()> {
@@ -332,16 +382,27 @@ pub async fn run(ui: Ui, label: &str, app: impl Future<Output = Result<()>>) -> 
     view.set_thinking(&crate::config::thinking()?)?;
     VIEW.scope(RefCell::new(view), async {
         let mut events = event::EventStream::new();
-        let mut tick = tokio::time::interval(Duration::from_millis(40));
+        let mut tick = tokio::time::interval(Duration::from_millis(17));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let status_task = refresh_status(status);
         tokio::pin!(app, status_task);
+        type Editing = std::pin::Pin<Box<dyn Future<Output = Result<()>>>>;
+        let mut external: Option<Editing> = None;
         loop {
             // Poll the application first so the editor mode changes before the next keystroke.
             tokio::select! {
                 biased;
                 result = &mut app => return result,
                 _ = &mut status_task => {},
+                result = async {
+                    match external.as_mut() {
+                        Some(editor) => editor.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    external = None;
+                    if let Err(err) = result {with(|v| v.flash(&single(&format!("{err:#}"))));}
+                },
                 // The app may have just handed the terminal to an editor. Test
                 // this when polled, after the app, not in a select! precondition.
                 event = async {
@@ -351,12 +412,17 @@ pub async fn run(ui: Ui, label: &str, app: impl Future<Output = Result<()>>) -> 
                     let Some(event) = event else {return Ok(())};
                     let event = event?;
                     VIEW.with(|v| v.borrow_mut().event(event));
-                    if VIEW.with(|v| std::mem::take(&mut v.borrow_mut().edit_message))
-                        && let Err(err) = edit_message().await {
-                        with(|v| v.flash(&single(&format!("{err:#}"))));
+                    if VIEW.with(|v| std::mem::take(&mut v.borrow_mut().edit_message)){
+                        external=Some(Box::pin(edit_message()));
                     }
                 }
                 _ = tick.tick() => {
+                    VIEW.with(|v| {
+                        let mut v = v.borrow_mut();
+                        let ui = v.ui;
+                        if !v.screen.suspended { v.background.poll(ui, false)?; }
+                        Ok::<_,io::Error>(())
+                    })?;
                     if !VIEW.with(|v| v.borrow().needs_tick()) {continue;}
                 }
             }
@@ -379,10 +445,23 @@ pub async fn read(
     footer: Footer,
     sessions: Option<&[crate::session::Info]>,
 ) -> Result<Option<Draft>> {
+    if with(|v| v.quit) == Some(true) {
+        return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+    }
     let (tx, rx) = oneshot::channel();
     VIEW.with(|v| {
         let mut v = v.borrow_mut();
+        if v.parked.is_some()
+            && !v.editor.draft.text.starts_with("/model ")
+            && let Some(editor) = v.parked.take()
+        {
+            v.editor = editor;
+        }
         v.ui = ui;
+        v.screen.theme(ui);
+        if !v.screen.suspended {
+            v.background.poll(ui, false)?;
+        }
         if let Some(rows) = sessions {
             v.sessions = Some(rows.to_vec());
         } else {
@@ -396,6 +475,9 @@ pub async fn read(
 }
 
 pub async fn edit(path: &std::path::Path) -> Result<()> {
+    run_editor(path, None).await
+}
+async fn run_editor(path: &std::path::Path, text: Option<&str>) -> Result<()> {
     use std::{env, os::fd::AsFd, process::Stdio};
     let editor = ["VISUAL", "EDITOR"]
         .into_iter()
@@ -406,9 +488,37 @@ pub async fn edit(path: &std::path::Path) -> Result<()> {
     let (program, args) = args.split_first().context("missing editor command")?;
     let mut command = tokio::process::Command::new(program);
     // Keep the editor's screen off redirected stdout. Do not invoke a shell.
+    command.args(args);
+    let mut target = path.to_owned();
+    if let Some(text) = text {
+        let line = text.split('\n').count();
+        let col = text.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
+        match std::path::Path::new(program)
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+        {
+            "vim" | "nvim" | "gvim" | "mvim" => {
+                command.arg("+normal! G$");
+            }
+            "vi" | "pico" | "nvi" => {
+                command.arg(format!("+{line}"));
+            }
+            "nano" | "rnano" => {
+                command.arg(format!("+{line},{col}"));
+            }
+            "micro" | "emacs" | "emacsclient" => {
+                command.arg(format!("+{line}:{col}"));
+            }
+            "code" | "code-insiders" | "cursor" => {
+                command.args(["--wait", "--goto"]);
+                target.as_mut_os_string().push(format!(":{line}:{col}"));
+            }
+            _ => {}
+        }
+    }
     command
-        .args(args)
-        .arg(path)
+        .arg(target)
         .kill_on_drop(true)
         .stdout(Stdio::from(io::stderr().as_fd().try_clone_to_owned()?));
     VIEW.with(|v| v.borrow_mut().screen.leave())?;
@@ -422,18 +532,29 @@ pub async fn edit(path: &std::path::Path) -> Result<()> {
 
 async fn edit_message() -> Result<()> {
     let draft = VIEW.with(|v| v.borrow().editor.draft.clone());
-    ensure!(
-        draft.images().next().is_none(),
-        "remove images before external editing"
-    );
     let mut file = tempfile::Builder::new().suffix(".md").tempfile()?;
-    file.write_all(draft.expanded().as_bytes())?;
-    edit(file.path()).await?;
+    let original = draft.expanded();
+    file.write_all(original.as_bytes())?;
+    run_editor(file.path(), Some(&original)).await?;
     let data = crate::session::read(file.path())?.context("message file missing")?;
     let s = clean(std::str::from_utf8(&data)?);
+    let edited = draft.edited(s.strip_suffix('\n').unwrap_or(&s).into())?;
     with(|v| {
         v.editor.save();
-        v.editor.draft.set(s.trim_end_matches('\n'));
+        v.editor.anchor = None;
+        if v.editor.draft.text == draft.text {
+            v.editor.draft = edited;
+        } else {
+            // An interrupted request may have returned queued drafts while the editor owned the terminal.
+            let current = &mut v.editor.draft;
+            if current.text.ends_with(&draft.text) {
+                let start = current.text.len() - draft.text.len();
+                current.replace(start, current.text.len(), "");
+                current.splice(&edited);
+            } else {
+                current.append(edited);
+            }
+        }
         v.editor.reset_menu();
     });
     Ok(())
@@ -521,6 +642,7 @@ pub fn failed(ui: Ui, err: &anyhow::Error) {
     line!("{}", ui.paint(Error, &msg));
     with(|v| {
         if !v.queue.is_empty() {
+            v.editor.anchor = None;
             let mut unsent = std::mem::take(&mut v.queue);
             unsent.push(std::mem::take(&mut v.editor.draft));
             for d in unsent {
@@ -538,12 +660,19 @@ pub fn failed(ui: Ui, err: &anyhow::Error) {
 struct Editor {
     draft: Draft,
     scratch: Draft,
+    replaced: Option<Draft>,
     files: input::Index,
     undo: Vec<Draft>,
     redo: Vec<Draft>,
     chord: bool,
     vim: bool,
     normal: bool,
+    operator: Option<(char, bool)>,
+    anchor: Option<(usize, bool)>,
+    register: Draft,
+    linewise: bool,
+    column: Option<usize>,
+    help_page: usize,
     history: Vec<String>,
     index: usize,
     selected: usize,
@@ -559,12 +688,13 @@ impl Editor {
     }
     fn take(&mut self) -> Draft {
         let draft = std::mem::take(&mut self.draft);
-        if draft.images().next().is_none()
-            && !draft.text.trim().is_empty()
-            && !draft.text.trim_start().starts_with('!')
-        {
-            let s = draft.expanded();
-            if s.len() <= 65536 && !s.trim_start().starts_with('!') && !s.starts_with("/login ") {
+        if !draft.text.trim().is_empty() && !draft.text.trim_start().starts_with('!') {
+            let s = draft.history_text();
+            if !s.trim().is_empty()
+                && s.len() <= 65536
+                && !s.trim_start().starts_with('!')
+                && !s.starts_with("/login ")
+            {
                 self.history.retain(|x| x != &s);
                 self.history.push(s);
                 if self.history.len() > 300 {
@@ -574,9 +704,13 @@ impl Editor {
         }
         self.index = self.history.len();
         self.scratch = Draft::default();
+        self.replaced = None;
         self.undo.clear();
         self.redo.clear();
         self.normal = false;
+        self.anchor = None;
+        self.operator = None;
+        self.column = None;
         self.reset_menu();
         draft
     }
@@ -607,6 +741,8 @@ impl Editor {
         if let Some(prev) = src.pop() {
             dst.push(std::mem::replace(&mut self.draft, prev));
         }
+        self.anchor = None;
+        self.operator = None;
         self.reset_menu();
     }
 }
@@ -625,7 +761,11 @@ fn shimmer(ui: Ui, text: &str, elapsed: Duration) -> String {
     out
 }
 struct View {
+    slam: Option<meter::Slam>,
+    background: appearance::Background,
+    status: serde_json::Value,
     custom_status: String,
+    image_limit: usize,
     models: Vec<String>,
     commands: std::collections::BTreeMap<String, crate::project::Command>,
     screen: Screen,
@@ -647,25 +787,39 @@ struct View {
     summary_seen: bool,
     partial: String,
     stopped: String,
+    action: String,
     phase: &'static str,
     phase_time: Instant,
     started: Instant,
     chars: usize,
     edit_message: bool,
     flash: Option<(String, Instant)>,
+    repeat: Option<(Key, Instant)>,
+    quit: bool,
+    parked: Option<Editor>,
 }
 
 impl View {
     fn new(ui: Ui, label: &str) -> Result<Self> {
+        let (vim, mouse, all) = crate::config::preferences()?;
+        let mut screen = Screen::open(ui)?;
+        if !mouse {
+            screen.mouse(false)?;
+        }
         Ok(Self {
+            slam: None,
+            background: Default::default(),
+            status: serde_json::json!({}),
             custom_status: String::new(),
+            image_limit: crate::config::image_limit(None)?,
             models: vec![],
             commands: Default::default(),
-            screen: Screen::open()?,
+            screen,
             ui,
             editor: {
-                let history = crate::session::input_history().unwrap_or_default();
+                let history = crate::session::input_history(all).unwrap_or_default();
                 Editor {
+                    vim,
                     index: history.len(),
                     history,
                     ..Default::default()
@@ -687,12 +841,16 @@ impl View {
             summary_seen: false,
             partial: String::new(),
             stopped: String::new(),
+            action: String::new(),
             phase: "",
             phase_time: Instant::now(),
             started: Instant::now(),
             chars: 0,
             edit_message: false,
             flash: None,
+            repeat: None,
+            quit: false,
+            parked: None,
         })
     }
     fn set_thinking(&mut self, arg: &str) -> Result<&'static str> {
@@ -714,7 +872,7 @@ impl View {
         Ok(self.thinking)
     }
     fn needs_tick(&self) -> bool {
-        self.cancel.is_some() || self.flash.is_some() || self.screen.dirty
+        self.cancel.is_some() || self.slam.is_some() || self.flash.is_some() || self.screen.dirty
     }
     fn flash(&mut self, text: &str) {
         self.flash = Some((text.into(), Instant::now()));
@@ -760,6 +918,21 @@ impl View {
                 .collect()
         } else if self.editor.hidden {
             Vec::new()
+        } else if let Some(q) = draft.strip_prefix("/theme ") {
+            ["auto", "dark", "light"]
+                .into_iter()
+                .filter(|name| name.starts_with(q))
+                .map(|name| {
+                    (
+                        format!("/theme {name}"),
+                        if name == "auto" {
+                            "auto · follow terminal background".into()
+                        } else {
+                            name.into()
+                        },
+                    )
+                })
+                .collect()
         } else if let Some(q) = draft.strip_prefix("/model ") {
             let q = q.to_lowercase();
             let mut choices: Vec<_> = self
@@ -776,7 +949,8 @@ impl View {
         } else if self.editor.token().1.starts_with('/')
             && !draft.starts_with("//")
             && self.editor.draft.pos == draft.len()
-            && draft.matches('`').count().is_multiple_of(2)
+            && !draft.starts_with('!')
+            && crate::project::in_prose(draft)
         {
             let (at, q) = self.editor.token();
             let mut items = vec![];
@@ -786,11 +960,21 @@ impl View {
                     .filter(|(_, c)| at == 0 || c.skill)
                     .map(|(n, c)| (n.as_str(), c.about.as_str())),
             ) {
-                if name.starts_with(q) {
+                if at > 0
+                    && draft[..at].split_whitespace().any(|w| {
+                        w.trim_end_matches([',', '，', '。'])
+                            .eq_ignore_ascii_case(name)
+                    })
+                {
+                    continue;
+                }
+                if name.starts_with(q)
+                    || q.len() > 1 && name[1..].contains(&q[1..].to_ascii_lowercase())
+                {
                     items.push((name.to_owned(), format!("{name:<12} {desc}")));
                 }
             }
-            items.sort_by_key(|(name, _)| name != q);
+            items.sort_by_key(|(name, _)| (name != q, !name.starts_with(q)));
             items
         } else {
             Vec::new()
@@ -801,11 +985,24 @@ impl View {
             let _ = tx.send(line);
         }
         self.editor.draft = Draft::default();
+        self.editor.anchor = None;
         self.editor.undo.clear();
         self.editor.redo.clear();
         self.editor.reset_menu();
         self.sessions = None;
         self.rename_id = None;
+    }
+    fn repeated(&mut self, key: Key, ms: u128) -> bool {
+        if self
+            .repeat
+            .take()
+            .is_some_and(|(k, t)| k == key && t.elapsed().as_millis() < ms)
+        {
+            true
+        } else {
+            self.repeat = Some((key, Instant::now()));
+            false
+        }
     }
     fn interrupt(&mut self) {
         if let Some(tx) = self.cancel.take() {
@@ -813,10 +1010,29 @@ impl View {
         }
     }
     fn submit(&mut self) {
-        if self.editor.draft.images().count() > 8
-            || self.editor.draft.images().count()
-                + self.queue.iter().map(|d| d.images().count()).sum::<usize>()
-                > 8
+        let text = &self.editor.draft.text;
+        let local_path = text.starts_with('/') && input::image_path(text.trim()).is_some();
+        if self.sessions.is_none()
+            && (self.cancel.is_none() || !self.local && !text.starts_with('/'))
+            && !text.starts_with('!')
+            && (local_path
+                || !text.starts_with('/')
+                || text
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|s| self.commands.contains_key(s)))
+            && text.contains('.')
+        {
+            let mut draft = self.editor.draft.clone();
+            if let Err(err) = draft.attach_paths(self.image_limit) {
+                self.flash(&single(&format!("{err:#}")));
+                return;
+            }
+            self.editor.draft = draft;
+        }
+        if self.editor.draft.images().count()
+            + self.queue.iter().map(|d| d.images().count()).sum::<usize>()
+            > 8
         {
             self.flash("8 images per message");
             return;
@@ -826,7 +1042,7 @@ impl View {
                 self.flash("Local command running · Esc to cancel");
                 return;
             }
-            let task = self.editor.draft.text.trim();
+            let task = self.editor.draft.text.trim_end();
             if task == "/thinking" || task.starts_with("/thinking ") {
                 let arg = task.trim_start_matches("/thinking").trim().to_owned();
                 let mode = self.set_thinking(&arg).unwrap_or("use titles|full|off");
@@ -835,7 +1051,15 @@ impl View {
                 return;
             }
             if task == "/vim" {
-                self.editor.vim = !self.editor.vim;
+                let on = !self.editor.vim;
+                if let Err(err) = crate::config::save_preference(
+                    "editor_mode",
+                    serde_json::json!(if on { "vim" } else { "emacs" }),
+                ) {
+                    self.flash(&err.to_string());
+                    return;
+                }
+                self.editor.vim = on;
                 self.editor.take();
                 return;
             }
@@ -897,11 +1121,21 @@ impl View {
                         query.push_str(&single(&pasted));
                     } else {
                         self.editor.save();
-                        if let Err(err) = self.editor.draft.paste(pasted) {
-                            self.flash(&single(&err.to_string()));
+                        let mut copy = self.editor.draft.clone();
+                        if let Some(range) = self.editor.range() {
+                            copy.replace(range.start, range.end, "");
+                        }
+                        if let Err(err) = copy.paste(pasted, self.image_limit) {
+                            self.flash(&single(&format!("{err:#}")));
+                        } else {
+                            self.editor.anchor = None;
+                            self.editor.draft = copy;
                         }
                     }
                     self.editor.reset_menu();
+                }
+                Event::FocusGained => {
+                    let _ = self.background.poll(self.ui, true);
                 }
                 Event::Mouse(m) => match m.kind {
                     event::MouseEventKind::ScrollUp => self.screen.scroll(3),
@@ -922,10 +1156,32 @@ impl View {
             }
             return;
         };
+        if self.background.consume(key, self.ui) {
+            return;
+        }
+        self.slam = None;
         if key.kind == KeyEventKind::Release {
             return;
         }
         let ctrl = key.modifiers.contains(Mod::CONTROL);
+        if !matches!(key.code, Key::Up | Key::Down | Key::Char('j' | 'k')) {
+            self.editor.column = None;
+        }
+        if self.repeat.is_some_and(|(c, _)| c != key.code) {
+            self.repeat = None;
+        }
+        let mut key = key;
+        if ctrl
+            && matches!(key.code, Key::Char('p' | 'n'))
+            && (self.screen.find.is_some() || !self.choices().is_empty())
+        {
+            key.code = if key.code == Key::Char('p') {
+                Key::Up
+            } else {
+                Key::Down
+            };
+            key.modifiers = Mod::NONE;
+        }
         let busy = self.cancel.is_some();
         if ctrl && key.code == Key::Char('l') {
             self.screen.redraw();
@@ -967,7 +1223,9 @@ impl View {
                 self.screen.find_text(Some(String::new()));
                 return;
             }
-            Key::Up | Key::Down if key.modifiers.contains(Mod::ALT) && self.question.is_none() => {
+            Key::Up | Key::Down
+                if key.modifiers.intersects(Mod::ALT | Mod::CONTROL) && self.question.is_none() =>
+            {
                 self.screen.navigate(key.code == Key::Up);
                 return;
             }
@@ -1013,71 +1271,81 @@ impl View {
         let alt = key.modifiers.contains(Mod::ALT);
         let chord = std::mem::take(&mut self.editor.chord);
         if self.sessions.is_none() && self.editor.search.is_none() {
-            if alt && key.code == Key::Char('p') && !busy && self.editor.draft.text.is_empty() {
+            if alt && matches!(key.code, Key::Char('p' | 'P')) && !busy && self.parked.is_none() {
+                self.parked = Some(std::mem::take(&mut self.editor));
                 self.editor.draft.set("/model");
                 self.submit();
                 return;
             }
-            if ctrl && key.code == Key::Char('x') {
+            if ctrl && key.code == Key::Char('x') && self.editor.anchor.is_none() {
                 self.editor.chord = true;
                 return;
             }
             if ctrl && (key.code == Key::Char('g') || chord && key.code == Key::Char('e')) {
-                if busy {
-                    self.flash("External editing is available between turns");
-                } else {
-                    self.edit_message = true;
-                }
+                self.edit_message = true;
                 return;
             }
             if ctrl && key.code == Key::Char('v') {
+                self.editor.anchor = None;
                 self.editor.save();
-                if let Err(err) = self.editor.draft.clipboard() {
+                if let Err(err) = self.editor.draft.clipboard(self.image_limit) {
                     self.flash(&single(&format!("Clipboard: {err}")));
                 }
                 return;
             }
             let e = &mut self.editor;
-            if e.vim && !busy && key.code == Key::Esc {
+            if e.vim
+                && key.code == Key::Esc
+                && (!e.normal || e.anchor.is_some() || e.operator.is_some())
+            {
+                if !e.normal && e.draft.pos > e.draft.line().0 {
+                    e.draft.pos = e.draft.left();
+                }
                 e.normal = true;
+                e.anchor = None;
+                e.operator = None;
                 e.hidden = true;
                 return;
             }
-            if e.normal && !ctrl {
-                match key.code {
-                    Key::Char('i') => e.normal = false,
-                    Key::Char('a') => {
-                        e.draft.pos = e.draft.right();
-                        e.normal = false;
-                    }
-                    Key::Char('I') => {
-                        e.draft.pos = 0;
-                        e.normal = false;
-                    }
-                    Key::Char('A') => {
-                        e.draft.pos = e.draft.text.len();
-                        e.normal = false;
-                    }
-                    Key::Char('h') => e.draft.pos = e.draft.left(),
-                    Key::Char('l') => e.draft.pos = e.draft.right(),
-                    Key::Char('0') => e.draft.pos = 0,
-                    Key::Char('$') => e.draft.pos = e.draft.text.len(),
-                    Key::Char('w') => {
-                        e.draft.word(true);
-                        while e.draft.text[e.draft.pos..].starts_with(char::is_whitespace) {
-                            e.draft.pos = e.draft.right();
-                        }
-                    }
-                    Key::Char('b') => e.draft.word(false),
-                    Key::Char('x') => {
-                        e.save();
-                        e.draft.replace(e.draft.pos, e.draft.right(), "");
-                    }
-                    Key::Char('u') => e.restore(false),
-                    Key::Enter => self.submit(),
-                    _ => {}
+            if e.normal && !ctrl && key.code != Key::Esc {
+                if key.code == Key::Enter {
+                    self.submit();
+                } else {
+                    e.normal_key(key.code);
                 }
                 return;
+            }
+            if key.modifiers.contains(Mod::SHIFT)
+                && matches!(
+                    key.code,
+                    Key::Left | Key::Right | Key::Home | Key::End | Key::Up | Key::Down
+                )
+            {
+                e.anchor.get_or_insert((e.draft.pos, false));
+                match key.code {
+                    Key::Left => e.draft.pos = e.draft.left(),
+                    Key::Right => e.draft.pos = e.draft.right(),
+                    Key::Home => e.draft.pos = e.draft.line().0,
+                    Key::End => e.draft.pos = e.draft.line().1,
+                    _ => {
+                        e.vertical(key.code == Key::Down);
+                    }
+                }
+                return;
+            }
+            if let Some(r) = e.range() {
+                if ctrl && matches!(key.code, Key::Char('x' | 'c')) {
+                    e.cut(r, if key.code == Key::Char('x') { 'd' } else { 'y' }, false);
+                    return;
+                }
+                if !ctrl && matches!(key.code, Key::Char(_) | Key::Delete | Key::Backspace) {
+                    e.cut(r, 'd', false);
+                    if let Key::Char(c) = key.code {
+                        e.draft.insert(&c.to_string());
+                    }
+                    return;
+                }
+                e.anchor = None;
             }
             if (ctrl && matches!(key.code, Key::Char('_' | '/' | '7')))
                 || (ctrl && e.normal && key.code == Key::Char('r'))
@@ -1087,7 +1355,11 @@ impl View {
                 return;
             }
             if ctrl && key.code == Key::Char('y') {
-                e.restore(true);
+                if e.redo.is_empty() {
+                    e.paste_register(false);
+                } else {
+                    e.restore(true);
+                }
                 return;
             }
             if ctrl || alt {
@@ -1165,6 +1437,28 @@ impl View {
         {
             e.save();
         }
+        if e.help && matches!(key.code, Key::Up | Key::Down) {
+            e.help_page = if key.code == Key::Up {
+                e.help_page.saturating_sub(1)
+            } else {
+                (e.help_page + 1).min(
+                    appearance::HELP
+                        .len()
+                        .div_ceil(size().1.saturating_sub(6).clamp(1, 12))
+                        - 1,
+                )
+            };
+            return;
+        }
+        if (key.code == Key::Esc || ctrl && key.code == Key::Char('c'))
+            && self.parked.is_some()
+            && !busy
+        {
+            if let Some(parked) = self.parked.take() {
+                self.editor = parked;
+            }
+            return;
+        }
         if key.code == Key::Esc && (e.search.is_some() || e.help) {
             e.search = None;
             e.reset_menu();
@@ -1177,6 +1471,10 @@ impl View {
             }
             Key::Char('c') if ctrl && !e.draft.text.is_empty() => e.draft.set(""),
             Key::Char('c') if ctrl => {
+                if !self.repeated(key.code, 1500) {
+                    self.flash("Press Ctrl-C again to quit");
+                    return;
+                }
                 self.finish(Err(io::ErrorKind::Interrupted.into()));
                 return;
             }
@@ -1185,6 +1483,9 @@ impl View {
                 return;
             }
             Key::Esc if menu => {
+                if e.draft.text.starts_with("/theme ") || e.draft.text.starts_with("/model ") {
+                    e.draft.set("");
+                }
                 e.hidden = true;
                 return;
             }
@@ -1194,7 +1495,14 @@ impl View {
             }
             Key::Char('d') if ctrl && e.draft.text.is_empty() => {
                 if busy {
-                    self.flash("Esc stops the turn · Ctrl+D quits when idle");
+                    if self.repeated(key.code, 3000) {
+                        self.quit = true;
+                        self.interrupt();
+                    } else {
+                        self.flash(
+                            "Ctrl+D again stops the turn and quits · Esc stops only this turn",
+                        );
+                    }
                 } else {
                     self.finish(Ok(None));
                 }
@@ -1227,7 +1535,12 @@ impl View {
                     match key.code {
                         Key::Enter => {
                             if let Some((s, _)) = choices.get(e.selected) {
+                                let old = e.draft.clone();
+                                e.save();
                                 e.draft.set(s);
+                                if !old.text.is_empty() && old.text != *s {
+                                    e.replaced = Some(old);
+                                }
                             }
                             e.search = None;
                         }
@@ -1249,7 +1562,9 @@ impl View {
                 if menu
                     && self.sessions.is_none()
                     && (e.token().1.starts_with('@')
-                        || e.token().0 > 0 && !e.draft.text.starts_with("/model ")) =>
+                        || e.token().0 > 0
+                            && !e.draft.text.starts_with("/model ")
+                            && !e.draft.text.starts_with("/theme ")) =>
             {
                 if let Some((value, _)) = choices.get(e.selected) {
                     let start = e.token().0;
@@ -1267,6 +1582,7 @@ impl View {
             }
             Key::Char('?') if e.draft.text.is_empty() && self.sessions.is_none() => {
                 e.help = !e.help;
+                e.help_page = 0;
                 return;
             }
             Key::Enter
@@ -1292,7 +1608,29 @@ impl View {
                 self.submit();
                 return;
             }
+            Key::Esc if !e.draft.text.is_empty() => {
+                if self.repeated(key.code, 1000) {
+                    self.editor.save();
+                    self.editor.anchor = None;
+                    self.editor.draft.set("");
+                    self.flash = None;
+                } else {
+                    self.flash("Esc again to clear the input");
+                }
+                return;
+            }
             Key::Up | Key::Down if self.sessions.is_none() => {
+                if key.code == Key::Up
+                    && let Some(old) = e.replaced.take()
+                {
+                    e.draft = old;
+                    e.hidden = true;
+                    return;
+                }
+                if e.vertical(key.code == Key::Down) {
+                    e.hidden = true;
+                    return;
+                }
                 if e.index == e.history.len() {
                     e.scratch.clone_from(&e.draft);
                 }
@@ -1335,6 +1673,10 @@ impl View {
     }
 
     fn draw(&mut self) -> io::Result<()> {
+        if self.screen.suspended {
+            return Ok(());
+        }
+        self.screen.theme(self.ui);
         let (w, height) = size();
         let width = w.max(5);
         let ui = self.ui;
@@ -1384,6 +1726,9 @@ impl View {
                 self.phase
             };
             let mut status = format!("{label}…  {elapsed}s");
+            if !self.action.is_empty() && self.phase == "Running Bash" {
+                status += &format!(" · {}", self.action);
+            }
             if self.phase == "Compacting context" {
                 let n = (self.phase_time.elapsed().as_millis() / 90 % 12) as usize;
                 let n = n.min(12 - n);
@@ -1429,6 +1774,18 @@ impl View {
         if busy && height > 10 {
             lines.push(String::new());
         }
+        if self.slam.as_ref().is_some_and(|s| s.done()) {
+            self.slam = None;
+        }
+        let showing = self.slam.is_some() && width >= 26 && height >= lines.len() + 10;
+        if showing && let Some(slam) = &self.slam {
+            lines.extend(slam.stage(ui, width, self.footer.bar, slam.frame()));
+        }
+        if let Some(label) = self.editor.draft.attachment_hint()
+            && height > lines.len() + 7
+        {
+            lines.push(ui.paint(Dim, &fit(&format!("   {label}"), width)));
+        }
         let choices = self.choices();
         let e = &self.editor;
         let (rows, row, col) = e.draft.rows(width - 4);
@@ -1445,9 +1802,22 @@ impl View {
             y = lines.len();
             lines.push(search);
         } else {
-            for (i, text) in rows.iter().skip(first).take(n).enumerate() {
+            let mut offset = 0;
+            let mut layout = rows.iter().map(|row| {
+                let start = offset;
+                offset += row.len();
+                if e.draft.text[offset..].starts_with('\n') {
+                    offset += 1;
+                }
+                (start, row)
+            });
+            for (i, (start, text)) in layout.by_ref().skip(first).take(n).enumerate() {
                 let lead = if i + first == 0 {
-                    ui.paint(Accent, " › ")
+                    if e.draft.text.starts_with('!') {
+                        ui.paint(Shell, " $ ")
+                    } else {
+                        ui.paint(Accent, " › ")
+                    }
                 } else {
                     "   ".into()
                 };
@@ -1465,7 +1835,13 @@ impl View {
                 let value = if e.draft.text.is_empty() {
                     ui.paint(Dim, &fit(hint, width - 4))
                 } else {
-                    text.clone()
+                    if let Some(r) = e.range() {
+                        let a = r.start.saturating_sub(start).min(text.len());
+                        let b = r.end.saturating_sub(start).min(text.len());
+                        format!("{}\x1b[7m{}\x1b[0m{}", &text[..a], &text[a..b], &text[b..])
+                    } else {
+                        text.clone()
+                    }
                 };
                 lines.push(format!("{lead}{value}"));
             }
@@ -1484,14 +1860,22 @@ impl View {
             });
         }
         if e.help {
-            for line in [
-                "  / commands    ↑↓ history    Ctrl+R search    Alt+Enter newline",
-                "  PgUp/PgDn scroll    Ctrl+F find    Ctrl+O tool output    Esc interrupt",
-                "  Ctrl+U clear    Ctrl+D quit    ? dismiss",
-            ] {
-                if lines.len() + 1 < height {
-                    lines.push(ui.paint(Dim, &fit(line, width)));
-                }
+            let slots = height.saturating_sub(lines.len() + 3).clamp(1, 12);
+            let pages = appearance::HELP.len().div_ceil(slots);
+            let page = e.help_page.min(pages - 1);
+            lines.push(ui.paint(
+                Accent,
+                &fit(
+                    &format!(
+                        "  Shortcuts  {}/{}  · ↑↓ pages · Esc close",
+                        page + 1,
+                        pages
+                    ),
+                    width,
+                ),
+            ));
+            for &(key, label) in appearance::HELP.iter().skip(page * slots).take(slots) {
+                lines.push(ui.paint(Dim, &fit(&format!("  {key:<23} {label}"), width)));
             }
         }
         if self
@@ -1514,7 +1898,13 @@ impl View {
         } else if e.search.is_some() {
             Some("Search history · Enter edit · Esc cancel")
         } else if e.vim && count == 0 {
-            Some(if e.normal { "NORMAL" } else { "INSERT" })
+            Some(if e.anchor.is_some() {
+                "VISUAL"
+            } else if e.normal {
+                "NORMAL"
+            } else {
+                "INSERT"
+            })
         } else if count > 0 {
             Some("↑↓ choose · Tab fill · Enter run · Esc dismiss")
         } else {
@@ -1527,7 +1917,11 @@ impl View {
             lines.push(if let Some(s) = hint {
                 ui.paint(Dim, &fit(&format!("   {s}"), width))
             } else {
-                self.footer.render(ui, width, busy)
+                if showing {
+                    Footer::idle(&self.footer.model).render(ui, width, busy)
+                } else {
+                    self.footer.render(ui, width, busy)
+                }
             });
         }
         self.screen.draw(lines, y, x, width, height)

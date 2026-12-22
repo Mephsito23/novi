@@ -18,6 +18,7 @@ const TIMEOUT: Duration = Duration::from_secs(300);
 pub struct ApiError {
     pub status: Option<u16>,
     pub overflow: bool,
+    pub image_rejected: bool,
     message: String,
 }
 
@@ -111,6 +112,16 @@ impl Model {
         // the tool pairing key (call_id) without provider-side item references.
         if let Some(input) = body["input"].as_array_mut() {
             for item in input {
+                if let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) {
+                    for part in parts.iter_mut().filter(|p| p["type"] == "input_image") {
+                        if let Some(url) = part["image_url"].as_str()
+                            && let std::borrow::Cow::Owned(smaller) =
+                                crate::tui::fit_image(url, self.config.image_limit)?
+                        {
+                            part["image_url"] = smaller.into();
+                        }
+                    }
+                }
                 if matches!(
                     item["type"].as_str(),
                     Some("message" | "function_call" | "reasoning")
@@ -206,6 +217,14 @@ impl Model {
         ApiError {
             status,
             overflow,
+            image_rejected: matches!(status, Some(400 | 422))
+                && (code.starts_with("invalid_image")
+                    || ["image", "vision", "multimodal"].iter().any(|word| {
+                        message
+                            .to_ascii_lowercase()
+                            .split(|c: char| !c.is_alphanumeric())
+                            .any(|w| w == *word)
+                    })),
             message: format!("{label}: {detail}"),
         }
     }

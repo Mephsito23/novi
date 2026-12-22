@@ -21,7 +21,7 @@ pub enum ContextBar {
 }
 
 impl ContextBar {
-    fn width(self, columns: usize) -> usize {
+    pub(crate) fn width(self, columns: usize) -> usize {
         let wide = matches!(self, Self::Wide);
         match (columns, wide) {
             (0..72, _) => 0,
@@ -35,7 +35,7 @@ impl ContextBar {
             (_, false) => 32,
         }
     }
-    fn draw(self, ui: Ui, n: usize, ratio: f64) -> String {
+    pub(crate) fn draw(self, ui: Ui, n: usize, ratio: f64) -> String {
         if n == 0 {
             return String::new();
         }
@@ -267,22 +267,29 @@ impl Ui {
                         item["arguments"].as_str().unwrap_or_default(),
                     )
                     .unwrap_or_default();
-                    commands.insert(
-                        id.to_owned(),
-                        args["command"]
-                            .as_str()
-                            .unwrap_or("[invalid tool request]")
-                            .to_owned(),
-                    );
+                    commands.insert(id.to_owned(), args);
                 } else if item["type"] == "function_call_output" {
-                    if let Some(cmd) = commands.remove(id) {
-                        crate::tui::tool(&cmd, item["output"].as_str().unwrap_or_default());
+                    if let Some(args) = commands.remove(id) {
+                        crate::tui::tool(
+                            args["command"].as_str().unwrap_or("[invalid tool request]"),
+                            item["output"].as_str().unwrap_or_default(),
+                            args["description"].as_str().unwrap_or_default(),
+                        );
                     }
                 } else if item["role"] == "user" {
                     self.user(&crate::session::content_text(&item["content"]));
+                    if let Some(parts) = item["content"].as_array() {
+                        for p in parts.iter().filter(|p| p["type"] == "input_image") {
+                            if let Some(label) = p["label"].as_str() {
+                                self.notice(label);
+                            } else if let Some(url) = p["image_url"].as_str() {
+                                self.notice(&crate::attachments::describe(url));
+                            }
+                        }
+                    }
                 } else if item["role"] == "assistant" {
                     let reply = crate::session::content_text(&item["content"]);
-                    crate::tui::line!("{}", crate::markdown::render(self, &reply, size().0));
+                    crate::tui::reply(&reply);
                 }
             });
             if let Err(err) = result {
@@ -610,11 +617,10 @@ impl Preview {
     pub fn show(&mut self, delta: &str) -> io::Result<()> {
         if self.enabled {
             crate::tui::streamed(delta);
-            let rendered = self.render(delta, false);
             if crate::tui::active() {
-                crate::tui::preview(&rendered);
+                crate::tui::preview(delta);
             } else {
-                crate::tui::write(&rendered)?;
+                crate::tui::write(&self.render(delta, false))?;
             }
             self.shown.push_str(delta);
         }
@@ -649,8 +655,7 @@ impl Preview {
         }
         if crate::tui::active() {
             crate::tui::end_preview(false);
-            let rendered = crate::markdown::render(self.ui, reply, size().0);
-            crate::tui::write(&format!("{rendered}\n"))?;
+            crate::tui::reply(reply);
             if done && !same_display {
                 writeln!(io::stdout(), "{reply}")?;
             }

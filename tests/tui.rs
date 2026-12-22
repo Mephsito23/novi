@@ -155,7 +155,10 @@ async fn interrupt_restores_terminal_and_plain_mode_never_paints() {
             cmd.env("NO_COLOR", "1");
             interact(p.master, &[("novi> ", "/exit\r")])
         } else {
-            interact(p.master, &[("Ask novi anything", "\x03")])
+            interact(
+                p.master,
+                &[("Ask novi anything", "\x03"), ("again to quit", "\x03")],
+            )
         };
         let out = tokio::time::timeout(
             Duration::from_secs(5),
@@ -201,7 +204,7 @@ async fn piped_stream_and_json_keep_original_markdown_and_usage() {
 }
 
 #[tokio::test]
-async fn picker_and_theme_are_local_and_do_not_change_configuration() {
+async fn picker_and_theme_save_only_selected_preference() {
     let home = tempdir().unwrap();
     let dir = home.path();
     fs::create_dir(dir.join(".novi")).unwrap();
@@ -238,7 +241,10 @@ async fn picker_and_theme_are_local_and_do_not_change_configuration() {
     assert_eq!(requests.len(), 1);
     assert_eq!(out.stdout, b"one\n");
     assert!(log.contains("\x1b[1;38;5;141m") && log.contains("\x1b[1;38;5;62m"));
-    assert_eq!(fs::read_to_string(config).unwrap(), settings);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(config).unwrap()).unwrap(),
+        serde_json::json!({"theme":"light","context_window":120})
+    );
 }
 
 #[tokio::test]
@@ -1066,4 +1072,535 @@ async fn local_image_snapshot_is_confirmed_once_and_survives_source_removal() {
     let (out, resumed) = common::run(dir, &["-c", "again"], vec![complete(vec![text("ok")])]).await;
     assert!(out.status.success());
     assert_eq!(resumed[0]["input"][0]["content"][0], *image);
+}
+
+#[tokio::test]
+async fn multiline_vertical_edit_preserves_draft_and_columns() {
+    let home = tempdir().unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            (
+                "Ask novi anything",
+                "\x1b[200~one\n中a\nend\x1b[201~\x1b[AX\r",
+            ),
+            ("Done in", "\x04"),
+        ],
+    );
+    let (out, req) = run_with(home.path(), &[], vec![complete(vec![text("ok")])], |cmd| {
+        cmd.env("TERM", "xterm")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    assert_eq!(req[0]["input"][0]["content"][0]["text"], "one\n中aX\nend");
+}
+
+#[tokio::test]
+async fn inline_images_and_multiple_drops_reach_the_same_request() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    for name in ["a.png", "b b.png", "c.png"] {
+        image::RgbImage::new(2, 1).save(dir.join(name)).unwrap();
+    }
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            (
+                "Ask novi anything",
+                "compare a.png with \x1b[200~'b b.png' c.png\x1b[201~\r",
+            ),
+            ("Done in", "\x04"),
+        ],
+    );
+    let (out, req) = run_with(dir, &[], vec![complete(vec![text("ok")])], |cmd| {
+        cmd.env("TERM", "xterm")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    assert_eq!(req[0]["input"][0]["content"].as_array().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn edited_image_survives_rejection_and_html_uses_snapshot() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let source = dir.join("photo.png");
+    image::RgbImage::new(6, 3).save(&source).unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "see \x1b[200~photo.png\x1b[201~"),
+            ("[Image #1]", "\x18\x05"),
+            ("more text", "\r"),
+            ("Done in", "/export view.html\r"),
+            ("exported view.html", "\x04"),
+        ],
+    );
+    let (out, requests) = run_with(
+        dir,
+        &[],
+        vec![
+            serde_json::json!({"error":{"code":"invalid_image","message":"invalid image format"}}),
+            complete(vec![text("<script>alert(1)</script>")]),
+        ],
+        |cmd| {
+            cmd.env("TERM", "xterm")
+                .env(
+                    "VISUAL",
+                    "/bin/sh -c 'printf \" more text\" >> \"$1\"; rm photo.png' editor",
+                )
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success() && !source.exists(), "{log}");
+    assert!(log.contains("6×3") && log.contains("omitted images"));
+    assert!(requests[0]["input"].to_string().contains("data:image/png"));
+    assert!(!requests[1]["input"].to_string().contains("data:image"));
+    let html = fs::read_to_string(dir.join("view.html")).unwrap();
+    assert!(
+        html.contains("<img")
+            && html.contains("data:image/png;base64,")
+            && !html.contains("<script>")
+    );
+    let journal = fs::read_to_string(transcript_path(dir).with_file_name("history.jsonl")).unwrap();
+    assert!(journal.contains("snapshot") && !journal.contains("base64"));
+}
+
+#[tokio::test]
+async fn osc_theme_help_and_saved_editor_preferences() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "\x1b]11;rgb:ffff/ffff/ffff\x07?"),
+            ("Shortcuts  1/", "\x1b[B"),
+            ("Shortcuts  2/", "?"),
+            ("Ask novi anything", "/theme\r"),
+            ("follow terminal background", "\x0e\r"),
+            ("Theme: dark", "/mouse off\r"),
+            ("Mouse off", "/vim on\r"),
+            ("Vim on", "hello\r"),
+            ("Done in", "\x04"),
+        ],
+    );
+    let (out, requests) = run_with(dir, &[], vec![complete(vec![text("hello!")])], |cmd| {
+        cmd.env("TERM", "xterm")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    assert!(log.contains("\x1b[1;38;5;62m"));
+    assert_eq!(requests[0]["input"][0]["content"][0]["text"], "hello");
+    let cfg: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join(".novi/config.json")).unwrap()).unwrap();
+    assert_eq!(
+        cfg,
+        serde_json::json!({"mouse":false,"theme":"dark","editor_mode":"vim"})
+    );
+}
+
+#[tokio::test]
+async fn vim_visual_and_double_escape_handle_multiline_drafts() {
+    let tmp = tempdir().unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "discard\x1b"),
+            ("Esc again", "\x1b"),
+            ("Ask novi anything", "/vim on\r"),
+            ("Vim on", "\x1b[200~one two\nthree\x1b[201~\x1b"),
+            ("NORMAL", "0ciw四\x1b"),
+            ("NORMAL", "k0v"),
+            ("VISUAL", "lldA!\r"),
+            ("Done in", "\x04"),
+        ],
+    );
+    let (out, requests) = run_with(tmp.path(), &[], vec![complete(vec![text("ok")])], |cmd| {
+        cmd.env("TERM", "xterm")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    assert_eq!(requests[0]["input"][0]["content"][0]["text"], "two!\n四");
+}
+
+#[tokio::test]
+async fn streaming_table_and_syntax_are_visible_before_completion() {
+    use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
+    let tmp = tempdir().unwrap();
+    let p = pty();
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "go\r"),
+            ("┌", ""),
+            ("\x1b[38;2;", "\x1b"),
+            ("Interrupted", "\x04"),
+        ],
+    );
+    let child = Command::new(env!("CARGO_BIN_EXE_novi"))
+        .env_clear()
+        .env("TERM", "xterm")
+        .env("HOME", tmp.path())
+        .env(
+            "OPENAI_BASE_URL",
+            format!("http://{}/v1", server.local_addr().unwrap()),
+        )
+        .current_dir(tmp.path())
+        .stdin(p.slave.try_clone().unwrap())
+        .stderr(p.slave)
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), server.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    common::read_request(&mut socket, None).await;
+    let delta = serde_json::json!({"type":"response.output_text.delta","delta":"| A | B |\n| --- | --- |\n| 一 | 二 |\n\n```rust\nfn f() {\n    /* test\n       comment */\n}"});
+    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {delta}\n\n").as_bytes()).await.unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(6), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    let log = reader.join().unwrap();
+    assert!(out.status.success() && out.stdout.is_empty(), "{log}");
+}
+
+#[tokio::test]
+async fn model_picker_preserves_a_partially_edited_draft() {
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+        process::Command,
+    };
+    let home = tempdir().unwrap();
+    let p = pty();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "keep!\x1b[D\x1bp"),
+            ("next-model", "\r"),
+            ("Model: next-model", " this\r"),
+            ("Done in", "\x04"),
+        ],
+    );
+    let child = Command::new(env!("CARGO_BIN_EXE_novi"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("TERM", "xterm")
+        .env(
+            "OPENAI_BASE_URL",
+            format!("http://{}/v1", listener.local_addr().unwrap()),
+        )
+        .current_dir(home.path())
+        .stdin(p.slave.try_clone().unwrap())
+        .stderr(p.slave)
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let serve = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert!(reader.read_line(&mut head).await.unwrap() > 0);
+        }
+        assert!(head.starts_with("GET /v1/models"));
+        let data = r#"{"data":[{"id":"next-model"}]}"#;
+        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",data.len()).as_bytes()).await.unwrap();
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let req = common::read_request(&mut socket, None).await;
+        let data = complete(vec![text("sent")]).to_string();
+        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",data.len()).as_bytes()).await.unwrap();
+        req
+    };
+    let (out, req) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(child.wait_with_output(), serve)
+    })
+    .await
+    .unwrap();
+    let log = reader.join().unwrap();
+    assert!(out.unwrap().status.success(), "{log}");
+    assert_eq!(req["input"][0]["content"][0]["text"], "keep this!");
+    assert_eq!(req["model"], "next-model");
+}
+
+#[tokio::test]
+async fn per_model_image_limit_history_recall_and_fork_export() {
+    use base64::prelude::*;
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    fs::create_dir(dir.join(".novi")).unwrap();
+    fs::write(
+        dir.join(".novi/config.json"),
+        r#"{"image_max_bytes":4000000,"model_image_max_bytes":{"test-model":1600}}"#,
+    )
+    .unwrap();
+    let path = dir.join("color.png");
+    image::RgbImage::from_fn(256, 256, |x, y| {
+        image::Rgb([x as u8, y as u8, (x * y) as u8])
+    })
+    .save(&path)
+    .unwrap();
+    assert!(path.metadata().unwrap().len() > 1600);
+    for (i, keys) in ["photo color.png\r", "\x1b[A\r"].into_iter().enumerate() {
+        let p = pty();
+        let reader = interact(
+            p.master,
+            &[("Ask novi anything", keys), ("Done in", "\x04")],
+        );
+        let (out, req) = run_with(dir, &[], vec![complete(vec![text("ok")])], |cmd| {
+            cmd.env("TERM", "xterm")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        })
+        .await;
+        let log = reader.join().unwrap();
+        assert!(out.status.success(), "{log}");
+        let url = req[0]["input"][0]["content"][1]["image_url"]
+            .as_str()
+            .unwrap();
+        let data = BASE64_STANDARD
+            .decode(url.split_once(',').unwrap().1)
+            .unwrap();
+        assert!(data.len() <= 1600, "{i}");
+        assert!(image::load_from_memory(&data).unwrap().width() < 256);
+    }
+    fs::remove_file(path).unwrap();
+    let source = transcript_path(dir)
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let local = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_novi"))
+            .env_clear()
+            .env("HOME", dir)
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let branch = local(&["sessions", "fork", &source]);
+    let html = local(&["sessions", "export", branch.trim(), "--html"]);
+    assert!(html.starts_with("<!doctype html>") && html.contains("data:image/png;base64,"));
+}
+
+#[tokio::test]
+async fn references_in_code_and_literal_shell_input_do_not_run_or_attach() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    image::RgbImage::new(1, 1)
+        .save(dir.join("example.png"))
+        .unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", " !touch forbidden # `example.png`\r"),
+            ("Done in", "\x04"),
+        ],
+    );
+    let (out, req) = run_with(dir, &["--yes"], vec![complete(vec![text("ok")])], |cmd| {
+        cmd.env("TERM", "xterm")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    assert!(!dir.join("forbidden").exists());
+    assert_eq!(req[0]["input"][0]["content"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn resizing_reflows_completed_table_without_another_request() {
+    let tmp = tempdir().unwrap();
+    let p = pty();
+    let reader = std::thread::spawn(move || {
+        let mut file = fs::File::from(p.master);
+        let mut log = vec![];
+        let mut buf = [0; 4096];
+        let mut read_to = |file: &mut fs::File, mark: &str| {
+            let mut result = vec![];
+            while !result.windows(mark.len()).any(|s| s == mark.as_bytes()) {
+                let n = file.read(&mut buf).unwrap_or_default();
+                assert!(n > 0, "missing {mark}");
+                result.extend_from_slice(&buf[..n]);
+            }
+            log.extend_from_slice(&result);
+            String::from_utf8_lossy(&result).into_owned()
+        };
+        read_to(&mut file, "Ask novi anything");
+        file.write_all(b"table\r").unwrap();
+        let wide = read_to(&mut file, "Done in");
+        let dimensions = rustix::termios::Winsize {
+            ws_row: 24,
+            ws_col: 36,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        rustix::termios::tcsetwinsize(&file, dimensions).unwrap();
+        file.write_all(b"\x0c").unwrap();
+        let narrow = read_to(&mut file, "┘");
+        file.write_all(b"\x04").unwrap();
+        let _ = file.read_to_end(&mut log);
+        let columns = |s: &str| {
+            s.split_once('┌')
+                .unwrap()
+                .1
+                .split_once('┐')
+                .unwrap()
+                .0
+                .chars()
+                .count()
+        };
+        assert!(columns(&wide) > columns(&narrow), "{wide:?} {narrow:?}");
+        assert!(columns(&narrow) <= 30);
+    });
+    let response = complete(vec![text(
+        "| Name | Description |\n| --- | --- |\n| test | a long description that wraps across several cells |",
+    )]);
+    let (out, _) = run_with(tmp.path(), &[], vec![response], |cmd| {
+        cmd.env("TERM", "xterm")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    reader.join().unwrap();
+    assert!(out.status.success());
+}
+
+#[tokio::test]
+async fn busy_editor_keeps_draft_then_double_ctrl_d_stops_process_group() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "go\r"),
+            ("Running Bash", "draft\x07"),
+            ("draft-edited", "\x15\x04"),
+            ("again stops the turn", "\x04"),
+        ],
+    );
+    let (out, _) = run_with(
+        dir,
+        &["--yes"],
+        vec![complete(vec![call("slow", "sleep 6; touch forbidden")])],
+        |cmd| {
+            cmd.env("TERM", "xterm")
+                .env("EDITOR", "/bin/sh -c 'printf -- -edited >> \"$1\"' editor")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert_eq!(out.status.code(), Some(130), "{log}");
+    assert!(out.stdout.is_empty());
+    assert!(!dir.join("forbidden").exists());
+    let s = fs::read_to_string(transcript_path(dir)).unwrap();
+    assert!(!s.contains("draft-edited") && s.contains("result unknown"));
+}
+#[tokio::test]
+async fn opt_in_other_folder_history_restores_replaced_draft() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let other = dir.join("other");
+    fs::create_dir(&other).unwrap();
+    let (out, _) = run_with(
+        dir,
+        &["from-other-project"],
+        vec![complete(vec![text("answer")])],
+        |cmd| {
+            cmd.current_dir(&other);
+        },
+    )
+    .await;
+    assert!(out.status.success());
+    fs::write(
+        dir.join(".novi/config.json"),
+        r#"{"cross_project_history":true}"#,
+    )
+    .unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "my draft\x12from-other"),
+            ("from-other-project", "\r\x1b[A!\r"),
+            ("Done in", "\x04"),
+        ],
+    );
+    let (out, req) = run_with(dir, &[], vec![complete(vec![text("ok")])], |cmd| {
+        cmd.env("TERM", "xterm")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    assert_eq!(req[0]["input"][0]["content"][0]["text"], "my draft!");
+}
+
+#[tokio::test]
+async fn escaped_project_image_is_rejected_without_an_upload() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let root = dir.join("project");
+    fs::create_dir(&root).unwrap();
+    let outside = dir.join("outside.png");
+    image::RgbImage::new(2, 1).save(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("link.png")).unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "check link.png\r"),
+            ("project file", "\x15only text\r"),
+            ("Done in", "\x04"),
+        ],
+    );
+    let (out, req) = run_with(dir, &["--yes"], vec![complete(vec![text("ok")])], |cmd| {
+        cmd.current_dir(&root)
+            .env("TERM", "xterm")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    assert_eq!(req[0]["input"][0]["content"][0]["text"], "only text");
+    assert!(!req[0].to_string().contains("data:image"));
+    assert!(!transcript_path(dir).with_file_name("images").exists());
 }

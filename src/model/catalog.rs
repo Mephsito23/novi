@@ -7,6 +7,7 @@ use std::path::PathBuf;
 #[derive(Serialize, Deserialize, Default, Clone)]
 pub struct Metadata {
     pub window: Option<u64>,
+    pub image_max_bytes: Option<usize>,
     input: Option<f64>,
     cached: Option<f64>,
     output: Option<f64>,
@@ -24,6 +25,10 @@ impl Metadata {
                 .or_else(|| number(&row["pricing"][per_token]))
         };
         Self {
+            image_max_bytes: row["image_max_bytes"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n > 0),
             window: [
                 &row["context_window"],
                 &row["context_length"],

@@ -58,6 +58,7 @@ pub async fn invoke(
         return Ok("bash: expected a command and timeout_s in 1..86400; nothing was run".into());
     }
     if crate::tui::active() {
+        crate::tui::action(args.description.as_deref().unwrap_or(&args.command));
         crate::tui::live_tool(&format!("$ {}", crate::style::single(&args.command)));
     } else if ui.live {
         ui.command(&args.command, args.description.as_deref(), timeout, !yes);

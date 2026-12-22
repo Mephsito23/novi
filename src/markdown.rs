@@ -128,67 +128,52 @@ fn chunks(s: &str, width: usize) -> Vec<String> {
     rows.push(current);
     rows
 }
-fn highlight(ui: Ui, lang: &str, line: &str) -> String {
-    let words = match lang {
-        "rust" | "rs" => {
-            "fn pub use let mut enum struct impl trait type self async await move & return if else match for in while loop true false mod const"
-        }
-        "py" | "python" => {
-            "def class from import as return if elif else for in while with try except raise pass async await True False None"
-        }
-        "js" | "jsx" | "tsx" | "ts" | "javascript" | "typescript" => {
-            "function class interface export import from const let var async await return if else for of in new true false null"
-        }
-        "sh" | "bash" | "zsh" => {
-            "if then else fi for do done in case esac echo export local function"
-        }
-        "json" => "true false null",
-        "go" | "c" | "cpp" | "java" => {
-            "package import func var type static void int public private class struct return if else for while true false"
-        }
-        _ => return ui.paint(Code, line),
-    };
-    let mut s = line;
-    let mut out = String::new();
-    while let Some(c) = s.chars().next() {
-        if s.starts_with("//")
-            || c == '#' && matches!(lang, "py" | "python" | "sh" | "bash" | "zsh")
-        {
-            out += &ui.paint(Dim, s);
-            break;
-        }
-        let (tone, n) = if matches!(c, '"' | '\'' | '`') {
-            let mut esc = false;
-            let mut end = s.len();
-            for (i, ch) in s.char_indices().skip(1) {
-                if ch == c && !esc {
-                    end = i + 1;
-                    break;
-                }
-                esc = ch == '\\' && !esc;
-            }
-            (Success, end)
-        } else if c.is_alphanumeric() || c == '_' {
-            let end = s
-                .find(|c: char| !c.is_alphanumeric() && c != '_')
-                .unwrap_or(s.len());
-            (
-                if words.split_whitespace().any(|w| w == &s[..end]) {
-                    Accent
-                } else if c.is_ascii_digit() {
-                    Warn
-                } else {
-                    Code
-                },
-                end,
-            )
-        } else {
-            (Code, c.len_utf8())
-        };
-        out += &ui.paint(tone, &s[..n]);
-        s = &s[n..];
+use std::sync::LazyLock;
+use syntect::{easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet};
+static SYNTAX: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_nonewlines);
+static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
+fn highlighter(ui: Ui, lang: &str) -> Option<HighlightLines<'static>> {
+    if !ui.live || lang.is_empty() {
+        return None;
     }
-    out
+    let key = match lang {
+        "js" | "jsx" | "ts" | "tsx" | "typescript" => "javascript",
+        "sh" | "zsh" => "bash",
+        "rs" => "rust",
+        other => other,
+    };
+    let syntax = SYNTAX
+        .find_syntax_by_token(key)
+        .or_else(|| SYNTAX.find_syntax_by_extension(lang))?;
+    let theme = THEMES.themes.get(if ui.light() {
+        "InspiredGitHub"
+    } else {
+        "base16-ocean.dark"
+    })?;
+    Some(HighlightLines::new(syntax, theme))
+}
+fn highlight(ui: Ui, parser: &mut Option<HighlightLines<'static>>, line: &str) -> String {
+    // Bound work on generated/minified lines. Parser state normally spans the entire fence.
+    if line.len() <= 8192
+        && let Some(parser) = parser
+        && let Ok(spans) = parser.highlight_line(line, &SYNTAX)
+    {
+        let mut out = String::new();
+        let mut last = None;
+        for (style, text) in spans {
+            let fg = style.foreground;
+            if last != Some(fg) {
+                out += &format!("\x1b[38;2;{};{};{}m", fg.r, fg.g, fg.b);
+                last = Some(fg);
+            }
+            out += text;
+        }
+        if last.is_some() {
+            out += "\x1b[0m";
+        }
+        return out;
+    }
+    ui.paint(Code, line)
 }
 fn links(s: &str) -> String {
     let mut rest = s;
@@ -212,23 +197,25 @@ pub fn render(ui: Ui, reply: &str, columns: usize) -> String {
     let lines: Vec<_> = text.lines().collect();
     let mut result = vec![];
     let mut code = None;
+    let mut parser = None;
     let mut i = 0;
     while i < lines.len() {
         let s = lines[i];
         i += 1;
         let trimmed = s.trim_start();
-        if let Some((marker, lang)) = code {
+        if let Some(marker) = code {
             if trimmed.trim_end() == marker {
                 code = None;
                 result.push(ui.paint(Rule, "──"));
             } else {
-                result.push(highlight(ui, lang, s));
+                result.push(highlight(ui, &mut parser, s));
             }
             continue;
         }
         if let Some(marker) = ["```", "~~~"].into_iter().find(|m| trimmed.starts_with(m)) {
             let lang = trimmed[3..].split_whitespace().next().unwrap_or_default();
-            code = Some((marker, lang));
+            code = Some(marker);
+            parser = highlighter(ui, lang);
             result.push(ui.paint(Rule, &format!("── {lang}")));
             continue;
         }

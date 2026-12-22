@@ -75,7 +75,8 @@ impl Agent {
             start: Instant::now(),
             seen,
         };
-        agent.estimate_context();
+        crate::tui::session_status(&agent.session.info, &agent.model.config);
+        agent.estimate_context(false);
         Ok(agent)
     }
 
@@ -119,34 +120,49 @@ impl Agent {
                 "I ran this command myself:\n$ {cmd}\n{}",
                 bash::for_model(out)
             ),
-            &self.model.config.model,
+            &self.model,
             &Default::default(),
         )?;
         self.ui
             .notice("The model will see the output with your next message");
         Ok(())
     }
-    pub fn estimate_context(&mut self) {
-        let base = self
-            .context_estimate
-            .filter(|&n| n > 0)
-            .or(self.session.info.last_context_tokens);
-        if let Some(estimate) = self.session.transcript.take_edit_estimate(base)
-            && self.model.config.context_window.is_some()
-        {
-            if let Some(before) = base
-                && let Some(w) = self.model.config.context_window
-                && self.ui.live
-            {
-                self.ui.notice(&format!(
-                    "Context {before} → ≈{estimate} ({:+} tokens · {:.1}% → {:.1}%)",
-                    estimate as i128 - before as i128,
-                    100. * before as f64 / w as f64,
-                    100. * estimate as f64 / w as f64
-                ));
-            }
+    pub fn estimate_context(&mut self, by_model: bool) {
+        let Some((old, new)) = self.session.transcript.take_edit() else {
+            return;
+        };
+        let label = if by_model {
+            "Model edited context"
+        } else {
+            "You edited context"
+        };
+        let doing = if by_model {
+            "The model is editing its own context"
+        } else {
+            "Loading your edited context"
+        };
+        let mut note = label.to_owned();
+        if old.images != new.images {
+            note += &format!(" · images {} → {}", old.images, new.images);
+        }
+        if let (Some(before), Some(window)) = (
+            self.context_estimate
+                .or(self.session.info.last_context_tokens)
+                .filter(|&n| n > 0),
+            self.model.config.context_window,
+        ) {
+            let estimate = old.estimate(before, &new);
+            note += &format!(
+                " · {before} → ≈{estimate} tokens ({:+} · {:+.1}%)",
+                estimate as i128 - before as i128,
+                100. * (estimate as f64 / before as f64 - 1.)
+            );
             self.context_estimate = Some(estimate);
             crate::tui::usage(self.footer());
+            crate::tui::context_change(before, estimate, window, doing, note.clone());
+        }
+        if self.ui.live {
+            self.ui.notice(&note);
         }
     }
 
@@ -185,32 +201,31 @@ impl Agent {
         result
     }
     async fn turn(&mut self, task: &str, draft: &crate::tui::Draft) -> Result<()> {
-        self.session.start(
-            &self.model.redact(task.to_owned()),
-            &self.model.config.model,
-            draft,
-        )?;
+        self.session
+            .start(&self.model.redact(task.to_owned()), &self.model, draft)?;
         let started = Instant::now();
         let mut empty = 0;
         let mut remaining = self.max_turns;
         let mut forced = None;
         let mut retries = 0;
+        let mut removed_images = false;
+        let limit = self.model.config.image_limit;
         while remaining > 0 {
             // The next model step, never an unfinished tool batch, receives follow-ups.
             if forced.is_none() && remaining < self.max_turns {
                 for line in crate::tui::queued() {
                     self.ui.user(&line.text);
+                    for label in line.labels() {
+                        self.ui.notice(&label);
+                    }
                     let expanded = line.expanded();
                     let task = crate::cli::literal_task(expanded.trim());
-                    self.session.start(
-                        &self.model.redact(task.to_owned()),
-                        &self.model.config.model,
-                        &line,
-                    )?;
+                    self.session
+                        .start(&self.model.redact(task.to_owned()), &self.model, &line)?;
                 }
             }
-            self.session.transcript.attach_local_images().await?;
-            self.estimate_context();
+            self.session.transcript.attach_local_images(limit).await?;
+            self.estimate_context(true);
             let budget_before_compaction = remaining;
             let compacted = match forced.take() {
                 Some(items) => Some(items),
@@ -281,6 +296,16 @@ impl Agent {
                         );
                         continue;
                     }
+                    if api.image_rejected
+                        && !removed_images
+                        && self.session.transcript.strip_rejected_images()?
+                    {
+                        removed_images = true;
+                        self.ui.notice("Service rejected image input · omitted images from context · snapshots kept");
+                        if remaining > 0 {
+                            continue;
+                        }
+                    }
                     return Err(e);
                 }
             };
@@ -315,11 +340,29 @@ impl Agent {
                 self.account(usage);
             }
             let status = self.account(&response.usage);
+            crate::tui::session_status(&self.session.info, &self.model.config);
             crate::tui::usage(self.footer());
             self.session.save_info()?;
             let mut turn = response.digest(&mut self.seen)?;
             if let Some(items) = compacted {
+                let before = compaction::context_tokens(
+                    &self.model.config.model,
+                    &self.model.instructions,
+                    self.session.transcript.items(),
+                    None,
+                );
                 self.session.transcript.accept_compaction(items)?;
+                if used > 0
+                    && let Some(w) = self.model.config.context_window
+                {
+                    crate::tui::context_change(
+                        before,
+                        used,
+                        w,
+                        "Compacting context",
+                        format!("Context compacted · ≈{before} → {used} tokens"),
+                    );
+                }
             } else {
                 self.session.transcript.accepted();
             }
@@ -370,6 +413,9 @@ impl Agent {
                                 .to_owned(),
                         ),
                         &output,
+                        &self
+                            .model
+                            .redact(args["description"].as_str().unwrap_or_default().to_owned()),
                     );
                 } else {
                     self.ui.result(&output);
@@ -397,7 +443,7 @@ impl Agent {
             if !tools {
                 crate::tui::consume_steered(steered);
             }
-            self.estimate_context();
+            self.estimate_context(true);
             if tools {
                 self.session.finish_tools()?;
             }

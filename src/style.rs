@@ -21,6 +21,7 @@ pub struct Ui {
     pub tty: bool,
     pub live: bool,
     light: bool,
+    pub automatic: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -36,7 +37,18 @@ pub enum Tone {
     Bold,
 }
 
+thread_local! {static BACKGROUND:std::cell::Cell<Option<bool>>=const{std::cell::Cell::new(None)};}
 impl Ui {
+    pub fn light(self) -> bool {
+        if self.automatic {
+            BACKGROUND.with(|v| v.get()).unwrap_or(self.light)
+        } else {
+            self.light
+        }
+    }
+    pub fn background(light: bool) {
+        BACKGROUND.with(|v| v.set(Some(light)));
+    }
     pub fn new(theme: Theme) -> Self {
         let tty = io::stderr().is_terminal();
         let live = tty
@@ -48,7 +60,12 @@ impl Ui {
             Theme::Auto => env::var("COLORFGBG")
                 .is_ok_and(|v| matches!(v.rsplit(';').next(), Some("7" | "15"))),
         };
-        Self { tty, live, light }
+        Self {
+            tty,
+            live,
+            light,
+            automatic: matches!(theme, Theme::Auto),
+        }
     }
 
     pub fn paint(self, tone: Tone, text: &str) -> String {
@@ -69,15 +86,15 @@ impl Ui {
         };
         format!(
             "\x1b[{}m{text}\x1b[0m",
-            if self.light { light } else { dark }
+            if self.light() { light } else { dark }
         )
     }
 }
 
 // Leave the last column free so an inline redraw cannot trigger autowrap.
 pub fn size() -> (usize, usize) {
-    let (w, h) = crossterm::terminal::window_size()
-        .map(|s| (s.columns, s.rows))
+    let (w, h) = rustix::termios::tcgetwinsize(io::stderr())
+        .map(|s| (s.ws_col, s.ws_row))
         .unwrap_or_default();
     (
         if w == 0 {

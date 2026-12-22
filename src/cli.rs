@@ -120,9 +120,11 @@ enum Action {
     List,
     /// Print session metadata
     Show { id: String },
-    /// Save the conversation as Markdown; never overwrite a file
+    /// Export Markdown or self-contained HTML; never overwrite a file
     Export {
         id: String,
+        #[arg(long)]
+        html: bool,
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
@@ -161,8 +163,17 @@ async fn confirm_delete(id: &str, terminal: bool) -> Result<()> {
     Ok(())
 }
 
-fn export(session: &Session, path: Option<PathBuf>) -> Result<()> {
-    let content = session.markdown()?;
+fn export(session: &Session, path: Option<PathBuf>, html: bool) -> Result<()> {
+    let content = if html
+        || path
+            .as_ref()
+            .and_then(|p| p.extension())
+            .is_some_and(|s| s.eq_ignore_ascii_case("html"))
+    {
+        session.html()?
+    } else {
+        session.markdown()?
+    };
     if let Some(path) = path {
         let parent = path
             .parent()
@@ -212,7 +223,7 @@ impl Sessions {
                 "{}",
                 serde_json::to_string_pretty(&Session::open(&id)?.info)?
             ),
-            Action::Export { id, output } => export(&Session::open(&id)?, output)?,
+            Action::Export { id, output, html } => export(&Session::open(&id)?, output, html)?,
             Action::Rename { id, title } => Session::open(&id)?.rename(&title.join(" "))?,
             Action::Fork { id } => println!("{}", Session::open(&id)?.fork()?.info.id),
             Action::Rm { id, yes } => {
@@ -402,6 +413,7 @@ impl Console {
                     Config::load()?.select(arg)?;
                 }
                 self.model = Some(arg.to_owned());
+                tui::image_budget(arg)?;
                 self.ui.notice(&format!("Model: {arg}"));
             }
             "/copy" => {
@@ -520,17 +532,22 @@ impl Console {
                 });
             }
             "/theme" => {
+                if arg.is_empty() && tui::active() {
+                    tui::pick_theme();
+                    return Ok(());
+                }
                 let theme = match arg {
                     "light" => Theme::Light,
                     "dark" => Theme::Dark,
                     "auto" => Theme::Auto,
                     _ => bail!("usage: /theme auto|dark|light"),
                 };
+                crate::config::save_preference("theme", arg.into())?;
                 self.ui = Ui::new(theme);
                 if let Some(agent) = &mut self.active {
                     agent.ui = self.ui;
                 }
-                self.ui.notice(&format!("Theme: {arg} · this run only"));
+                self.ui.notice(&format!("Theme: {arg} · saved"));
             }
             "/sessions" => {
                 let rows = session::list(arg == "--all", false)?;
@@ -561,7 +578,11 @@ impl Console {
                 self.switch(branch, Config::load()?)?;
             }
             "/rename" => self.current()?.rename(arg)?,
-            "/export" => export(self.current()?, (!arg.is_empty()).then(|| arg.into()))?,
+            "/export" => export(
+                self.current()?,
+                (!arg.is_empty()).then(|| arg.into()),
+                false,
+            )?,
             "/context" if tui::active() && arg.is_empty() => {
                 let agent = self
                     .active
@@ -570,18 +591,10 @@ impl Console {
                 let path = agent.session.transcript.path();
                 // Reject missing files and symlinks before handing a path to the editor.
                 session::read(&path)?.context("missing transcript.json")?;
-                let images = |agent: &Agent| {
-                    crate::context::Size::measure(agent.session.transcript.items()).images
-                };
-                let before = images(agent);
                 let result = tui::edit(&path).await;
                 let changed = agent.session.transcript.refresh()?;
                 if changed {
-                    agent.estimate_context();
-                    let after = images(agent);
-                    if before != after {
-                        self.ui.notice(&format!("Images: {before} → {after}"));
-                    }
+                    agent.estimate_context(false);
                 }
                 result?;
                 self.ui.notice(if changed {
@@ -683,6 +696,9 @@ impl Console {
             }
             task = lines.join("\n\n");
             ui.user(&draft.text);
+            for label in draft.labels() {
+                ui.notice(&label);
+            }
         }
     }
 }
@@ -798,6 +814,7 @@ async fn conversation(
 ) -> Result<()> {
     if tui::active() {
         ui.banner(args.yes);
+        ui.notice(&crate::config::connection_label(args.model.as_deref())?);
     }
     let project = crate::project::Project::load(args.trust_project)?;
     tui::project(&project);
@@ -811,6 +828,9 @@ async fn conversation(
         max_turns,
         active: None,
     };
+    if let Some(model) = &console.model {
+        tui::image_budget(model)?;
+    }
     if let Some(id) = args.resume {
         let id = match id {
             Some(id) => id,
@@ -841,6 +861,9 @@ async fn conversation(
     loop {
         let ui = console.ui;
         let draft = if tui::active() {
+            if let Some(a) = &console.active {
+                tui::session_status(&a.session.info, &a.model.config);
+            }
             let footer = console
                 .active
                 .as_ref()
@@ -863,6 +886,9 @@ async fn conversation(
                     ui.user("/login");
                 } else {
                     ui.user(&line.text);
+                    for label in line.labels() {
+                        ui.notice(&label);
+                    }
                 }
             }
             line
@@ -875,7 +901,8 @@ async fn conversation(
             line.into()
         };
         let line = draft.expanded();
-        let slash = draft.text.trim_start().starts_with('/');
+        let slash = draft.text.starts_with('/')
+            && (draft.images().next().is_none() || draft.text.contains(char::is_whitespace));
         if slash && matches!(line.trim(), "/exit" | "/quit") {
             break;
         }
@@ -883,7 +910,7 @@ async fn conversation(
         if task.is_empty() {
             continue;
         }
-        if task.starts_with('!') && draft.text.trim_start().starts_with('!') {
+        if task.starts_with('!') && draft.text.starts_with('!') {
             if let Err(err) = tui::work(true, console.shell(task)).await {
                 tui::failed(ui, &err);
             }

@@ -1,7 +1,7 @@
 use super::*;
 use anyhow::bail;
 use base64::prelude::*;
-use image::{DynamicImage, ImageFormat, ImageReader};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use std::{
     fs,
     io::{Cursor, Read},
@@ -15,6 +15,8 @@ struct Block {
     end: usize,
     data: Arc<str>,
     image: bool,
+    source: Option<String>,
+    details: Option<String>,
 }
 #[derive(Clone, Default)]
 pub struct Draft {
@@ -96,15 +98,103 @@ impl Draft {
             Block {
                 start,
                 end: self.pos,
+                details: image.then(|| crate::attachments::describe(&data)),
                 data: data.into(),
                 image,
+                source: None,
             },
         );
     }
-    pub(super) fn paste(&mut self, text: String) -> Result<()> {
-        if let Some(path) = image_path(&text) {
-            ensure!(self.images().count() < 8, "8 images per message");
-            self.block(project_image(&path)?, true, 0);
+    pub fn history_text(&self) -> String {
+        let mut text = self.text.clone();
+        for b in self.blocks.iter().rev() {
+            if b.image {
+                let value = b
+                    .source
+                    .as_deref()
+                    .and_then(|s| shlex::try_quote(s).ok())
+                    .unwrap_or_default();
+                text.replace_range(b.start..b.end, &value);
+            } else {
+                text.replace_range(b.start..b.end, &b.data);
+            }
+        }
+        text
+    }
+    pub fn image_names(&self) -> impl Iterator<Item = String> {
+        self.blocks
+            .iter()
+            .filter(|b| b.image)
+            .enumerate()
+            .map(|(i, b)| {
+                let name = b
+                    .source
+                    .as_ref()
+                    .and_then(|s| Path::new(s).file_name()?.to_str())
+                    .unwrap_or("clipboard");
+                format!("[Image #{}] {}", i + 1, single(name))
+            })
+    }
+    pub fn labels(&self) -> impl Iterator<Item = String> {
+        self.image_names()
+            .zip(self.blocks.iter().filter_map(|b| b.details.as_deref()))
+            .map(|(name, details)| format!("{name} · {details}"))
+    }
+    pub(super) fn attachment_hint(&self) -> Option<String> {
+        let mut labels = self.labels().peekable();
+        labels.peek()?;
+        Some(labels.collect::<Vec<_>>().join("  "))
+    }
+    pub(super) fn edited(&self, text: String) -> Result<Self> {
+        let mut draft = Self::from(text);
+        draft.next = self.next;
+        for b in self.blocks.iter().filter(|b| b.image) {
+            let label = &self.text[b.start..b.end];
+            ensure!(
+                self.text.matches(label).count() == 1 && draft.text.matches(label).count() <= 1,
+                "ambiguous image label; draft unchanged"
+            );
+            if let Some(start) = draft.text.find(label) {
+                let mut block = b.clone();
+                block.start = start;
+                block.end = start + label.len();
+                draft.blocks.push(block);
+            }
+        }
+        draft.blocks.sort_by_key(|b| b.start);
+        ensure!(draft.blocks.len() <= 8, "too many images");
+        Ok(draft)
+    }
+    pub(super) fn paste(&mut self, text: String, limit: usize) -> Result<()> {
+        let paths = if text.len() > 32768 {
+            vec![]
+        } else if image_path(text.trim()).is_some() {
+            vec![text.trim().to_owned()]
+        } else {
+            shlex::split(text.trim()).unwrap_or_default()
+        };
+        if !self.text.starts_with('!')
+            && crate::project::in_prose(&self.text[..self.pos])
+            && !paths.is_empty()
+            && paths.iter().all(|s| image_path(s).is_some())
+        {
+            ensure!(
+                self.images().count() + paths.len() <= 8,
+                "8 images per message"
+            );
+            let mut next = self.clone();
+            for (i, path) in paths.into_iter().enumerate() {
+                let actual = image_path(&path).context("image missing")?;
+                let url = project_image(&actual, limit)?;
+                if i > 0 {
+                    next.insert(" ");
+                }
+                next.block(url, true, 0);
+                if let Some(b) = next.blocks.iter_mut().find(|b| b.end == next.pos) {
+                    b.source = Some(actual.to_string_lossy().into_owned());
+                }
+            }
+            *self = next;
         } else {
             let lines = text.trim_end_matches('\n').split('\n').count();
             if lines > 20 || text.chars().count() > 1500 {
@@ -115,7 +205,91 @@ impl Draft {
         }
         Ok(())
     }
-    pub(super) fn clipboard(&mut self) -> Result<()> {
+    // Only inspect user-typed prose. Never interpret a template, tool result, code
+    // example or the body of a folded paste as an upload request.
+    pub(super) fn attach_paths(&mut self, limit: usize) -> Result<()> {
+        let mut found = vec![];
+        let mut seen = std::collections::HashSet::new();
+        let mut offset = 0;
+        for line in self.text.split_inclusive('\n') {
+            let mut token = None;
+            let mut escape = false;
+            let mut quote = None;
+            for (i, c) in line
+                .char_indices()
+                .chain(std::iter::once((line.len(), ' ')))
+            {
+                if escape {
+                    escape = false;
+                    continue;
+                }
+                if c == '\\' {
+                    escape = true;
+                    token.get_or_insert(i);
+                    continue;
+                }
+                if let Some(q) = quote {
+                    if c == q {
+                        quote = None;
+                    }
+                    continue;
+                }
+                if token.is_none() && matches!(c, '\'' | '"') {
+                    quote = Some(c);
+                    token = Some(i);
+                    continue;
+                }
+                if matches!(
+                    c,
+                    ' ' | '\t' | '\n' | '，' | '。' | '、' | ',' | ';' | '!' | '?' | ')'
+                ) {
+                    let Some(start) = token.take() else { continue };
+                    let raw = line[start..i].trim_end_matches('.');
+                    let start = start + offset;
+                    let end = start + raw.len();
+                    if self.blocks.iter().any(|b| start < b.end && end > b.start)
+                        || !raw.contains('.')
+                    {
+                        continue;
+                    }
+
+                    let Some(args) = shlex::split(raw.trim_start_matches('@')) else {
+                        continue;
+                    };
+                    let [name] = args.as_slice() else { continue };
+                    let Some(path) = image_path(name) else {
+                        continue;
+                    };
+                    if !crate::project::in_prose(&self.text[..start])
+                        || !seen.insert(path.canonicalize()?)
+                    {
+                        continue;
+                    }
+                    ensure!(
+                        found.len() + self.images().count() < 8,
+                        "8 images per message"
+                    );
+                    let data = project_image(&path, limit)
+                        .with_context(|| format!("Cannot attach {}", path.display()))?;
+                    found.push(Block {
+                        start,
+                        end,
+                        image: true,
+                        details: Some(crate::attachments::describe(&data)),
+                        data: data.into(),
+                        source: Some(path.to_string_lossy().into_owned()),
+                    });
+                } else {
+                    token.get_or_insert(i);
+                }
+            }
+            offset += line.len();
+        }
+        self.blocks.extend(found);
+        self.blocks.sort_by_key(|b| b.start);
+        Ok(())
+    }
+    pub(super) fn clipboard(&mut self, limit: usize) -> Result<()> {
         ensure!(self.images().count() < 8, "8 images per message");
         let img = arboard::Clipboard::new()?.get_image()?;
         ensure!(
@@ -128,7 +302,7 @@ impl Draft {
             img.bytes.into_owned(),
         )
         .context("invalid clipboard image")?;
-        self.block(encode(img.into(), false)?, true, 0);
+        self.block(encode(img.into(), false, limit)?, true, 0);
         Ok(())
     }
     pub(super) fn left(&self) -> usize {
@@ -148,14 +322,40 @@ impl Draft {
                 .map_or(0, |(i, _)| i)
     }
     pub(super) fn right(&self) -> usize {
-        if let Some(b) = self.blocks.iter().find(|b| b.start == self.pos) {
+        self.next_at(self.pos)
+    }
+    pub(super) fn next_at(&self, pos: usize) -> usize {
+        if let Some(b) = self.blocks.iter().find(|b| b.start == pos) {
             return b.end;
         }
-        self.pos
-            + self.text[self.pos..]
-                .graphemes(true)
-                .next()
-                .map_or(0, str::len)
+        pos + self.text[pos..].graphemes(true).next().map_or(0, str::len)
+    }
+    pub(super) fn slice(&self, r: std::ops::Range<usize>) -> Self {
+        let mut part = Draft::from(self.text[r.clone()].to_owned());
+        for b in &self.blocks {
+            if b.start >= r.start && b.end <= r.end {
+                let mut b = b.clone();
+                b.start -= r.start;
+                b.end -= r.start;
+                part.blocks.push(b);
+            }
+        }
+        part.next = self.next;
+        part
+    }
+    pub(super) fn splice(&mut self, other: &Draft) {
+        let offset = self.pos;
+        self.insert(&other.text);
+        for b in &other.blocks {
+            let mut b = b.clone();
+            b.start += offset;
+            b.end += offset;
+            self.blocks.push(b);
+        }
+        self.blocks.sort_by_key(|b| b.start);
+        for i in 0..2 {
+            self.next[i] = self.next[i].max(other.next[i]);
+        }
     }
     pub(super) fn word(&mut self, forward: bool) {
         let mut seen = false;
@@ -201,24 +401,33 @@ impl Draft {
     }
 }
 
-fn image_path(text: &str) -> Option<std::path::PathBuf> {
-    let text = text.trim();
-    if text.contains('\n') || text.len() > 4096 {
+pub(super) fn image_path(text: &str) -> Option<std::path::PathBuf> {
+    if text.len() > 4096 || text.chars().any(char::is_control) {
         return None;
     }
-    let args = shlex::split(text)?;
-    let [path] = args.as_slice() else { return None };
-    let p = Path::new(path);
-    if !matches!(
-        p.extension()?.to_str()?.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "gif" | "webp"
-    ) || !p.exists()
-    {
+    let ext = Path::new(text).extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
         return None;
     }
-    Some(p.into())
+    let path = if let Some(p) = text.strip_prefix("~/") {
+        std::path::PathBuf::from(std::env::var_os("HOME")?).join(p)
+    } else {
+        text.into()
+    };
+    if path.is_file() {
+        return Some(path);
+    }
+    for suffix in ["AM.", "PM."] {
+        let alternate = path
+            .to_string_lossy()
+            .replace(&format!(" {suffix}"), &format!("\u{202f}{suffix}"));
+        if Path::new(&alternate).is_file() {
+            return Some(alternate.into());
+        }
+    }
+    None
 }
-pub fn project_image(path: &Path) -> Result<String> {
+pub fn project_image(path: &Path, limit: usize) -> Result<String> {
     use std::os::unix::fs::OpenOptionsExt;
     let root = std::env::current_dir()?;
     let actual = path.canonicalize()?;
@@ -233,9 +442,22 @@ pub fn project_image(path: &Path) -> Result<String> {
         .open(&actual)?;
     ensure!(file.metadata()?.is_file(), "image must be a regular file");
     file.take(20_000_001).read_to_end(&mut data)?;
-    prepare(data)
+    prepare(data, limit)
 }
-fn prepare(data: Vec<u8>) -> Result<String> {
+pub fn fit_image(url: &str, limit: usize) -> Result<std::borrow::Cow<'_, str>> {
+    if let Some((_, encoded)) = url
+        .strip_prefix("data:image/")
+        .and_then(|s| s.split_once(";base64,"))
+    {
+        let bytes = encoded.trim_end_matches('=').len() * 3 / 4;
+        if bytes > limit {
+            ensure!(bytes <= 20_000_000, "image exceeds 20 MB");
+            return Ok(prepare(BASE64_STANDARD.decode(encoded)?, limit)?.into());
+        }
+    }
+    Ok(url.into())
+}
+fn prepare(data: Vec<u8>, limit: usize) -> Result<String> {
     ensure!(data.len() <= 20_000_000, "image exceeds 20 MB");
     let format = image::guess_format(&data)?;
     ensure!(
@@ -248,11 +470,17 @@ fn prepare(data: Vec<u8>) -> Result<String> {
     let reader = || ImageReader::with_format(Cursor::new(&data), format);
     let (w, h) = reader().into_dimensions()?;
     ensure!(w as u64 * h as u64 <= 40_000_000, "image exceeds 40 MP");
-    let img = reader().decode()?;
-    if data.len() <= 4_000_000 && w.max(h) <= 4096 {
+    let mut decoder = reader().into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut img = DynamicImage::from_decoder(decoder)?;
+    if data.len() <= limit
+        && w.max(h) <= 4096
+        && orientation == image::metadata::Orientation::NoTransforms
+    {
         return Ok(url(format, &data));
     }
-    encode(img, format == ImageFormat::Jpeg)
+    img.apply_orientation(orientation);
+    encode(img, format == ImageFormat::Jpeg, limit)
 }
 fn url(format: ImageFormat, data: &[u8]) -> String {
     format!(
@@ -261,7 +489,7 @@ fn url(format: ImageFormat, data: &[u8]) -> String {
         BASE64_STANDARD.encode(data)
     )
 }
-fn encode(mut img: DynamicImage, jpeg: bool) -> Result<String> {
+fn encode(mut img: DynamicImage, jpeg: bool, limit: usize) -> Result<String> {
     let format = if jpeg {
         ImageFormat::Jpeg
     } else {
@@ -273,10 +501,10 @@ fn encode(mut img: DynamicImage, jpeg: bool) -> Result<String> {
     for _ in 0..8 {
         let mut out = Cursor::new(vec![]);
         img.write_to(&mut out, format)?;
-        if out.position() <= 4_000_000 {
+        if out.position() <= limit as u64 {
             return Ok(url(format, out.get_ref()));
         }
-        let scale = (4_000_000. / out.position() as f64).sqrt().min(0.9);
+        let scale = (limit as f64 / out.position() as f64).sqrt().min(0.9);
         img = img.thumbnail(
             ((img.width() as f64 * scale) as u32).max(1),
             ((img.height() as f64 * scale) as u32).max(1),
@@ -377,7 +605,7 @@ mod tests {
     fn folded_is_atomic() {
         let mut d = Draft::default();
         let s = "中\n".repeat(21);
-        d.paste(s.clone()).unwrap();
+        d.paste(s.clone(), 4000000).unwrap();
         assert_eq!(d.text, "[Pasted text #1 +21 lines]");
         d.pos = d.left();
         assert_eq!(d.pos, 0);
@@ -396,7 +624,27 @@ mod tests {
     }
     #[test]
     fn invalid_image_rejected() {
-        assert!(prepare(b"not an image".to_vec()).is_err());
-        assert!(prepare(vec![0; 20_000_001]).is_err());
+        assert!(prepare(b"not an image".to_vec(), 4000000).is_err());
+        assert!(prepare(vec![0; 20_000_001], 4000000).is_err());
+    }
+}
+
+#[cfg(test)]
+mod orientation_tests {
+    use super::*;
+    #[test]
+    fn rotated_jpeg_is_oriented_before_transmission() {
+        let mut jpeg = Cursor::new(vec![]);
+        DynamicImage::new_rgb8(8, 4)
+            .write_to(&mut jpeg, ImageFormat::Jpeg)
+            .unwrap();
+        // EXIF IFD0 with orientation tag 0x0112 set to 6 (90° clockwise).
+        let exif=b"\xff\xe1\x00\x22Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+        let mut data = jpeg.into_inner();
+        data.splice(2..2, exif.iter().copied());
+        let url = prepare(data, 4_000_000).unwrap();
+        let encoded = url.split_once(',').unwrap().1;
+        let image = image::load_from_memory(&BASE64_STANDARD.decode(encoded).unwrap()).unwrap();
+        assert_eq!((image.width(), image.height()), (4, 8));
     }
 }

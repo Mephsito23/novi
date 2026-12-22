@@ -2,17 +2,18 @@ use crate::style::{clean, single};
 #[derive(Default)]
 pub(super) struct Group {
     pub at: usize,
-    calls: Vec<(String, String)>,
+    calls: Vec<(String, String, String)>,
 }
 impl Group {
-    pub fn push(&mut self, command: &str, output: &str) {
-        self.calls.push((single(command), clean(output)));
+    pub fn push(&mut self, command: &str, output: &str, description: &str) {
+        self.calls
+            .push((single(command), clean(output), single(description)));
     }
     pub fn render(&self, expanded: bool) -> String {
         let mut counts = [0; 4];
         let mut failed = 0;
         let mut details = String::new();
-        for (cmd, output) in &self.calls {
+        for (cmd, output, description) in &self.calls {
             let (kind, n) = classify(cmd);
             counts[kind] += n;
             let ok = output
@@ -20,7 +21,10 @@ impl Group {
                 .last()
                 .is_some_and(|s| s.starts_with("[exit 0,"));
             failed += usize::from(!ok);
-            if expanded || !ok {
+            if expanded || !ok && failed <= 3 {
+                if !description.is_empty() {
+                    details += &format!("\n │  {description}");
+                }
                 details += &format!("\n │  $ {cmd}");
                 let skip = if expanded {
                     0
@@ -50,6 +54,13 @@ impl Group {
         let mut summary = parts.join(", ");
         if let Some(first) = summary.get_mut(..1) {
             first.make_ascii_uppercase();
+        }
+        if let [(.., desc)] = self.calls.as_slice()
+            && !desc.is_empty()
+            && !expanded
+            && failed == 0
+        {
+            summary += &format!(" · {desc}");
         }
         if failed > 0 {
             summary += &format!(" · {failed} failed");
@@ -87,9 +98,9 @@ mod tests {
     fn group() {
         let mut g = Group::default();
         for c in ["cat a b", "rg pattern", "ls"] {
-            g.push(c, "body\n[exit 0, 0.1s]");
+            g.push(c, "body\n[exit 0, 0.1s]", "");
         }
-        g.push("false", "oops\n[exit 1, 0.0s]");
+        g.push("false", "oops\n[exit 1, 0.0s]", "");
         let s = g.render(false);
         assert!(s.contains("Read 2 files, searched for 1 pattern, listed 1 directory"));
         assert!(s.contains("1 failed") && s.contains("oops") && !s.contains("body"));

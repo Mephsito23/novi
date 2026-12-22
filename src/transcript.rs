@@ -96,7 +96,7 @@ impl Transcript {
 
     // A transcript edit is data, never authorization to open a local file.
     // Resolve once, confirm the canonical target, then persist an inline snapshot.
-    pub async fn attach_local_images(&mut self) -> Result<()> {
+    pub async fn attach_local_images(&mut self, limit: usize) -> Result<()> {
         let mut targets = vec![];
         for (i, item) in self.history.items.iter().enumerate() {
             let Some(parts) = item["content"].as_array() else {
@@ -142,7 +142,7 @@ impl Transcript {
                 "image denied; remove the path with /context to continue"
             );
             ensure!(path.canonicalize()? == path, "image target changed");
-            images.push((i, j, crate::tui::project_image(&path)?));
+            images.push((i, j, crate::tui::project_image(&path, limit)?));
         }
         self.check_unchanged()?;
         for (i, j, url) in images {
@@ -151,6 +151,24 @@ impl Transcript {
         self.save()
     }
 
+    pub fn strip_rejected_images(&mut self) -> Result<bool> {
+        let mut stripped = false;
+        for item in &mut self.history.items {
+            if let Some(parts) = item["content"].as_array_mut() {
+                for part in parts {
+                    if part["type"] == "input_image" {
+                        *part = json!({"type":"input_text","text":"[Image omitted: the service rejected image input]"});
+                        stripped = true;
+                    }
+                }
+            }
+        }
+        if stripped {
+            self.check_unchanged()?;
+            self.save()?;
+        }
+        Ok(stripped)
+    }
     fn save(&mut self) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(&self.history)?;
         let good = self.dir.join("last_good.json");
@@ -196,9 +214,8 @@ impl Transcript {
         self.fallback.get_or_insert(old);
     }
 
-    pub fn take_edit_estimate(&mut self, previous: Option<u64>) -> Option<u64> {
-        let (before, after) = self.edit.take()?;
-        Some(before.estimate(previous.filter(|&n| n > 0)?, &after))
+    pub fn take_edit(&mut self) -> Option<(Size, Size)> {
+        self.edit.take()
     }
 
     fn backup_invalid(&self, bytes: &[u8]) -> Result<PathBuf> {

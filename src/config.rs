@@ -11,6 +11,13 @@ const OPENAI_KEY: &str = "OPENAI_API_KEY";
 struct Settings {
     provider: Option<String>,
     notify: Option<String>,
+    image_max_bytes: Option<std::num::NonZeroUsize>,
+    #[serde(default)]
+    model_image_max_bytes: std::collections::BTreeMap<String, std::num::NonZeroUsize>,
+    mouse: Option<bool>,
+    editor_mode: Option<String>,
+    #[serde(default)]
+    cross_project_history: bool,
     show_thinking: Option<String>,
     #[serde(default)]
     keychain: bool,
@@ -67,6 +74,7 @@ pub struct Config {
     pub trace_requests: bool,
     pub steering: bool,
     pub metadata: crate::model::catalog::Metadata,
+    pub image_limit: usize,
     pub hooks: crate::extensions::Hooks,
     pub endpoint: Url,
     pub key: Option<String>,
@@ -141,6 +149,12 @@ impl Config {
             model,
             window,
         )?;
+        self.image_limit = limit_for(
+            &settings.model_image_max_bytes,
+            settings.image_max_bytes,
+            model,
+            metadata.image_max_bytes,
+        );
         self.metadata = metadata;
         self.context_window = window;
         self.model = model.into();
@@ -250,6 +264,12 @@ impl Config {
             provider,
             steering: settings.mid_turn_steering,
             trace_requests: settings.trace_requests,
+            image_limit: limit_for(
+                &settings.model_image_max_bytes,
+                settings.image_max_bytes,
+                &model,
+                metadata.image_max_bytes,
+            ),
             metadata,
             compaction,
             hooks: settings.hooks,
@@ -287,4 +307,113 @@ pub fn notify() -> Result<String> {
 }
 pub fn status_line() -> Result<Option<crate::extensions::Script>> {
     Ok(settings()?.1.status_line)
+}
+
+pub fn image_limit(model: Option<&str>) -> Result<usize> {
+    let settings = settings()?.1;
+    let name = model
+        .map(str::to_owned)
+        .unwrap_or(model_name(settings.model)?);
+    Ok(limit_for(
+        &settings.model_image_max_bytes,
+        settings.image_max_bytes,
+        &name,
+        None,
+    ))
+}
+fn limit_for(
+    overrides: &std::collections::BTreeMap<String, std::num::NonZeroUsize>,
+    global: Option<std::num::NonZeroUsize>,
+    model: &str,
+    service: Option<usize>,
+) -> usize {
+    overrides
+        .get(model)
+        .copied()
+        .or(global)
+        .map_or(4_000_000, |n| n.get())
+        .min(service.unwrap_or(4_000_000))
+        .min(4_000_000)
+}
+pub fn preferences() -> Result<(bool, bool, bool)> {
+    let s = settings()?.1;
+    let vim = match s.editor_mode.as_deref() {
+        None | Some("emacs") => false,
+        Some("vim") => true,
+        _ => anyhow::bail!("editor_mode must be emacs or vim"),
+    };
+    Ok((vim, s.mouse.unwrap_or(true), s.cross_project_history))
+}
+pub fn save_preference(key: &str, value: serde_json::Value) -> Result<()> {
+    use crate::session::{read, write};
+    let path = crate::session::home()?.join("config.json");
+    let before = read(&path)?;
+    let mut data = match before.as_deref() {
+        Some(bytes) => {
+            serde_json::from_slice::<Settings>(bytes)?;
+            serde_json::from_slice::<serde_json::Value>(bytes)?
+        }
+        None => serde_json::json!({}),
+    };
+    data[key] = value;
+    let mut bytes = serde_json::to_vec_pretty(&data)?;
+    bytes.push(b'\n');
+    ensure!(
+        read(&path)? == before,
+        "config changed while saving; kept the newer file"
+    );
+    write(&path, &bytes)
+}
+
+// The welcome must not prompt for keychain access or expose URL credentials.
+pub fn connection_label(selected: Option<&str>) -> Result<String> {
+    let (_, s) = settings()?;
+    let provider = s.provider.as_deref().unwrap_or("openai-responses");
+    let name = selected.map(str::to_owned).unwrap_or(model_name(s.model)?);
+    let (host, auth) = if provider == "copilot" {
+        ("GitHub Copilot".to_owned(), "SDK")
+    } else {
+        let anth = provider.starts_with("anthropic");
+        let endpoint = variable(if anth {
+            "ANTHROPIC_BASE_URL"
+        } else {
+            "OPENAI_BASE_URL"
+        })?;
+        let direct = endpoint.is_none() && s.gateway.is_none();
+        let key = if endpoint.is_none() {
+            s.gateway.as_ref().map(|g| g.api_key_env.as_str())
+        } else {
+            None
+        }
+        .unwrap_or(if anth {
+            "ANTHROPIC_API_KEY"
+        } else {
+            OPENAI_KEY
+        });
+        let base = endpoint
+            .or(s.gateway.as_ref().map(|g| g.api_base.clone()))
+            .unwrap_or_else(|| {
+                if anth {
+                    "https://api.anthropic.com/v1".into()
+                } else {
+                    OPENAI.into()
+                }
+            });
+        let host = Url::parse(&base)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_else(|| "invalid endpoint".into());
+        let auth = if !key.contains(['=', '\0']) && env::var_os(key).is_some_and(|s| !s.is_empty())
+        {
+            "API key"
+        } else if direct && s.keychain {
+            "Keychain"
+        } else if !direct {
+            "gateway"
+        } else {
+            "no key"
+        };
+        (host, auth)
+    };
+    Ok(format!("{name} · {provider} · {host} · {auth}"))
 }
