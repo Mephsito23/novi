@@ -24,6 +24,24 @@ pub(crate) fn wrap(line: &str, width: usize) -> Vec<String> {
     wrap_with_indent(line, width, "", 0)
 }
 
+// The draft and scrollback should keep the same punctuation pairs together.
+pub(super) fn wrap_before(
+    g: &str,
+    next: Option<&str>,
+    col: usize,
+    width: usize,
+    pad: usize,
+) -> bool {
+    let w = g.width();
+    col + w > width
+        || col > pad
+            && next.is_some_and(|next| {
+                crate::markdown::avoid_break(g, next)
+                    && col + w + next.width() > width
+                    && w + next.width() <= width.saturating_sub(pad)
+            })
+}
+
 fn wrap_with_indent(line: &str, width: usize, indent: &str, pad: usize) -> Vec<String> {
     let mut rows = Vec::new();
     let mut row = String::new();
@@ -64,14 +82,7 @@ fn wrap_with_indent(line: &str, width: usize, indent: &str, pad: usize) -> Vec<S
             if g.chars().any(char::is_control) {
                 continue;
             }
-            let w = g.width();
-            let avoid = col > pad
-                && glyphs.peek().is_some_and(|next| {
-                    crate::markdown::avoid_break(g, next)
-                        && col + w + next.width() > width
-                        && w + next.width() <= width.saturating_sub(pad)
-                });
-            if col + w > width || avoid {
+            if wrap_before(g, glyphs.peek().copied(), col, width, pad) {
                 if !style.is_empty() {
                     row.push_str("\x1b[0m");
                 }
@@ -83,7 +94,7 @@ fn wrap_with_indent(line: &str, width: usize, indent: &str, pad: usize) -> Vec<S
                 col = pad;
             }
             row.push_str(g);
-            col += w;
+            col += g.width();
         }
         rest = &rest[n..];
     }
@@ -95,20 +106,24 @@ fn wrap_with_indent(line: &str, width: usize, indent: &str, pad: usize) -> Vec<S
 }
 
 // Keep soft wraps out of the log so copying and searching see the original text.
+enum Message {
+    Prompt,
+    Reply(String),
+}
 #[derive(Clone, Copy)]
 enum LineKind {
     Plain,
+    Prompt(Ui),
     Reply(Ui),
     Tool(Ui),
 }
 impl LineKind {
-    fn entry(ui: Ui, tool: bool, reply: bool) -> Self {
-        if tool {
-            Self::Tool(ui)
-        } else if reply {
-            Self::Reply(ui)
-        } else {
-            Self::Plain
+    fn entry(ui: Ui, tool: bool, message: Option<&Message>) -> Self {
+        match message {
+            Some(Message::Prompt) => Self::Prompt(ui),
+            Some(Message::Reply(_)) => Self::Reply(ui),
+            None if tool => Self::Tool(ui),
+            None => Self::Plain,
         }
     }
     fn line(self, text: &str) -> LogLine<'_> {
@@ -127,6 +142,7 @@ impl LogLine<'_> {
     fn layout(self, width: usize) -> (Vec<String>, &'static str) {
         let (ui, guide) = match self.kind {
             LineKind::Plain => return (wrap(self.text, width), ""),
+            LineKind::Prompt(ui) => (ui, super::PROMPT_GUIDE),
             LineKind::Reply(ui) if width < 6 => (ui, " │ "),
             LineKind::Tool(ui) if width < 8 => (ui, " │ "),
             LineKind::Tool(ui)
@@ -171,7 +187,7 @@ pub(super) struct Screen {
     preview_body: String,
     rendered_preview: Vec<String>,
     preview_len: usize,
-    replies: std::collections::BTreeMap<usize, String>,
+    messages: std::collections::BTreeMap<usize, Message>,
     ui: crate::style::Ui,
     light: bool,
     pub(super) expanded: bool,
@@ -212,7 +228,7 @@ impl Screen {
             preview_body: String::new(),
             rendered_preview: vec![],
             preview_len: 0,
-            replies: Default::default(),
+            messages: Default::default(),
             ui,
             light: ui.light(),
             expanded: false,
@@ -237,7 +253,7 @@ impl Screen {
     }
     fn kind(&self, index: usize) -> LineKind {
         let tool = self.groups.binary_search_by_key(&index, |g| g.at).is_ok();
-        LineKind::entry(self.ui, tool, self.replies.contains_key(&index))
+        LineKind::entry(self.ui, tool, self.messages.get(&index))
     }
     fn entry(&self, index: usize) -> impl DoubleEndedIterator<Item = LogLine<'_>> {
         self.kind(index).lines(&self.log[index])
@@ -251,7 +267,7 @@ impl Screen {
         if enabled && self.held.is_none() {
             // A command can finish between paints. Snapshot the committed log, not
             // the last frame (which may still show a running command or a preview).
-            let width = crate::style::size().0.max(1);
+            let width = crate::style::size().0.max(5);
             let mut rows: Vec<_> = self
                 .log_lines()
                 .rev()
@@ -309,18 +325,30 @@ impl Screen {
             if let Some(line) = piece.strip_suffix('\n') {
                 self.partial.push_str(line);
                 let line = std::mem::take(&mut self.partial);
-                if self.width > 0 {
-                    let rows = wrap(&line, self.width);
-                    if self.offset > 0 {
-                        self.offset += rows.len();
-                    }
-                    self.rows.extend(rows);
-                }
-                self.log.push_back(line);
+                self.push(line, None);
             } else {
                 self.partial.push_str(piece);
             }
         }
+        self.trim_log();
+    }
+    fn push(&mut self, text: String, message: Option<Message>) {
+        if self.width > 0 {
+            let kind = LineKind::entry(self.ui, false, message.as_ref());
+            let before = self.rows.len();
+            for line in kind.lines(&text) {
+                self.rows.extend(line.layout(self.width).0);
+            }
+            if self.offset > 0 {
+                self.offset += self.rows.len() - before;
+            }
+        }
+        if let Some(message) = message {
+            self.messages.insert(self.log.len(), message);
+        }
+        self.log.push_back(text);
+    }
+    fn trim_log(&mut self) {
         let dropped = self.log.len().saturating_sub(LIMIT);
         if dropped > 0 {
             self.buttons.clear();
@@ -330,8 +358,8 @@ impl Screen {
             for g in &mut self.groups {
                 g.at -= dropped;
             }
-            self.replies = self
-                .replies
+            self.messages = self
+                .messages
                 .split_off(&dropped)
                 .into_iter()
                 .map(|(i, s)| (i - dropped, s))
@@ -361,15 +389,27 @@ impl Screen {
             self.redraw();
         }
     }
+    pub fn prompt(&mut self, rendered: String) {
+        if !self.partial.is_empty() {
+            self.append("\n");
+        }
+        // Mid-turn input can follow a tool, reply or another prompt without a receipt.
+        if let Some(last) = self.log.len().checked_sub(1)
+            && !matches!(self.kind(last), LineKind::Plain)
+        {
+            self.push(self.ui.paint(Rule, " │"), None);
+        }
+        self.push(rendered, Some(Message::Prompt));
+        self.trim_log();
+    }
     pub fn reply(&mut self, raw: String) {
         if raw.is_empty() {
             return;
         }
         self.append(&format!(
-            "{}\n\n",
+            "{}\n",
             self.ui.paint(crate::style::Tone::Rule, " │")
         ));
-        let at = self.log.len() - 1;
         let rendered = crate::markdown::render(
             self.ui,
             &raw,
@@ -379,21 +419,8 @@ impl Screen {
                 self.width
             },
         );
-        if self.width > 0 {
-            self.rows.pop_back();
-            let before = self.rows.len();
-            self.rows.extend(
-                LineKind::Reply(self.ui)
-                    .lines(&rendered)
-                    .flat_map(|line| line.layout(self.width).0),
-            );
-            if self.offset > 0 {
-                self.offset += self.rows.len().saturating_sub(before + 1);
-            }
-            self.trim_rows();
-        }
-        self.log[at] = rendered;
-        self.replies.insert(at, raw);
+        self.push(rendered, Some(Message::Reply(raw)));
+        self.trim_log();
     }
     fn preview_lines<'a>(
         &'a self,
@@ -424,7 +451,7 @@ impl Screen {
         self.hold(false);
         self.bottom();
         self.earlier.clear();
-        self.replies.clear();
+        self.messages.clear();
         self.finish_preview(false);
         self.log.clear();
         self.partial.clear();
@@ -642,7 +669,11 @@ impl Screen {
             if end <= a.0 {
                 break;
             }
-            end = record(end, entry, self.kind(index), self.replies.get(&index));
+            let raw = match self.messages.get(&index) {
+                Some(Message::Reply(raw)) => Some(raw),
+                _ => None,
+            };
+            end = record(end, entry, self.kind(index), raw);
         }
         Some(super::select::selected(
             &lines,
@@ -684,7 +715,7 @@ impl Screen {
         self.expanded = !self.expanded;
         if !self.earlier.is_empty() {
             let mut log = std::mem::take(&mut self.log);
-            let replies = std::mem::take(&mut self.replies);
+            let messages = std::mem::take(&mut self.messages);
             let groups = std::mem::take(&mut self.groups);
             let live = std::mem::take(&mut self.live_tool);
             let partial = std::mem::take(&mut self.partial);
@@ -701,8 +732,8 @@ impl Screen {
                 *hint = " … earlier steps shown above".into();
             }
             self.log.append(&mut log);
-            self.replies
-                .extend(replies.into_iter().map(|(i, r)| (i + n, r)));
+            self.messages
+                .extend(messages.into_iter().map(|(i, r)| (i + n, r)));
             self.groups.extend(groups.into_iter().map(|mut g| {
                 g.at += n;
                 g
@@ -759,8 +790,10 @@ impl Screen {
             if self.width != width {
                 self.width = width;
                 self.preview_len = 0;
-                for (&at, raw) in &self.replies {
-                    self.log[at] = crate::markdown::render(self.ui, raw, width);
+                for (&at, message) in &self.messages {
+                    if let Message::Reply(raw) = message {
+                        self.log[at] = crate::markdown::render(self.ui, raw, width);
+                    }
                 }
                 self.rows.clear();
                 let mut groups = self.groups.iter_mut().peekable();
@@ -771,20 +804,15 @@ impl Screen {
                         if !g.expanded && self.tool_width != width {
                             *entry = g.render(self.ui, width);
                         }
-                        // Reserve a separate button row only when it cannot sit beside the summary.
+                        // Keep the control on its own row, including for silent commands.
                         if entry.ends_with(&spacer) {
                             entry.truncate(entry.len() - spacer.len());
                         }
-                        if self.mouse
-                            && !g.running
-                            && (entry.contains('\n')
-                                || clean(entry).width() + 2 + super::tools::EXPAND.width() > width)
-                        {
+                        if self.mouse && !g.running {
                             *entry += &spacer;
                         }
                     }
-                    let kind =
-                        LineKind::entry(self.ui, group.is_some(), self.replies.contains_key(&i));
+                    let kind = LineKind::entry(self.ui, group.is_some(), self.messages.get(&i));
                     for line in kind.lines(entry) {
                         self.rows.extend(line.layout(width).0);
                     }
@@ -952,13 +980,13 @@ impl Screen {
                     let button = if start + button.width() <= width {
                         button
                     } else if group.expanded {
-                        "[-]"
+                        "▾"
                     } else {
-                        "[+]"
+                        "▸"
                     };
                     if start + button.width() <= width {
                         lines[y] += "  ";
-                        lines[y] += &self.ui.paint(crate::style::Tone::Accent, button);
+                        lines[y] += &self.ui.paint(Dim, button);
                         self.buttons
                             .push((y, start..start + button.width(), group.at));
                     }
@@ -1139,6 +1167,30 @@ mod tests {
         assert_eq!(search([line].into_iter(), 3, 12, "bcde"), [(0, 11, 14, 6)]);
         assert_eq!(search([line].into_iter(), 3, 12, "def"), [(1, 7, 9, 6)]);
         assert_eq!(search([line].into_iter(), 1, 80, "def"), [(0, 13, 15, 6)]);
+    }
+    #[test]
+    fn prompt_wraps_keep_copy_and_search_aligned_on_resize() {
+        let mut ui = Ui::new(Default::default());
+        ui.live = true;
+        let body = "中文abcdefghij👩‍💻";
+        let text = ui.user_text(body);
+        let line = LineKind::Prompt(ui).line(&text);
+        for width in 5..32 {
+            let (rows, guide) = line.layout(width);
+            for (i, row) in rows.iter().enumerate() {
+                let row = clean(row);
+                assert!(row.width() <= width, "{row:?}");
+                assert!(row.starts_with(if i == 0 { " › " } else { " │ " }));
+            }
+            let mut joins = vec![Some(guide.width()); rows.len()];
+            joins[0] = None;
+            assert_eq!(
+                super::super::select::selected(&rows, &joins, (0, 0), (rows.len() - 1, 99)),
+                body
+            );
+        }
+        assert_eq!(search([line].into_iter(), 2, 12, "efg"), [(0, 11, 13, 3)]);
+        assert_eq!(search([line].into_iter(), 2, 12, "ghi"), [(1, 4, 6, 3)]);
     }
     #[test]
     fn reply_wraps_keep_copy_and_search_aligned_on_resize() {

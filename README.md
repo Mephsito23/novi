@@ -40,9 +40,12 @@ novi --ask --trust-project  # 加载项目指令、技能和命令模板，逐�
 | `!git status` / `!!git status` | 执行本地命令，前者把结果发给模型，后者仅在终端显示 |
 | Ctrl+O / Ctrl+F | 展开命令输出 / 搜索对话 |
 | `/context show` / `/context` | 查看上下文 / 用编辑器修改上下文 |
+| `/new` / `/clear` | 保留原会话，回到欢迎页开始新对话 |
 | `/usage` | 查看会话用量和费用 |
 | `/fork` / `/export` | 在会话副本中继续 / 导出为 HTML 或 Markdown |
 | `/help` / `/exit` | 查看命令和快捷键 / 退出 |
+
+如提示 `session in use`，请等原任务完成，在原终端输入 `/exit` 退出，再用 `novi --resume 会话ID` 恢复。按 Esc 只停止当前任务，不会释放会话锁。
 
 会话保存在 `~/.novi/sessions/`。分支只复制会话，不复制项目文件。上下文接近窗口上限时，novi 会尝试生成摘要，可能产生额外费用。
 

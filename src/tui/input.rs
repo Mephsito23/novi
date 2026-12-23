@@ -35,6 +35,9 @@ impl From<String> for Draft {
         }
     }
 }
+pub(super) fn tab(width: usize) -> &'static str {
+    &"    "[..width.min(4)]
+}
 impl Draft {
     pub fn shared(text: String) -> Self {
         Self {
@@ -430,8 +433,15 @@ impl Draft {
     pub(super) fn rows(&self, width: usize) -> (Vec<String>, usize, usize) {
         let mut rows = vec![String::new()];
         let (mut col, mut cursor) = (0, None);
-        for (i, g) in self.text.grapheme_indices(true) {
-            if g != "\n" && col + g.width() > width {
+        let mut glyphs = self.text.grapheme_indices(true).peekable();
+        while let Some((i, g)) = glyphs.next() {
+            // Keep byte offsets in the original draft for selections and submission.
+            let display = if g == "\t" { tab(width) } else { g };
+            let next = glyphs
+                .peek()
+                .map(|&(_, next)| next)
+                .filter(|&next| next != "\n");
+            if g != "\n" && screen::wrap_before(display, next, col, width, 0) {
                 rows.push(String::new());
                 col = 0;
             }
@@ -444,7 +454,7 @@ impl Draft {
             } else {
                 let last = rows.len() - 1;
                 rows[last].push_str(g);
-                col += g.width();
+                col += display.width();
             }
         }
         let (row, col) = cursor.unwrap_or((rows.len() - 1, col));

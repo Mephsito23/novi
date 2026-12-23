@@ -250,9 +250,9 @@ impl Picker {
                 *s = s.lines().next().unwrap_or_default();
             }
         }
-        let mut lines = vec![ui.paint(Bold, &fit(&format!("  {}", self.title), w))];
+        let mut lines = vec![ui.paint(Bold, &fit(&format!("   {}", self.title), w))];
         if !self.subtitle.is_empty() && h > 5 {
-            lines.push(ui.paint(Dim, &fit(&format!("  {}", self.subtitle), w)));
+            lines.push(ui.paint(Dim, &fit(&format!("   {}", self.subtitle), w)));
         }
         let (mut y, mut x) = (0, 0);
         if self.mode != Mode::Fixed {
@@ -349,7 +349,7 @@ impl Picker {
                     shown.len()
                 )
             };
-            lines.push(ui.paint(Dim, &fit(&format!("  {hint}"), w)));
+            lines.push(ui.paint(Dim, &fit(&format!("   {hint}"), w)));
         }
         screen.draw(lines, y, x, w, h, None)
     }

@@ -48,9 +48,6 @@ async fn main() -> ExitCode {
             if e.downcast_ref::<io::Error>()
                 .is_some_and(|e| e.kind() == io::ErrorKind::Interrupted) =>
         {
-            eprintln!(
-                "novi: interrupted. Earlier commands may have changed files. Check the working tree."
-            );
             ExitCode::from(130)
         }
         Err(e) => {

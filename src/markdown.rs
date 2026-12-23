@@ -275,6 +275,7 @@ pub(crate) fn layout(
     let mut result = vec![];
     let mut code = None;
     let mut parser = None;
+    let mut paragraph_gap = false;
     let mut i = 0;
     while i < lines.len() {
         let s = lines[i];
@@ -287,6 +288,15 @@ pub(crate) fn layout(
                 result.push(highlight(ui, &mut parser, s));
             }
             continue;
+        }
+        // Only materialize a paragraph gap when another block follows it.
+        if trimmed.is_empty() {
+            paragraph_gap = !result.is_empty();
+            continue;
+        }
+        if paragraph_gap {
+            result.push(String::new());
+            paragraph_gap = false;
         }
         if let Some((marker, info)) = fence(trimmed) {
             let lang = info.split_whitespace().next().unwrap_or_default();
@@ -416,6 +426,15 @@ mod tests {
                 60
             ))
             .contains("▌ ▌ ☑ nested")
+        );
+    }
+    #[test]
+    fn paragraph_spacing_is_uniform_but_code_keeps_empty_lines() {
+        let ui = Ui::new(Default::default());
+        let text = "\n\nfirst\n  \n\n\nsecond\n```\na\n\n\nb\n```\n\n\n";
+        assert_eq!(
+            clean(&render(ui, text, 80)),
+            " ├─ first\n │  \n │  second\n │  a\n │  \n │  \n │  b"
         );
     }
     #[test]

@@ -395,6 +395,9 @@ impl Console {
                     return Ok(());
                 }
                 self.new_session()?;
+                if tui::active() {
+                    return Ok(());
+                }
             }
             tui::reset_image_budget(self.model.as_deref())?;
             self.ui
@@ -479,15 +482,22 @@ impl Console {
 
     fn new_session(&mut self) -> Result<()> {
         let pending = Session::reserve(self.interactive)?;
+        let connection = tui::active()
+            .then(|| self.overrides.label(self.initial_model.as_deref()))
+            .transpose()?;
+        tui::reset_image_budget(self.initial_model.as_deref())?;
         self.active = None;
         self.model = self.initial_model.clone();
         self.effort = None;
-        tui::reset_image_budget(self.model.as_deref())?;
         tui::clear();
-        self.ui.notice(&format!(
-            "New session {} · empty context; previous session kept",
-            pending.info.id
-        ));
+        if let Some(connection) = connection {
+            self.ui.banner(self.yes, &connection);
+        } else {
+            self.ui.notice(&format!(
+                "New session {} · empty context; previous session kept",
+                pending.info.id
+            ));
+        }
         self.pending = Some(pending);
         Ok(())
     }
@@ -1078,21 +1088,18 @@ async fn conversation(
 ) -> Result<()> {
     let yes = args.yes || (terminal && !args.ask);
     if tui::active() {
-        ui.banner(yes);
         let connection = if args.cont || args.resume.is_some() {
             Overrides::default().label(args.model.as_deref())?
         } else {
             args.overrides.label(args.model.as_deref())?
         };
-        ui.notice(&connection);
-        if connection.ends_with(" · no key") {
-            ui.notice("Use /login to set up credentials");
-            if io::stdout().is_terminal()
-                && args.task.is_empty()
-                && let Err(err) = crate::account::change("", true).await
-            {
-                ui.notice(&err.to_string());
-            }
+        ui.banner(yes, &connection);
+        if connection.ends_with(" · no key")
+            && io::stdout().is_terminal()
+            && args.task.is_empty()
+            && let Err(err) = crate::account::change("", true).await
+        {
+            ui.notice(&err.to_string());
         }
     }
     let project = crate::project::Project::load(args.trust_project)?;
@@ -1269,10 +1276,7 @@ async fn conversation(
             if draft.text.trim_start().starts_with("/login ") {
                 ui.user("/login");
             } else if slash && custom.is_none() {
-                tui::line!(
-                    "  {}",
-                    ui.paint(crate::style::Tone::Dim, &clean(&draft.text))
-                );
+                ui.slash_command(&draft.text);
             } else {
                 ui.user(custom.unwrap_or(&draft.text));
                 for label in draft.labels() {

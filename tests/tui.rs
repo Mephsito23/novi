@@ -207,7 +207,8 @@ async fn interrupt_restores_terminal_and_plain_mode_never_paints() {
             assert!(out.status.success() && !log.contains('\x1b'));
         } else {
             assert_eq!(out.status.code(), Some(130));
-            assert!(log.contains("\x1b[?2004l") && log.contains("interrupted"));
+            assert!(log.contains("\x1b[?2004l"));
+            assert!(!log.contains("novi: interrupted"));
         }
     }
 }
@@ -232,6 +233,41 @@ async fn piped_stream_and_json_keep_original_markdown_and_usage() {
 }
 
 #[tokio::test]
+async fn new_session_restores_welcome_and_separates_first_message() {
+    let home = tempdir().unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "/new\r"),
+            ("Ask novi anything", "/new\r"),
+            ("Ask novi anything", "hello\r"),
+            ("Done in", "\x04"),
+        ],
+    );
+    let (out, _) = run_with(
+        home.path(),
+        &["--ask"],
+        vec![complete(vec![text("ok")])],
+        |cmd| {
+            cmd.env("TERM", "xterm")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"ok\n");
+    let (screen, history) = log.rsplit_once("\x1b[?1049l").unwrap();
+    assert!(screen.matches("novi  v").count() >= 3, "{history}");
+    let (welcome, _) = history.split_once(" › hello").unwrap();
+    assert!(welcome.contains("⢀⢆    ⢀⠖⢲") && welcome.contains("⠳⠤⠃   ⠘⠎"));
+    assert!(welcome.contains("Bash · ask before running") && welcome.contains("test-model"));
+    assert_eq!(welcome.lines().last(), Some(""), "{welcome}");
+}
+
+#[tokio::test]
 async fn picker_and_theme_save_only_selected_preference() {
     let home = tempdir().unwrap();
     let dir = home.path();
@@ -250,7 +286,7 @@ async fn picker_and_theme_save_only_selected_preference() {
             ("Ask novi anything", "/resume\r"),
             ("No matching sessions", "\x1b"),
             ("Ask novi anything", "/new\r"),
-            ("previous session kept", ""),
+            ("novi  v", ""),
             ("Ask novi anything", "/resume\r"),
             ("Enter resume", "1\r"),
             ("one", ""),
@@ -820,11 +856,49 @@ async fn history_and_thinking_are_local_across_processes() {
 }
 
 #[tokio::test]
+async fn expand_uses_the_summary_gray_on_a_separate_row_even_without_output() {
+    let home = tempdir().unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[("Ask novi anything", "go\r"), ("Done in", "\x04")],
+    );
+    let (out, _) = run_with(
+        home.path(),
+        &[],
+        vec![
+            complete(vec![call("a", "true")]),
+            complete(vec![text("done")]),
+        ],
+        |cmd| {
+            cmd.env("TERM", "xterm-256color")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success());
+    let (screen, history) = log.rsplit_once("\x1b[?1049l").unwrap();
+    let row = screen
+        .split("\x1b[2K")
+        .find(|row| row.contains("Expand"))
+        .unwrap();
+    assert!(
+        row.contains(" │")
+            && !row.contains("Ran ")
+            && row.contains("\x1b[38;5;247m▸ Expand\x1b[0m"),
+        "{row:?}"
+    );
+    assert!(!history.contains("Expand"));
+}
+
+#[tokio::test]
 async fn click_command_tail_toggles_only_that_group_without_rerunning_it() {
     let home = tempdir().unwrap();
     fs::write(
         home.path().join("job"),
-        "echo once >> runs\necho hidden-detail\necho recent-error\necho last-error\nexit 2",
+        "echo once >> runs\necho recent-error\necho last-error\necho hidden-detail\nexit 2",
     )
     .unwrap();
     let p = pty();
@@ -835,9 +909,8 @@ async fn click_command_tail_toggles_only_that_group_without_rerunning_it() {
             ("Done in", ""),
             // The last group ends five rows above the editor in this 80x24 PTY.
             ("Ask novi anything", "\x1b[<0;8;15M\x1b[<0;8;15m"),
-            ("[▾ Collapse]", "\x1b[<0;8;15M\x1b[<0;8;15m"),
-            ("last-error", ""),
-            ("[▸ Expand]", "\x04"),
+            ("▾ Collapse", "\x1b[<0;8;15M\x1b[<0;8;15m"),
+            ("▸ Expand", "\x04"),
         ],
     );
     let (out, _) = run_with(
@@ -859,7 +932,7 @@ async fn click_command_tail_toggles_only_that_group_without_rerunning_it() {
     let (_, clicks) = log.split_once("Done in").unwrap();
     assert_eq!(clicks.matches("hidden-detail").count(), 1, "{clicks}");
     assert!(
-        !clicks.contains("other-command") && !clicks.contains("Copied"),
+        !clicks.contains("echo other-command") && !clicks.contains("Copied"),
         "{clicks}"
     );
     assert!(
@@ -914,8 +987,8 @@ async fn tool_batches_expand_and_collapse_together() {
     let log = reader.join().unwrap();
     assert!(
         out.status.success()
-            && !log.contains("[▸ Expand]")
-            && !log.contains("[▾ Collapse]")
+            && !log.contains("▸ Expand")
+            && !log.contains("▾ Collapse")
             && log.contains(concat!(
                 "\x1b[38;2;85;85;92m ├─ \x1b[0m",
                 "\x1b[38;2;156;156;161mRan \x1b[0m",
@@ -1669,6 +1742,65 @@ async fn references_in_code_and_literal_shell_input_do_not_run_or_attach() {
     assert!(out.status.success(), "{log}");
     assert!(!dir.join("forbidden").exists());
     assert_eq!(req[0]["input"][0]["content"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn long_user_input_keeps_the_guide_while_editing_after_submit_and_on_resume() {
+    let home = tempdir().unwrap();
+    // Both the draft and the committed message must wrap before the wide glyph.
+    let input = format!("{}中文尾部\n{}👩‍💻tail", "a".repeat(75), "文".repeat(38));
+    let paste = format!("\x1b[200~{input}\x1b[201~");
+    for resume in [false, true] {
+        let p = pty();
+        let reader = if resume {
+            interact(p.master, &[("Ask novi anything", "\x04")])
+        } else {
+            interact(
+                p.master,
+                &[
+                    ("Ask novi anything", &paste),
+                    ("👩‍💻tail", "\r"),
+                    ("Done in", ""),
+                    ("Ask novi anything", "\x03"),
+                    ("again to quit", "\x03"),
+                ],
+            )
+        };
+        let (args, responses) = if resume {
+            (vec!["-c"], vec![])
+        } else {
+            (vec![], vec![complete(vec![text("ok")])])
+        };
+        let (out, requests) = run_with(home.path(), &args, responses, |cmd| {
+            cmd.env("TERM", "xterm")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        })
+        .await;
+        let log = reader.join().unwrap();
+        if resume {
+            assert!(out.status.success() && out.stdout.is_empty(), "{log}");
+        } else {
+            assert_eq!(out.status.code(), Some(130), "{log}");
+            assert_eq!(out.stdout, b"ok\n");
+            assert_eq!(common::first_task(&requests[0]), input);
+        }
+        let (screen, history) = log.rsplit_once("\x1b[?1049l").unwrap();
+        for tail in ["中文尾部", "👩‍💻tail"] {
+            let rows: Vec<_> = screen
+                .split("\x1b[2K")
+                .filter(|row| row.contains(tail))
+                .collect();
+            assert!(
+                !rows.is_empty() && rows.iter().all(|row| row.contains(" │ ")),
+                "{rows:?}"
+            );
+            assert!(
+                history.lines().any(|line| line == format!(" │ {tail}")),
+                "{history:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -2444,7 +2576,7 @@ async fn absolute_path_rename_and_empty_usage_are_local_when_expected() {
             ("Ask novi anything", "hello\r"),
             ("Done in", "/rename\rNew title\r/tmp/example.rs\r"),
             ("two", "/new\r"),
-            ("previous session kept", "/usage\r"),
+            ("novi  v", "/usage\r"),
             ("0 model calls", "\x04"),
         ],
     );
@@ -2607,8 +2739,31 @@ async fn queued_templates_and_skills_are_expanded_once() {
     }
     assert_eq!(input.matches("unique-skill-body").count(), 2);
     let history = log.rsplit_once("\x1b[?1049l").unwrap().1;
+    let history = history.replace("\r\n", "\n");
+    assert!(history.contains(" › /init\n │\n › /review"), "{history}");
     assert!(history.contains(" › template=hello"), "{history}");
     assert!(!history.contains("/custom hello") && !history.contains("unique-skill-body"));
+
+    // Replay excludes the private local shell, leaving the tool and queued input adjacent.
+    let p = pty();
+    let reader = interact(p.master, &[("Ask novi anything", "\x04")]);
+    let (out, _) = run_with(dir, &["-c"], vec![], |cmd| {
+        cmd.env("TERM", "xterm")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success());
+    let history = log
+        .rsplit_once("\x1b[?1049l")
+        .unwrap()
+        .1
+        .replace("\r\n", "\n");
+    assert!(
+        history.contains(" ├─ Ran 1 command\n │\n › Queued · "),
+        "{history}"
+    );
 }
 
 #[tokio::test]
@@ -3775,7 +3930,7 @@ async fn edited_empty_session_survives_restart_before_first_request() {
         p.master,
         &[
             ("Ask novi anything", "/new\r"),
-            ("previous session kept", "/rename Research\r/context\r"),
+            ("novi  v", "/rename Research\r/context\r"),
             ("Your edits are sent", "\x04"),
         ],
     );
@@ -3881,7 +4036,7 @@ async fn account_switch_keeps_the_active_connection_and_resumes_it_by_id() {
             ("[y/N]", "y\r"),
             ("Current conversation keeps", "same service\r"),
             ("Done in", "/new\r"),
-            ("previous session kept", "/model\r"),
+            ("novi  v", "/model\r"),
             ("home-two", "\x1b[B\r"),
             ("Model: home-two", "/status\r"),
             ("Accounts", "\x04"),
@@ -4027,7 +4182,7 @@ async fn usage_and_window_stops_return_to_prompt_without_automatic_resubmission(
             ("Ask novi anything", "two\r"),
             ("context too large", ""),
             ("Ask novi anything", "/new\r"),
-            ("previous session kept", "fresh\r"),
+            ("novi  v", "fresh\r"),
             ("Done in", "\x04"),
         ],
     );

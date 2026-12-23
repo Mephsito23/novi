@@ -16,7 +16,7 @@ impl Step {
     pub(super) fn show(self, screen: &mut Screen, ui: Ui) {
         match self {
             Self::User(text, labels) => {
-                screen.append(&format!("{}\n", ui.user_text(&text)));
+                screen.prompt(ui.user_text(&text));
                 for label in labels {
                     screen.append(&format!(" ◇ {}\n", single(&label)));
                 }

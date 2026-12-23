@@ -426,9 +426,16 @@ fn lock(dir: &Path) -> Result<File> {
         .read(true)
         .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
         .open(dir)?;
-    file.try_lock()
-        .with_context(|| format!("session in use: {}", dir.display()))?;
-    Ok(file)
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => anyhow::bail!(
+            "session in use: {}. Wait for the other process to finish or type /exit in the original terminal, then retry.",
+            dir.display()
+        ),
+        Err(fs::TryLockError::Error(err)) => {
+            Err(err).with_context(|| format!("cannot lock session: {}", dir.display()))
+        }
+    }
 }
 
 pub fn restore(id: &str) -> Result<()> {

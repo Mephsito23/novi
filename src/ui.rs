@@ -124,7 +124,7 @@ impl Footer {
         let price = self
             .cost
             .filter(|c| *c > 0.)
-            .map(|c| format!("   ${c:.3}"))
+            .map(|c| format!("  ${c:.3}"))
             .unwrap_or_default();
         let used = self.context.unwrap_or_default();
         let level = if used == 0 { Some(0.) } else { self.level() };
@@ -140,7 +140,7 @@ impl Footer {
         let bar_width = self.bar.width(width + 1);
         // Prefer the shorter hint if it makes room for "context " and 8 cells.
         let meter_room =
-            room.saturating_sub(model.width() + 5 + price.width() + label.width() + 17);
+            room.saturating_sub(model.width() + 4 + price.width() + label.width() + 17);
         let preferred = if level.is_some()
             && bar_width > 0
             && compact.width() <= meter_room
@@ -163,7 +163,7 @@ impl Footer {
             let left = if hint.is_empty() {
                 model.clone()
             } else {
-                format!("{model}   {hint}")
+                format!("{model}  {hint}")
             };
             let fixed = left.width() + 2 + cost.width() + label.width();
             if fixed > room {
@@ -174,7 +174,7 @@ impl Footer {
             let mut origin = None;
             let n = bar_width.min(spare.saturating_sub(9));
             if let Some(ratio) = level.filter(|_| n >= 8) {
-                let x = width - 2 - cost.width() - label.width() - 1 - n;
+                let x = width - 1 - cost.width() - label.width() - 1 - n;
                 origin = Some((x, n));
                 right += &ui.paint(Dim, "context ");
                 if staging {
@@ -193,7 +193,7 @@ impl Footer {
             right += &ui.paint(Dim, cost);
             let gap = room - left.width() - clean(&right).width();
             return (
-                format!("  {}{}{right}", ui.paint(Dim, &left), " ".repeat(gap)),
+                format!("   {}{}{right}", ui.paint(Dim, &left), " ".repeat(gap)),
                 origin,
             );
         }
@@ -206,12 +206,12 @@ impl Footer {
             let left = fit(short, room - label.width() - 2);
             let gap = room - left.width() - label.width();
             return (
-                ui.paint(Dim, &format!("  {left}{}{label}", " ".repeat(gap))),
+                ui.paint(Dim, &format!("   {left}{}{label}", " ".repeat(gap))),
                 None,
             );
         }
         (
-            ui.paint(Dim, &format!("  {}", fit(notice.unwrap_or(short), room))),
+            ui.paint(Dim, &format!("   {}", fit(notice.unwrap_or(short), room))),
             None,
         )
     }
@@ -221,7 +221,7 @@ impl Ui {
     pub fn status(self, footer: &Footer, info: &Info, provider: &str) {
         let row = |label: &str, value: String| {
             crate::tui::line!(
-                "  {}  {}",
+                "   {}  {}",
                 self.paint(Dim, &format!("{label:<12}")),
                 single(&value)
             )
@@ -268,90 +268,128 @@ impl Ui {
         );
     }
 
-    pub fn banner(self, yes: bool) {
-        let w = size().0;
+    // As in FreeHand's script f, colour follows the pen, not the screen columns.
+    // The second string maps each braille cell to a position from 0 to z.
+    fn logo(self) -> [String; 6] {
+        let stops = if self.light() {
+            [
+                [212, 148, 0],
+                [232, 106, 12],
+                [236, 59, 59],
+                [236, 58, 124],
+                [194, 50, 190],
+                [107, 63, 242],
+                [47, 107, 240],
+                [15, 163, 214],
+            ]
+        } else {
+            [
+                [255, 196, 46],
+                [255, 138, 42],
+                [255, 74, 74],
+                [255, 77, 141],
+                [212, 61, 208],
+                [122, 77, 255],
+                [58, 120, 255],
+                [34, 195, 243],
+            ]
+        };
+        let rows = [
+            ("   ⢀⢆    ⢀⠖⢲", "   cd    uvx"),
+            ("   ⢸⠘⡄   ⡎⠔⠁", "   bef   tzy"),
+            ("   ⡎ ⢣  ⢸", "   9 h  r"),
+            ("   ⡇ ⠘⡄ ⡇", "   7 ij q"),
+            ("⣰⠋⢸   ⢣⢰⠁", "106   kop"),
+            ("⠳⠤⠃   ⠘⠎", "234   lm"),
+        ];
+        rows.map(|(row, along)| {
+            let mut mark = String::new();
+            for (c, at) in row.chars().zip(along.chars()) {
+                if let Some(n) = at.to_digit(36) {
+                    let t = f64::from(n) / 5.;
+                    let i = (t as usize).min(stops.len() - 2);
+                    mark += &self.blend(&c.to_string(), stops[i], stops[i + 1], t - i as f64);
+                } else {
+                    mark.push(c);
+                }
+            }
+            mark + &" ".repeat(12 - row.width())
+        })
+    }
+
+    pub fn banner(self, yes: bool, connection: &str) {
+        let (w, h) = size();
         let path = env::current_dir().unwrap_or_default();
         let path = env::var_os("HOME")
             .and_then(|h| path.strip_prefix(h).ok())
             .map(|p| std::path::Path::new("~").join(p))
             .unwrap_or(path);
-        let folder = single(&path.to_string_lossy());
-        let logo = if w >= 48 {
-            ["██▄   ██", "██ ▀▄ ██", "██   ▀██"]
-        } else {
-            [""; 3]
-        };
-        let space = w.saturating_sub(logo[0].width() + 5);
-        let label = if yes {
-            "Bash · auto-approved"
-        } else {
-            "Bash · ask before running"
-        };
-        let title = format!("novi  v{}", env!("CARGO_PKG_VERSION"));
-        crate::tui::line!();
-        for (i, (text, tone)) in [
-            (&*title, Bold),
-            (&*folder, Dim),
-            (label, if yes { Warn } else { Dim }),
-        ]
-        .into_iter()
-        .enumerate()
+        // Two columns of margin, twelve for the N and three before the text.
+        let beside = w >= 17 + "Bash · ask before running".width();
+        let space = w.saturating_sub(if beside { 17 } else { 2 });
+        let logo = self.logo();
+        if !beside && w >= 14 && h >= 18 {
+            for row in &logo {
+                crate::tui::line!("  {row}");
+            }
+        }
+        let mut folder = single(&path.to_string_lossy());
+        if folder.width() > space
+            && let Some(name) = path.file_name()
         {
-            let mark = if self.live && !logo[i].is_empty() {
-                logo[i]
-                    .chars()
-                    .enumerate()
-                    .map(|(col, c)| {
-                        let t = (col + i * 2) as f64 / 11.;
-                        let (a, b) = if self.light() {
-                            ([217, 42, 94], [15, 131, 214])
-                        } else {
-                            ([255, 77, 141], [34, 195, 243])
-                        };
-                        let mid = if self.light() {
-                            [107, 63, 242]
-                        } else {
-                            [164, 139, 255]
-                        };
-                        if t < 0.5 {
-                            self.blend(&c.to_string(), a, mid, t * 2.)
-                        } else {
-                            self.blend(&c.to_string(), mid, b, t * 2. - 1.)
-                        }
-                    })
-                    .collect::<String>()
-            } else {
-                logo[i].to_owned()
-            };
-            let value = if i == 1 && text.width() > space {
-                format!(
-                    "…/{}",
-                    path.file_name()
-                        .map(|n| single(&n.to_string_lossy()))
-                        .unwrap_or_default()
-                )
-            } else {
-                text.to_owned()
-            };
-            crate::tui::line!("  {mark}   {}", self.paint(tone, &fit(&value, space)));
+            folder = format!("…/{}", single(&name.to_string_lossy()));
+        }
+        let bash = if yes {
+            self.paint(Warn, "Bash · auto-approved")
+        } else {
+            self.paint(Dim, "Bash · ask before running")
+        };
+        // Use the spacer above the connection for the model and provider if needed.
+        let connection = single(connection);
+        let (model, details) = if connection.width() > space
+            && let Some((i, separator)) = connection.rmatch_indices(" · ").nth(1)
+        {
+            (&connection[..i], &connection[i + separator.len()..])
+        } else {
+            ("", connection.as_str())
+        };
+        let lines = [
+            String::new(),
+            self.paint(Bold, concat!("novi  v", env!("CARGO_PKG_VERSION"))),
+            self.paint(Dim, &fit(&folder, space)),
+            self.paint(Dim, &fit(model, space)),
+            self.paint(Dim, &fit(details, space)),
+            bash,
+        ];
+        for (mark, text) in logo.iter().zip(lines) {
+            if beside {
+                crate::tui::line!("  {mark}   {text}");
+            } else if !text.is_empty() {
+                crate::tui::line!("  {text}");
+            }
+        }
+        if connection.ends_with(" · no key") {
+            self.notice("Use /login to set up credentials");
         }
         crate::tui::line!();
     }
 
-    pub fn notice(self, label: &str) {
-        if self.live {
-            crate::tui::line!(
-                " {} {}",
-                self.paint(Accent, "◇"),
-                self.paint(Dim, &single(label))
-            );
-        } else {
-            crate::tui::line!("{}", clean(label));
+    fn notice_text(self, label: &str) -> String {
+        if !self.live {
+            return clean(label);
         }
+        format!(
+            " {} {}",
+            self.paint(Accent, "◇"),
+            self.paint(Dim, &single(label))
+        )
+    }
+    pub fn notice(self, label: &str) {
+        crate::tui::line!("{}", self.notice_text(label));
     }
 
     pub fn resume(self, session: &crate::session::Session, footer: &Footer) {
-        self.notice(&session.info.label());
+        crate::tui::prompt(self.notice_text(&session.info.label()));
         let context = footer
             .level()
             .map(|ratio| {
@@ -401,8 +439,16 @@ impl Ui {
         }
     }
 
+    pub fn slash_command(self, text: &str) {
+        let guide = self.paint(Rule, crate::tui::PROMPT_GUIDE);
+        let lines = clean(text)
+            .lines()
+            .map(|line| self.paint(Dim, line))
+            .collect::<Vec<_>>();
+        crate::tui::prompt(format!("   {}", lines.join(&format!("\n{guide}"))));
+    }
     pub fn user(self, text: &str) {
-        crate::tui::line!("{}", self.user_text(text));
+        crate::tui::prompt(self.user_text(text));
     }
     pub fn user_text(self, text: &str) -> String {
         let text = clean(text);
@@ -419,7 +465,7 @@ impl Ui {
                 let mark = if i == 0 {
                     self.paint(Accent, " › ")
                 } else {
-                    self.paint(Rule, " │ ")
+                    self.paint(Rule, crate::tui::PROMPT_GUIDE)
                 };
                 format!("{mark}{}", self.paint(crate::style::Tone::User, line))
             })
@@ -849,6 +895,10 @@ mod tests {
         assert_eq!(origin, stage_origin);
         let (x, n) = origin.unwrap();
         let normal = clean(&normal);
+        assert!(
+            normal.starts_with("   demo-model · high  ? for shortcuts"),
+            "{normal:?}"
+        );
         assert_eq!(normal.split_once('━').unwrap().0.width(), x);
         assert_eq!(normal.matches('━').count(), n);
         assert!(normal.contains("? for shortcuts") && normal.contains("58.0k tokens · 58%"));

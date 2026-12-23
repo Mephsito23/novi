@@ -179,7 +179,7 @@ pub(super) fn shortcuts(ui: Ui, width: usize, quick: bool) -> Vec<String> {
         .map(|(key, _)| key.width())
         .max()
         .unwrap_or(0)
-        + 1;
+        + 2;
     let cell = key
         + entries
             .iter()
@@ -193,14 +193,14 @@ pub(super) fn shortcuts(ui: Ui, width: usize, quick: bool) -> Vec<String> {
         .map(|r| {
             let mut line = String::new();
             for &(name, desc) in entries.iter().skip(r).step_by(rows) {
-                let name = fit(name, width.saturating_sub(2));
-                line += "  ";
+                let name = fit(name, width.saturating_sub(3));
+                line += "   ";
                 line += &ui.paint(Accent, &name);
                 line += &" ".repeat(key - name.width());
-                let desc = fit(desc, width.min(cell).saturating_sub(key + 2));
+                let desc = fit(desc, width.min(cell).saturating_sub(key + 3));
                 line += &ui.paint(Dim, &desc);
                 if cols > 1 {
-                    line += &" ".repeat(cell - key - 2 - desc.width());
+                    line += &" ".repeat(cell - key - 3 - desc.width());
                 }
             }
             line.trim_end().to_owned()

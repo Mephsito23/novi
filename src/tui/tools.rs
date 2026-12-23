@@ -3,8 +3,17 @@ use crate::style::{
     Ui, clean, fit, single,
 };
 
-pub(super) const EXPAND: &str = "[▸ Expand]";
-pub(super) const COLLAPSE: &str = "[▾ Collapse]";
+pub(super) const EXPAND: &str = "▸ Expand";
+pub(super) const COLLAPSE: &str = "▾ Collapse";
+
+pub(super) fn command_preview(cmd: &str, width: usize) -> String {
+    let mut lines = cmd.trim().lines();
+    let mut first = single(lines.next().unwrap_or_default());
+    if lines.next().is_some() {
+        first.push_str(" …");
+    }
+    fit(&first, width)
+}
 
 struct Call {
     cmd: String,
@@ -45,6 +54,7 @@ impl Group {
         let mut failed = 0;
         let mut stopped = 0;
         let mut details = String::new();
+        let mut problem = None;
         let lead = format!("\n{}", ui.paint(Rule, " │  "));
         let indent = format!("\n{}", ui.paint(Rule, " │    "));
         let prompt = ui.paint(Shell, "$ ");
@@ -76,29 +86,20 @@ impl Group {
             stopped += usize::from(interrupted);
             failed += usize::from(!running && !ok && !interrupted);
             if !expanded {
-                if running || ok || interrupted && failed > 0 {
-                    continue;
+                // Keep the most recent failure visible even if later calls succeeded.
+                if !running && !ok && (!interrupted || failed == 0) {
+                    problem = Some(&self.calls[idx]);
                 }
-                // Keep just the latest failure; counts still cover the whole group.
-                details.clear();
-                details += &lead;
-                details += &prompt;
-                details += &fit(&single(cmd), width.saturating_sub(6));
-            } else {
-                if !description.is_empty() {
-                    details += &lead;
-                    details += &ui.paint(Dim, description);
-                }
-                details += &lead;
-                details += &prompt;
-                details += &cmd.replace('\n', &indent);
+                continue;
             }
-            let skip = if expanded {
-                0
-            } else {
-                output.lines().count().saturating_sub(3)
-            };
-            let mut lines = output.lines().skip(skip).peekable();
+            if !description.is_empty() {
+                details += &lead;
+                details += &ui.paint(Dim, description);
+            }
+            details += &lead;
+            details += &prompt;
+            details += &cmd.replace('\n', &indent);
+            let mut lines = output.lines().peekable();
             while let Some(line) = lines.next() {
                 let tone = if lines.peek().is_none() && !ok && !interrupted {
                     Error
@@ -106,12 +107,48 @@ impl Group {
                     Dim
                 };
                 details += &indent;
-                if expanded {
-                    details += &ui.paint(tone, line);
-                } else {
-                    let preview = fit(&line.replace('\t', "    "), width.saturating_sub(6));
-                    details += &ui.paint(tone, &preview);
-                }
+                details += &ui.paint(tone, line);
+            }
+        }
+        if !expanded && (!self.running || problem.is_some()) {
+            let (calls, prefix, room) = if let Some(call) = problem {
+                let room = width.saturating_sub(6);
+                details += &lead;
+                details += &prompt;
+                details += &command_preview(&call.cmd, room);
+                (std::slice::from_ref(call), &indent, room)
+            } else {
+                (self.calls.as_slice(), &lead, width.saturating_sub(4))
+            };
+            // The last line is the exit status, not part of the group's two-line preview.
+            let mut lines = calls.iter().flat_map(|call| {
+                let mut lines = call.output.lines();
+                lines.next_back();
+                lines
+            });
+            let preview: Vec<_> = lines
+                .by_ref()
+                .take(2)
+                .map(|s| s.replace('\t', "    "))
+                .collect();
+            // Strip shared padding only in the preview. Preserve relative indentation.
+            let margin = preview
+                .iter()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.len() - s.trim_start_matches(' ').len())
+                .min()
+                .unwrap_or(0);
+            for line in preview {
+                details += prefix;
+                details += &ui.paint(Dim, &fit(line.get(margin..).unwrap_or_default(), room));
+            }
+            if lines.next().is_some() {
+                details += prefix;
+                details += &ui.paint(Dim, "…");
+            }
+            if let Some(status) = problem.and_then(|call| call.output.lines().next_back()) {
+                details += &indent;
+                details += &ui.paint(if failed == 0 { Dim } else { Error }, &fit(status, room));
             }
         }
         let mut summary = ui.paint(Rule, " ├─ ");
@@ -223,12 +260,45 @@ mod tests {
         );
     }
     #[test]
-    fn compact_preview_only_keeps_the_latest_failure_and_its_tail() {
+    fn compact_preview_has_one_two_line_budget_for_the_group() {
+        let mut group = Group::default();
+        group.push("one", "first\n[exit 0, 0s]", "", None);
+        group.push("two", "second\n[exit 0, 0s]", "", None);
+        let short = group.render(plain(), 80);
+        assert_eq!(short, " ├─ Ran 2 commands\n │  first\n │  second");
+        group.push("three", "third\nfourth\n[exit 0, 0s]", "", None);
+        assert_eq!(
+            group.render(plain(), 80),
+            " ├─ Ran 3 commands\n │  first\n │  second\n │  …"
+        );
+        group.expanded = true;
+        assert!(group.render(plain(), 80).contains("third\n │    fourth"));
+    }
+    #[test]
+    fn folded_multiline_failure_keeps_the_script_out_of_the_command_row() {
+        let mut group = Group::default();
+        group.push(
+            "python3 - <<'PY'\nprint(123)\nPY",
+            "    one\n      two\n    three\n[exit 101, 6.8s]",
+            "",
+            None,
+        );
+        assert_eq!(
+            group.render(plain(), 80),
+            " ├─ Ran 1 command · 1 failed\n │  $ python3 - <<'PY' …\n │    one\n │      two\n │    …\n │    [exit 101, 6.8s]"
+        );
+        group.expanded = true;
+        let expanded = group.render(plain(), 80);
+        assert!(expanded.contains(" │    print(123)\n │    PY"));
+        assert!(expanded.contains(" │        one\n │          two\n │        three"));
+    }
+    #[test]
+    fn compact_preview_prioritizes_the_latest_failure() {
         let mut group = Group::default();
         group.push("first", "old\n[exit 1, 0s]", "", None);
         group.push(
             "second",
-            "hidden\nline two\nline three\n[exit 2, 0s]",
+            "line one\nline two\nhidden\n[exit 2, 0s]",
             "",
             None,
         );
@@ -240,9 +310,7 @@ mod tests {
             "{preview}"
         );
         assert!(
-            preview.contains("line two")
-                && preview.contains("line three")
-                && preview.contains("[exit 2,")
+            preview.contains("line one\n │    line two\n │    …") && preview.contains("[exit 2,")
         );
         group.expanded = true;
         let full = group.render(plain(), 80);

@@ -223,6 +223,9 @@ fn rejects_lock_conflicts_symlinks_and_path_traversal() {
     let sessions = dir.join(".novi/sessions");
     let handle = fs::File::open(sessions.join("locked")).unwrap();
     handle.try_lock().unwrap();
+    let conflict = local(dir, &["--resume", "locked"]);
+    assert!(conflict.stdout.is_empty());
+    fails(conflict, "/exit");
     fails(
         local(dir, &["sessions", "rm", "locked", "-y"]),
         "session in use",

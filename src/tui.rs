@@ -120,7 +120,7 @@ pub fn suggest(cmd: &str) -> String {
 }
 pub fn help(ui: Ui) {
     for group in ["Conversation", "Session", "Model", "Setup"] {
-        line!("{}", ui.paint(Bold, &format!("  {group}")));
+        line!("{}", ui.paint(Bold, &format!("   {group}")));
         for &(cmd, about) in COMMANDS {
             let category = match cmd {
                 "/fork" | "/branch" | "/context" | "/copy" | "/thinking" | "/export"
@@ -135,14 +135,14 @@ pub fn help(ui: Ui) {
             }
         }
     }
-    crate::tui::line!("  !cmd  share output next turn · !!cmd  keep private");
+    crate::tui::line!("   !cmd  share output next turn · !!cmd  keep private");
     if ui.live {
         for row in appearance::shortcuts(ui, size().0, false) {
             line!("{row}");
         }
-        line!("  Ctrl+U  clear · \\ Enter  new line · ?  shortcuts");
+        line!("   Ctrl+U  clear · \\ Enter  new line · ?  shortcuts");
     }
-    crate::tui::line!("  //   send a message beginning with /");
+    crate::tui::line!("   //   send a message beginning with /");
 }
 
 mod input;
@@ -170,6 +170,15 @@ pub fn copy(s: String) -> Result<()> {
 }
 pub fn active() -> bool {
     VIEW.try_with(|_| ()).is_ok()
+}
+pub(crate) const PROMPT_GUIDE: &str = " │ ";
+
+pub fn prompt(rendered: String) {
+    if active() {
+        with(|v| v.screen.prompt(rendered));
+    } else {
+        line!("{rendered}");
+    }
 }
 pub fn write(text: &str) -> io::Result<()> {
     if with(|v| v.screen.append(text)).is_none() {
@@ -371,7 +380,7 @@ pub fn login_hint(hint: String) {
     with(|v| v.login_hint = Some(hint));
 }
 pub fn action(text: &str) {
-    with(|v| v.action = single(text));
+    with(|v| v.action = clean(text));
 }
 pub fn start_tool() {
     with(|v| v.screen.start_tool(&v.action));
@@ -464,8 +473,7 @@ pub fn consume_steered(indices: &[usize]) {
     with(|v| {
         for &index in indices {
             if let Some(item) = v.queue.get(index).filter(|item| item.custom) {
-                let text = v.ui.user_text(item.display());
-                v.screen.append(&format!("{text}\n"));
+                v.screen.prompt(v.ui.user_text(item.display()));
             }
         }
         // Locked positions cannot be withdrawn. A rejected entry may precede an accepted one.
@@ -2121,7 +2129,8 @@ impl View {
             ));
             if self.phase == "Running Bash" && height > 8 && !self.screen.live_expanded() {
                 let clock = format!(" · {}", crate::ui::duration(self.phase_time.elapsed()));
-                let label = fit(&self.action, width.saturating_sub(6 + clock.width()));
+                let label =
+                    tools::command_preview(&self.action, width.saturating_sub(6 + clock.width()));
                 if !label.is_empty() {
                     lines.push(format!(
                         "{}{}{}{}",
@@ -2146,9 +2155,12 @@ impl View {
                 }
             }
             if self.side_stop.is_some() {
-                lines.push(ui.paint(Shell, "  Local shell running · Esc stops shell"));
+                lines.push(ui.paint(
+                    Shell,
+                    &fit("   Local shell running · Esc stops shell", width),
+                ));
                 for row in self.side_tail.lines() {
-                    lines.push(ui.paint(Dim, &fit(row, width)));
+                    lines.push(ui.paint(Dim, &format!("   {}", fit(row, width - 4))));
                 }
             }
             if let Some(hint) = &self.login_hint {
@@ -2185,14 +2197,15 @@ impl View {
         }
         let choices = self.choices();
         let e = &self.editor;
-        let (rows, row, col) = e.draft.rows(width - 4);
+        let body_width = width - PROMPT_GUIDE.width();
+        let (rows, row, col) = e.draft.rows(body_width);
         let n = rows
             .len()
             .min(height.saturating_sub(lines.len() + 5).clamp(1, 12));
         let first = (row + 1).saturating_sub(n);
         lines.push(rule.clone());
         let y = lines.len() + row - first;
-        let x = col + 3;
+        let x = col + PROMPT_GUIDE.width();
         {
             let mut offset = 0;
             let mut layout = rows.iter().map(|row| {
@@ -2211,7 +2224,7 @@ impl View {
                         ui.paint(Accent, " › ")
                     }
                 } else {
-                    "   ".into()
+                    ui.paint(Rule, PROMPT_GUIDE)
                 };
                 let hint = if self.rename_id.is_some() {
                     "New session title"
@@ -2236,6 +2249,11 @@ impl View {
                     } else {
                         text.clone()
                     }
+                };
+                let value = if value.contains('\t') {
+                    value.replace('\t', input::tab(body_width))
+                } else {
+                    value
                 };
                 lines.push(format!("{lead}{value}"));
             }
@@ -2298,7 +2316,11 @@ impl View {
                 lines.push(ui.paint(
                     Dim,
                     &fit(
-                        &format!("  Shortcuts  {}/{} · ↑↓ pages · Esc close", page + 1, pages),
+                        &format!(
+                            "   Shortcuts  {}/{} · ↑↓ pages · Esc close",
+                            page + 1,
+                            pages
+                        ),
                         width,
                     ),
                 ));
@@ -2344,11 +2366,11 @@ impl View {
             None
         };
         if count == 0 && height > lines.len() + 1 && !self.custom_status.is_empty() {
-            let clipped = screen::wrap(&self.custom_status, width - 2)
+            let clipped = screen::wrap(&self.custom_status, width - 4)
                 .into_iter()
                 .next()
                 .unwrap_or_default();
-            lines.push(ui.paint(Dim, &format!("  {clipped}")));
+            lines.push(ui.paint(Dim, &format!("   {clipped}")));
         }
         if height > lines.len() {
             lines.push(if count > 0 || self.sessions.is_some() {
@@ -2381,6 +2403,14 @@ mod tests {
         e.draft.pos = 9;
         e.complete("/skill");
         assert_eq!(e.draft.text, "help /skill 中文");
+    }
+    #[test]
+    fn draft_wraps_like_the_committed_prompt_without_changing_text() {
+        let draft = Draft::from("你好，今天\nA\tB".to_string());
+        let (rows, y, x) = draft.rows(5);
+        assert_eq!(rows, ["你", "好，", "今天", "A\t", "B"]);
+        assert_eq!((y, x), (4, 1));
+        assert_eq!(draft.expanded(), "你好，今天\nA\tB");
     }
     #[test]
     fn cursor_wraps_and_moves_by_grapheme() {
