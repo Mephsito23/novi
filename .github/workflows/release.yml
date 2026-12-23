@@ -1,0 +1,94 @@
+name: Release
+
+'on':
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    if: github.event.created && !github.event.deleted
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            platform: macos-universal
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+    runs-on: ${{ matrix.runner }}
+    env:
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up stable Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+      - name: Check tag against Cargo.toml
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag must match Cargo.toml (expected v$version)"
+            exit 1
+          fi
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libssl-dev libdbus-1-dev
+      - name: Run tests
+        if: matrix.platform == 'macos-universal'
+        run: cargo test --locked
+      - name: Build and package
+        run: |
+          mkdir dist
+          cargo build --release --locked
+          if [[ "$PLATFORM" == macos-universal ]]; then
+            rustup target add x86_64-apple-darwin
+            cargo build --release --locked --target x86_64-apple-darwin
+            lipo -create target/release/novi target/x86_64-apple-darwin/release/novi -output dist/novi
+            lipo dist/novi -verify_arch arm64 x86_64
+            codesign --force --sign - dist/novi
+          else
+            cp target/release/novi dist/novi
+          fi
+          test "$(dist/novi --version)" = "novi ${GITHUB_REF_NAME#v}"
+          cp LICENSE-FreeHand LICENSE-pi-mono dist/
+          COPYFILE_DISABLE=1 tar -czf "novi-$GITHUB_REF_NAME-$PLATFORM.tar.gz" -C dist novi LICENSE-FreeHand LICENSE-pi-mono
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: novi-${{ matrix.platform }}
+          path: novi-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: publish-novi
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: novi-*
+          merge-multiple: true
+          path: dist
+      - name: Publish release and update Homebrew
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-release.sh

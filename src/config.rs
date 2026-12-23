@@ -76,6 +76,7 @@ struct Settings {
     magpie_servers: crate::extensions::Servers,
     #[serde(default)]
     skill_mode: crate::project::SkillMode,
+    project_skills: Option<bool>,
     #[serde(default)]
     hooks: crate::extensions::Hooks,
     #[serde(alias = "footer_command")]
@@ -1241,8 +1242,12 @@ impl Config {
     }
 }
 
-pub fn trusted(root: &std::path::Path) -> Result<bool> {
-    Ok(settings()?.1.trusted_projects.iter().any(|p| p == root))
+pub fn project_settings(root: &std::path::Path) -> Result<(bool, bool)> {
+    let s = raw_settings()?.1;
+    Ok((
+        s.trusted_projects.iter().any(|p| p == root),
+        s.project_skills.unwrap_or(true),
+    ))
 }
 
 impl Settings {

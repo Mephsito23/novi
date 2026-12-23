@@ -1,7 +1,7 @@
 //! Display only. Model input, the session journal and piped answers stay plain.
 use crate::{
     session::Info,
-    style::{Filter, Tone::*, Ui, clean, fit, single, size},
+    style::{Tone::*, Ui, clean, fit, single, size},
 };
 use std::{
     cell::Cell,
@@ -431,8 +431,7 @@ impl Ui {
                 excerpt.push('…');
             }
             if self.live {
-                let mut md = Markdown::new();
-                crate::tui::line!("{}", md.push(self, &excerpt, true));
+                crate::tui::line!("{}", crate::markdown::render(self, &excerpt, size().0));
             } else {
                 crate::tui::line!("novi: {excerpt}");
             }
@@ -571,8 +570,14 @@ impl Ui {
                 self.paint(tone, &fit(&line.replace('\t', "    "), width))
             );
         }
-        let tone = if ok { Success } else { Error };
         let status = single(&display.map_or_else(|| tail.into(), |d| d.status(tail)));
+        let tone = if status.starts_with("[exit ") {
+            Dim
+        } else if ok {
+            Success
+        } else {
+            Error
+        };
         crate::tui::line!(
             "{}{}",
             self.paint(Rule, " │  ╰ "),
@@ -639,110 +644,11 @@ impl Drop for Activity {
     }
 }
 
-// Keep only ambiguous Markdown delimiters between deltas, not the whole line.
-#[derive(Default)]
-pub(crate) struct Markdown {
-    filter: Filter,
-    pending: String,
-    start: bool,
-    lead: bool,
-    fenced: bool,
-    heading: bool,
-    bold: bool,
-    code: bool,
-}
-impl Markdown {
-    pub(crate) fn new() -> Self {
-        Self {
-            start: true,
-            ..Self::default()
-        }
-    }
-    pub(crate) fn push(&mut self, ui: Ui, delta: &str, finish: bool) -> String {
-        self.pending.push_str(&self.filter.feed(delta));
-        let mut s = self.pending.as_str();
-        let mut out = String::new();
-        while !s.is_empty() {
-            if self.start {
-                let first = s.as_bytes()[0];
-                let count = s.bytes().take_while(|&b| b == first).count();
-                if !finish && count == s.len() && matches!(first, b'#' | b'`' | b'~') && count <= 6
-                {
-                    break;
-                }
-                if count >= 3 && matches!(first, b'`' | b'~') {
-                    self.fenced = !self.fenced;
-                    s = &s[count..];
-                    self.start = false;
-                    out.push_str(&ui.paint(Rule, " │  ── "));
-                    self.lead = true;
-                    continue;
-                }
-                self.heading =
-                    !self.fenced && first == b'#' && count <= 6 && s[count..].starts_with(' ');
-                if self.heading {
-                    s = &s[count + 1..];
-                }
-                out.push_str(&ui.paint(Rule, if self.lead { " │  " } else { " ├─ " }));
-                self.lead = true;
-                self.start = false;
-                continue;
-            }
-            if s.starts_with('\n') {
-                out.push('\n');
-                self.start = true;
-                self.code = false;
-                self.bold = false;
-                s = &s[1..];
-                continue;
-            }
-            if !self.fenced {
-                if s.starts_with('`') {
-                    self.code = !self.code;
-                    s = &s[1..];
-                    continue;
-                }
-                if !self.code && s == "*" && !finish {
-                    break;
-                }
-                if !self.code && s.starts_with("**") {
-                    self.bold = !self.bold;
-                    s = &s[2..];
-                    continue;
-                }
-            }
-            let n = s
-                .char_indices()
-                .skip(1)
-                .find(|(_, c)| *c == '\n' || !self.fenced && matches!(c, '`' | '*'))
-                .map_or(s.len(), |(i, _)| i);
-            let part = &s[..n];
-            let tone = if self.fenced || self.code {
-                Some(Code)
-            } else if self.heading {
-                Some(Accent)
-            } else if self.bold {
-                Some(Bold)
-            } else {
-                None
-            };
-            if let Some(tone) = tone {
-                out.push_str(&ui.paint(tone, part));
-            } else {
-                out.push_str(part);
-            }
-            s = &s[n..];
-        }
-        self.pending.drain(..self.pending.len() - s.len());
-        out
-    }
-}
-
 pub struct Preview {
     ui: Ui,
     enabled: bool,
     shown: String,
-    md: Markdown,
+    md: crate::markdown::Stream,
 }
 impl Preview {
     pub fn new(ui: Ui, stream: bool) -> Self {
@@ -750,14 +656,12 @@ impl Preview {
             ui,
             enabled: stream && ui.tty,
             shown: String::new(),
-            md: Markdown::new(),
+            md: Default::default(),
         }
     }
     fn render(&mut self, text: &str, finish: bool) -> String {
-        if self.ui.live {
+        if self.ui.tty {
             self.md.push(self.ui, text, finish)
-        } else if self.ui.tty {
-            self.md.filter.feed(text)
         } else {
             text.into()
         }
@@ -790,7 +694,7 @@ impl Preview {
             tail
         } else {
             self.close_line();
-            self.md = Markdown::new();
+            self.md = Default::default();
             reply
         };
         self.shown.clear();
@@ -813,8 +717,11 @@ impl Preview {
     pub fn close_line(&mut self) {
         if crate::tui::active() {
             crate::tui::end_preview(true);
-        } else if !self.shown.is_empty() && !self.shown.ends_with('\n') {
-            let _ = crate::tui::write("\n");
+        } else if !self.shown.is_empty() {
+            let tail = self.render("", true);
+            if !tail.is_empty() || !self.shown.ends_with('\n') {
+                let _ = crate::tui::write(&(tail + "\n"));
+            }
         }
         self.shown.clear();
     }
@@ -848,10 +755,7 @@ mod tests {
     fn streamed_markdown_keeps_code_and_ignores_terminal_commands() {
         let mut ui = Ui::new(crate::style::Theme::Light);
         ui.live = true;
-        let mut md = Markdown {
-            start: true,
-            ..Default::default()
-        };
+        let mut md = crate::markdown::Stream::default();
         let mut rendered = String::new();
         for part in [
             "##",

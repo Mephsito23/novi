@@ -172,6 +172,12 @@ impl LogLine<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Button {
+    Group(usize),
+    Latest,
+}
+
 pub(super) struct Screen {
     log: VecDeque<String>,
     partial: String,
@@ -183,8 +189,8 @@ pub(super) struct Screen {
     held: Option<Vec<String>>,
     cursor: Option<(usize, usize)>,
     groups: VecDeque<super::tools::Group>,
-    buttons: Vec<(usize, std::ops::Range<usize>, usize)>,
-    pressed_group: Option<usize>,
+    buttons: Vec<(usize, std::ops::Range<usize>, Button)>,
+    pressed: Option<Button>,
     pub live_tool: String,
     pub preview: String,
     pub summary_preview: String,
@@ -226,7 +232,7 @@ impl Screen {
             cursor: None,
             groups: VecDeque::new(),
             buttons: Vec::new(),
-            pressed_group: None,
+            pressed: None,
             live_tool: String::new(),
             preview: String::new(),
             summary_preview: String::new(),
@@ -353,7 +359,7 @@ impl Screen {
         let dropped = self.log.len().saturating_sub(LIMIT);
         if dropped > 0 {
             self.buttons.clear();
-            self.pressed_group = None;
+            self.pressed = None;
             self.log.drain(..dropped);
             self.groups.retain(|g| g.at >= dropped);
             for g in &mut self.groups {
@@ -463,7 +469,7 @@ impl Screen {
         self.partial.clear();
         self.groups.clear();
         self.buttons.clear();
-        self.pressed_group = None;
+        self.pressed = None;
         self.rows.clear();
         self.selection = Default::default();
         self.live_tool.clear();
@@ -529,7 +535,7 @@ impl Screen {
             queue!(out, DisableMouseCapture)?;
         }
         self.mouse = enabled;
-        self.pressed_group = None;
+        self.pressed = None;
         self.width = 0;
         self.dirty = true;
         out.flush()
@@ -569,17 +575,18 @@ impl Screen {
             .map(|b| b.2);
         match m.kind {
             Kind::Down(Left) if hit.is_some() => {
-                self.pressed_group = hit;
+                self.pressed = hit;
                 self.selection = Default::default();
                 return None;
             }
-            Kind::Up(Left) if self.pressed_group.is_some() => {
-                if self.pressed_group.take() == hit
-                    && self.width > 0
-                    && let Some(g) = self
-                        .groups
-                        .iter_mut()
-                        .find(|g| Some(g.at) == hit && !g.running)
+            Kind::Up(Left) if self.pressed.is_some() => {
+                if self.pressed.take() != hit || self.width == 0 {
+                    return None;
+                }
+                if hit == Some(Button::Latest) {
+                    self.bottom();
+                } else if let Some(Button::Group(at)) = hit
+                    && let Some(g) = self.groups.iter_mut().find(|g| g.at == at && !g.running)
                 {
                     g.expanded = !g.expanded;
                     self.log[g.at] = g.render(self.ui, self.tool_width);
@@ -587,7 +594,7 @@ impl Screen {
                 }
                 return None;
             }
-            Kind::Down(Left) | Kind::Drag(Left) => self.pressed_group = None,
+            Kind::Down(Left) | Kind::Drag(Left) => self.pressed = None,
             _ => {}
         }
         let height = self.visible;
@@ -847,7 +854,7 @@ impl Screen {
             }
             let preview_len = self.preview.len() + self.summary_preview.len();
             if preview_len != self.preview_len {
-                self.preview_body = crate::markdown::render(self.ui, &self.preview, width);
+                self.preview_body = crate::markdown::preview(self.ui, &self.preview, width);
                 let separator = self.ui.paint(Rule, " │");
                 self.rendered_preview = self
                     .preview_lines(&separator)
@@ -1005,8 +1012,11 @@ impl Screen {
                     if start + button.width() <= width {
                         lines[y] += "  ";
                         lines[y] += &self.ui.paint(Code, button);
-                        self.buttons
-                            .push((y, start..start + button.width(), group.at));
+                        self.buttons.push((
+                            y,
+                            start..start + button.width(),
+                            Button::Group(group.at),
+                        ));
                     }
                 }
             }
@@ -1018,12 +1028,17 @@ impl Screen {
             if self.offset > 0
                 && !self.selection.dragging()
                 && self.find.is_none()
-                && let Some(last) = lines.last_mut()
+                && self.held.is_none()
+                && let Some((row, last)) = lines.iter_mut().enumerate().next_back()
             {
-                *last = fit(
+                let hint = fit(
                     &format!("  ↓ {} newer lines · End for latest", self.offset),
                     width,
                 );
+                if self.mouse {
+                    self.buttons.push((row, 2..hint.width(), Button::Latest));
+                }
+                *last = self.ui.paint(Code, &hint);
             }
             if let Some(held) = &self.held {
                 lines = held

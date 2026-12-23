@@ -46,9 +46,29 @@ fn range(s: &str, left: usize, right: usize) -> std::ops::Range<usize> {
     }
     start.min(end)..end
 }
-pub(super) fn mark(line: &mut String, left: usize, right: usize) {
+// Guides are painted separately. Use the end of that span to distinguish
+// tool padding (six cells) from indentation authored in a reply (four cells).
+fn gutter(line: &str, plain: &str) -> usize {
+    if let Some((prefix, _)) = line
+        .strip_prefix("\x1b[")
+        .and_then(|s| s.split_once("\x1b[0m"))
+        && let Some((_, guide)) = prefix.split_once('m')
+        && matches!(guide, " │    " | " │ " | " │  ")
+    {
+        return guide.width();
+    }
+    if plain == " │" {
+        return 2;
+    }
+    [" ├─ ", " ╰─ ", " │  ", " › ", " │ "]
+        .into_iter()
+        .find(|prefix| plain.starts_with(prefix))
+        .map_or(0, UnicodeWidthStr::width)
+}
+
+fn mark(line: &mut String, left: usize, right: usize) {
     let s = clean(line);
-    let r = range(&s, left, right);
+    let r = range(&s, left.max(gutter(line, &s)), right);
     if !r.is_empty() {
         *line = format!(
             "{}\x1b[7m{}\x1b[0m{}",
@@ -150,39 +170,19 @@ pub(super) fn selected(lines: &[String], joins: &[Option<usize>], a: Point, b: P
         }
         let mut left = if row == a.0 { a.1 } else { 0 };
         let right = if row == b.0 { b.1 } else { usize::MAX };
-        if let Some(Some(skip)) = joins.get(row) {
-            left = left.max(*skip);
+        let join = joins.get(row).copied().flatten();
+        left = left.max(join.unwrap_or_else(|| gutter(line, &plain)));
+        if join.is_none() && !out.is_empty() {
+            out.push('\n');
+        }
+        let part = &plain[range(&plain, left, right)];
+        if matches!(joins.get(row + 1), Some(Some(_))) {
+            out += part;
         } else {
-            if row > a.0 && !out.is_empty() {
-                out.push('\n');
-            }
-            for prefix in [" ├─ ", " │  ", " › ", " │ "] {
-                if plain.starts_with(prefix) {
-                    left = left.max(prefix.width());
-                    break;
-                }
-            }
-        }
-        out += plain[range(&plain, left, right)].trim_end_matches('\r');
-        if !matches!(joins.get(row + 1), Some(Some(_))) {
-            out.truncate(out.trim_end().len());
+            out += part.trim_end();
         }
     }
-    if out.contains('\n') {
-        let margin = out
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| l.len() - l.trim_start_matches(' ').len())
-            .min()
-            .unwrap_or(0);
-        if margin > 0 {
-            return out
-                .split('\n')
-                .map(|l| l.get(margin..).unwrap_or_default())
-                .collect::<Vec<_>>()
-                .join("\n");
-        }
-    }
+    out.truncate(out.trim_end().len());
     out
 }
 #[cfg(test)]
@@ -224,6 +224,48 @@ mod tests {
         assert_eq!(
             selected(&lines, &joins, (0, 0), (lines.len() - 1, 99)),
             "▌ • one two three four five\n▌ next row"
+        );
+    }
+    #[test]
+    fn drag_skips_the_gutter_in_both_highlight_and_clipboard() {
+        use crate::style::{Tone::Rule, Ui};
+        let mut ui = Ui::new(Default::default());
+        ui.live = true;
+        let rows = [
+            ui.paint(Rule, " ├─ ") + "第一行",
+            ui.paint(Rule, " │    ") + "    code()",
+            ui.paint(Rule, " │  ") + "│ left │ right │",
+            ui.paint(Rule, " │"),
+            ui.paint(Rule, " ╰─ ") + "✓ Done",
+        ];
+        let mut display = rows.clone();
+        let selection = Selection {
+            span: Some(((4, 99), (0, 1))),
+            ..Default::default()
+        };
+        selection.highlight(&mut display, 0);
+        assert_eq!(
+            selected(&rows, &[None; 5], (0, 1), (4, 99)),
+            "第一行\n    code()\n│ left │ right │\n✓ Done"
+        );
+        assert!(display[0].contains("\x1b[7m第一行"));
+        assert!(display[1].contains("\x1b[7m    code()"));
+        assert_eq!(display[3], rows[3]);
+        assert!(display[4].contains("\x1b[7m✓ Done"));
+        assert!(selected(&rows, &[None; 5], (4, 0), (4, 2)).is_empty());
+    }
+    #[test]
+    fn copying_indented_code_preserves_blank_lines_and_literal_guides() {
+        let rows = [
+            " ├─     if ready:",
+            " │          run()",
+            " │  ",
+            " │      │  text",
+        ]
+        .map(String::from);
+        assert_eq!(
+            selected(&rows, &[None; 4], (0, 0), (3, 99)),
+            "    if ready:\n        run()\n\n    │  text"
         );
     }
     #[test]

@@ -215,10 +215,13 @@ impl Group {
             }
             if expanded && let Some(status) = status {
                 details += &indent;
-                details += &ui.paint(
-                    if ok || interrupted { Dim } else { Error },
-                    &display.status(status),
-                );
+                let status = display.status(status);
+                let tone = if ok || interrupted || status.starts_with("[exit ") {
+                    Dim
+                } else {
+                    Error
+                };
+                details += &ui.paint(tone, &status);
             }
         }
         if let Some(call) = problem {
@@ -255,7 +258,12 @@ impl Group {
             if let Some(status) = status {
                 let status = call.display.status(status);
                 details += &indent;
-                details += &ui.paint(if failed == 0 { Dim } else { Error }, &fit(&status, room));
+                let tone = if failed == 0 || status.starts_with("[exit ") {
+                    Dim
+                } else {
+                    Error
+                };
+                details += &ui.paint(tone, &fit(&status, room));
             }
         }
         let mut summary = ui.paint(Rule, " ├─ ");
@@ -575,6 +583,19 @@ mod tests {
         let expanded = group.render(plain(), 80);
         assert!(expanded.contains(" │    print(123)\n │    PY"));
         assert!(expanded.contains(" │        one\n │          two\n │        three"));
+    }
+    #[test]
+    fn failed_exit_status_is_muted_in_both_views() {
+        let mut ui = plain();
+        ui.live = true;
+        let mut group = Group::default();
+        group.push(bash("cargo test"), "failure\n[exit 101, 10.6s]", None);
+        for expanded in [false, true] {
+            group.expanded = expanded;
+            let output = group.render(ui, 80);
+            assert!(output.contains(&ui.paint(Dim, "[exit 101, 10.6s]")));
+            assert!(output.contains("1 failed"));
+        }
     }
     #[test]
     fn compact_preview_prioritizes_the_latest_failure() {

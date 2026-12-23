@@ -39,7 +39,7 @@ struct Cli {
     /// Use the original novi JSON event names and success status
     #[arg(long, requires = "print", conflicts_with = "task_json")]
     json_legacy: bool,
-    /// Load this repository's instructions, skills and command templates
+    /// Load this repository's instructions and command templates
     #[arg(long)]
     trust_project: bool,
     /// Override the configured model for this process
@@ -593,7 +593,7 @@ impl Console {
                 if self.project.trusted {
                     "trusted"
                 } else {
-                    "untrusted · restart with --trust-project to enable project files"
+                    "untrusted · restart with --trust-project for instructions and command templates"
                 }
             )),
             "/skills" => {

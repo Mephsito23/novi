@@ -1,5 +1,4 @@
-//! Full-screen rendering after the reply is complete. During streaming the
-//! incremental renderer paints a temporary preview without waiting for tables.
+//! Terminal Markdown for live previews, completed replies and session replay.
 use crate::style::{Tone::*, Ui, clean};
 use unicode_width::UnicodeWidthStr;
 
@@ -7,7 +6,9 @@ fn cells(s: &str) -> Vec<String> {
     let mut cells = vec![String::new()];
     let mut code = false;
     let mut escape = false;
-    for c in s.trim().trim_matches('|').chars() {
+    let s = s.trim();
+    let s = s.strip_prefix('|').unwrap_or(s);
+    for c in s.chars() {
         if c == '|' && !code && !escape {
             cells.push(String::new());
             continue;
@@ -27,6 +28,9 @@ fn cells(s: &str) -> Vec<String> {
         }
         escape = false;
     }
+    if cells.len() > 1 && cells.last().is_some_and(String::is_empty) {
+        cells.pop();
+    }
     cells.into_iter().map(|s| s.trim().to_owned()).collect()
 }
 fn delimiter(line: &str, n: usize) -> bool {
@@ -35,7 +39,7 @@ fn delimiter(line: &str, n: usize) -> bool {
         && cells.len() == n
         && cells.iter().all(|c| {
             let c = c.trim_matches(':');
-            c.len() >= 3 && c.bytes().all(|b| b == b'-')
+            !c.is_empty() && c.bytes().all(|b| b == b'-')
         })
 }
 fn table(ui: Ui, rows: &[Vec<String>], align: &[String], width: usize) -> Vec<String> {
@@ -215,37 +219,112 @@ pub fn html(text: &str) -> String {
     pulldown_cmark::html::push_html(&mut out, events);
     out
 }
+// Focus on delimiters left as literal text by CommonMark. Already paired
+// spans, escaped characters and code must never be rewritten by the preview.
+fn loose_marks(s: &str) -> Vec<std::ops::Range<usize>> {
+    let mut marks: Vec<std::ops::Range<usize>> = Vec::new();
+    for (event, span) in parser(s).into_offset_iter() {
+        if let Event::Text(t) = event
+            && matches!(t.as_ref(), "*" | "_" | "~" | "`")
+            && s[span.clone()] == *t
+            && !s[..span.start].ends_with('\\')
+        {
+            if let Some(prev) = marks.last_mut()
+                && prev.end == span.start
+                && s[prev.start..].starts_with(t.as_ref())
+            {
+                prev.end = span.end;
+            } else {
+                marks.push(span);
+            }
+        }
+    }
+    marks
+}
+
 fn inline(ui: Ui, s: &str) -> String {
     let mut out = String::new();
     let mut styles = Vec::new();
     let mut link = None;
-    for event in parser(s) {
+    // CommonMark leaves **注意：**正文 literal because punctuation touches a word.
+    let mut bold = Vec::new();
+    if s.contains("**") && s.contains(['：', '。', '！', '？', '）', '】', '》', '”']) {
+        let mut start = None;
+        for span in loose_marks(s) {
+            if &s[span.clone()] != "**" {
+                continue;
+            }
+            if let Some(open) = start.take() {
+                if s[..span.start].ends_with(['：', '。', '！', '？', '）', '】', '》', '”'])
+                {
+                    bold.extend([open, span.start]);
+                }
+            } else if !s[span.end..].starts_with(char::is_whitespace) {
+                start = Some(span.start);
+            }
+        }
+    }
+    let mut markers = bold.into_iter().peekable();
+    let mut strong = false;
+    for (event, range) in parser(s).into_offset_iter() {
+        if matches!(event, Event::Text(_))
+            && let Some(&at) = markers.peek()
+        {
+            if range.start == at {
+                strong = !strong;
+                if strong {
+                    styles.push("1");
+                } else {
+                    styles.pop();
+                }
+                continue;
+            }
+            if range.start == at + 1 {
+                markers.next();
+                continue;
+            }
+        }
         match event {
             Event::Start(tag) => match tag {
                 Tag::Strong => styles.push("1"),
                 Tag::Emphasis => styles.push("3"),
                 Tag::Strikethrough => styles.push("9"),
-                Tag::Heading { .. } => styles.push(crate::style::sgr(Accent, ui.light())),
+                Tag::Heading { level, .. } => {
+                    use pulldown_cmark::HeadingLevel::*;
+                    let accent = crate::style::sgr(Accent, ui.light());
+                    if level == H1 {
+                        styles.push("4");
+                    }
+                    styles.push(match level {
+                        H1 | H2 => accent,
+                        H3 => "1;4",
+                        _ => "1",
+                    });
+                }
                 Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
                     let url = clean(&dest_url);
                     if ui.live && web_url(&url) {
                         out += &format!("\x1b]8;;{url}\x1b\\");
                     }
-                    link = Some(url);
+                    styles.push("4");
+                    link = Some((url, out.len()));
                 }
                 _ => {}
             },
-            Event::End(
-                TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough | TagEnd::Heading(_),
-            ) => {
+            Event::End(TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough) => {
                 styles.pop();
             }
+            Event::End(TagEnd::Heading(_)) => styles.clear(),
             Event::End(TagEnd::Link | TagEnd::Image) => {
-                if let Some(url) = link.take() {
+                styles.pop();
+                if let Some((url, start)) = link.take() {
+                    let label = clean(&out[start..]);
                     if ui.live && web_url(&url) {
                         out += "\x1b]8;;\x1b\\";
                     }
-                    out += &ui.paint(Dim, &format!(" ‹{url}›"));
+                    if !url.is_empty() && label != url {
+                        out += &ui.paint(Dim, &format!(" ‹{url}›"));
+                    }
                 }
             }
             Event::Text(t) | Event::Html(t) | Event::InlineHtml(t) => {
@@ -262,8 +341,41 @@ fn inline(ui: Ui, s: &str) -> String {
     }
     out
 }
+// Give only the unfinished line temporary closing markers. The original text
+// stays intact for the next delta and for literal unmatched markers at EOF.
+fn preview_inline(s: &str) -> String {
+    let mut text = s.trim_end().to_owned();
+    if !s.contains(['*', '_', '~', '`']) {
+        return text;
+    }
+    let mut open = Vec::new();
+    for span in loose_marks(s) {
+        let mark = &s[span.clone()];
+        if span.end == s.len() {
+            text.truncate(span.start);
+            break;
+        }
+        if mark.starts_with('`') {
+            open.push(mark);
+            break;
+        }
+        if open.last() == Some(&mark) {
+            open.pop();
+        } else if !s[span.end..].starts_with(char::is_whitespace) {
+            open.push(mark);
+        }
+    }
+    for mark in open.into_iter().rev() {
+        text += mark;
+    }
+    text
+}
+
 pub fn render(ui: Ui, reply: &str, columns: usize) -> String {
     layout(ui, reply, columns, |_, _| {})
+}
+pub fn preview(ui: Ui, reply: &str, columns: usize) -> String {
+    Blocks::default().paint(ui, reply, columns, true, |_, _| {})
 }
 // A list or quote can wrap before the terminal does. Mark continuation padding
 // separately so copied text never has to guess whether an indent was authored.
@@ -271,127 +383,274 @@ pub(crate) fn layout(
     ui: Ui,
     reply: &str,
     columns: usize,
-    mut continuation: impl FnMut(usize, usize),
+    continuation: impl FnMut(usize, usize),
 ) -> String {
-    let width = columns.saturating_sub(4).max(4);
-    let text = clean(reply).replace('\t', "    ");
-    let lines: Vec<_> = text.lines().collect();
-    let mut result = vec![];
-    let mut code = None;
-    let mut parser = None;
-    let mut paragraph_gap = false;
-    let mut i = 0;
-    while i < lines.len() {
-        let s = lines[i];
-        i += 1;
-        let trimmed = s.trim_start();
-        if let Some(marker) = code {
-            if closes(trimmed, marker) {
-                code = None;
-            } else {
-                result.push(highlight(ui, &mut parser, s));
-            }
-            continue;
-        }
-        // Only materialize a paragraph gap when another block follows it.
-        if trimmed.is_empty() {
-            paragraph_gap = !result.is_empty();
-            continue;
-        }
-        if paragraph_gap {
-            result.push(String::new());
-            paragraph_gap = false;
-        }
-        if let Some((marker, info)) = fence(trimmed) {
-            let lang = info.split_whitespace().next().unwrap_or_default();
-            code = Some(marker);
-            parser = highlighter(ui, lang);
-            continue;
-        }
-        if s.contains('|') && i < lines.len() {
-            let header = cells(s);
-            let n = header.len();
-            if n * 5 < width && delimiter(lines[i], n) {
-                i += 1;
-                let align = cells(lines[i - 1]);
-                let mut rows = vec![header];
-                while i < lines.len() && lines[i].contains('|') {
-                    let row = cells(lines[i]);
-                    if row.len() != n {
-                        break;
-                    }
-                    rows.push(row);
-                    i += 1;
+    Blocks::default().paint(ui, reply, columns, false, continuation)
+}
+
+#[derive(Default)]
+struct Blocks {
+    started: bool,
+    gap: bool,
+    code: Option<String>,
+    syntax: Option<HighlightLines<'static>>,
+}
+impl Blocks {
+    fn paint(
+        &mut self,
+        ui: Ui,
+        reply: &str,
+        columns: usize,
+        preview: bool,
+        mut continuation: impl FnMut(usize, usize),
+    ) -> String {
+        let width = columns.saturating_sub(4).max(4);
+        let text = clean(reply).replace('\t', "    ");
+        let lines: Vec<_> = text.lines().collect();
+        let mut result = vec![];
+        let partial = preview && !text.ends_with('\n');
+        let mut i = 0;
+        while i < lines.len() {
+            let s = lines[i];
+            i += 1;
+            let trimmed = s.trim_start();
+            if let Some(marker) = &self.code {
+                if closes(trimmed, marker) {
+                    self.code = None;
+                } else if !(partial
+                    && i == lines.len()
+                    && !trimmed.is_empty()
+                    && marker.starts_with(trimmed))
+                {
+                    result.push(highlight(ui, &mut self.syntax, s));
                 }
-                result.extend(table(ui, &rows, &align, width));
                 continue;
             }
-        }
-        if trimmed.len() >= 3
-            && ['-', '*', '_']
-                .iter()
-                .any(|&c| trimmed.chars().all(|ch| ch == c))
-        {
-            result.push(ui.paint(Rule, &"─".repeat(width)));
-            continue;
-        }
-        let indent = &s[..s.len() - trimmed.len()];
-        let mut lead = indent.to_string();
-        let mut body = trimmed;
-        while let Some(quote) = body.strip_prefix('>') {
-            lead += "▌ ";
-            body = quote.trim_start();
-        }
-        if ["- ", "* ", "+ "].iter().any(|p| body.starts_with(p)) {
-            body = &body[2..];
-            if let Some(rest) = body.strip_prefix("[ ] ") {
-                lead += "☐ ";
-                body = rest;
-            } else if let Some(rest) = body
-                .strip_prefix("[x] ")
-                .or_else(|| body.strip_prefix("[X] "))
-            {
-                lead += "☑ ";
-                body = rest;
-            } else {
-                lead += "• ";
+            // Only materialize a paragraph gap when another block follows it.
+            if trimmed.is_empty() {
+                self.gap = self.started || !result.is_empty();
+                continue;
             }
-        } else if let Some((num, tail)) = body.split_once(". ")
-            && !num.is_empty()
-            && num.bytes().all(|b| b.is_ascii_digit())
-        {
-            lead += &format!("{num}. ");
-            body = tail;
-        }
-        let rendered = inline(ui, body);
-        let body = rendered.as_str();
-        if lead.is_empty()
-            || lead.width() + clean(body).width() <= width
-            || lead.width() >= width - 2
-        {
-            result.push(ui.paint(Dim, &lead) + body);
-        } else {
-            for (num, line) in crate::tui::wrap(body, width - lead.width())
-                .into_iter()
-                .enumerate()
+            if self.gap {
+                result.push(String::new());
+                self.gap = false;
+            }
+            if let Some((marker, info)) = fence(trimmed) {
+                let lang = info.split_whitespace().next().unwrap_or_default();
+                self.code = Some(marker.to_owned());
+                self.syntax = highlighter(ui, lang);
+                continue;
+            }
+            if s.contains('|') && i < lines.len() {
+                let header = cells(s);
+                let n = header.len();
+                if n * 5 < width && delimiter(lines[i], n) {
+                    i += 1;
+                    let align = cells(lines[i - 1]);
+                    let mut rows = vec![header];
+                    while i < lines.len() && lines[i].contains('|') {
+                        let mut row = cells(lines[i]);
+                        if row.len() > n || fence(lines[i].trim_start()).is_some() {
+                            break;
+                        }
+                        if partial
+                            && i + 1 == lines.len()
+                            && let Some(cell) = row.last_mut()
+                        {
+                            *cell = preview_inline(cell);
+                        }
+                        row.resize(n, String::new());
+                        rows.push(row);
+                        i += 1;
+                    }
+                    result.extend(table(ui, &rows, &align, width));
+                    continue;
+                }
+            }
+            if let Some(marker @ ('-' | '*' | '_')) = trimmed.chars().next()
+                && trimmed.chars().all(|ch| ch == marker || ch == ' ')
+                && trimmed.matches(marker).count() >= 3
             {
-                let prefix = if num == 0 {
-                    ui.paint(Dim, &lead)
+                result.push(ui.paint(Rule, &"─".repeat(width)));
+                continue;
+            }
+            let indent = &s[..s.len() - trimmed.len()];
+            let mut lead = indent.to_string();
+            let mut body = trimmed;
+            while let Some(quote) = body.strip_prefix('>') {
+                lead += "▌ ";
+                body = quote.trim_start();
+            }
+            if ["- ", "* ", "+ "].iter().any(|p| body.starts_with(p)) {
+                body = &body[2..];
+                if let Some(rest) = body.strip_prefix("[ ] ") {
+                    lead += "☐ ";
+                    body = rest;
+                } else if let Some(rest) = body
+                    .strip_prefix("[x] ")
+                    .or_else(|| body.strip_prefix("[X] "))
+                {
+                    lead += "☑ ";
+                    body = rest;
                 } else {
-                    continuation(result.len(), 4 + lead.width());
-                    " ".repeat(lead.width())
-                };
-                result.push(prefix + &line);
+                    lead += "• ";
+                }
+            } else if let Some((prefix, tail)) = body.split_once(' ')
+                && let Some(num) = prefix.strip_suffix(['.', ')'])
+                && !num.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit())
+            {
+                lead += prefix;
+                lead.push(' ');
+                body = tail;
+            }
+            let rendered = if partial && i == lines.len() {
+                inline(ui, &preview_inline(body))
+            } else {
+                inline(ui, body)
+            };
+            let body = rendered.as_str();
+            if lead.is_empty()
+                || lead.width() + clean(body).width() <= width
+                || lead.width() >= width - 2
+            {
+                result.push(ui.paint(Dim, &lead) + body);
+            } else {
+                for (num, line) in crate::tui::wrap(body, width - lead.width())
+                    .into_iter()
+                    .enumerate()
+                {
+                    let prefix = if num == 0 {
+                        ui.paint(Dim, &lead)
+                    } else {
+                        continuation(result.len(), 4 + lead.width());
+                        " ".repeat(lead.width())
+                    };
+                    result.push(prefix + &line);
+                }
             }
         }
+        let first = !self.started;
+        self.started |= !result.is_empty();
+        result
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| {
+                ui.paint(
+                    Rule,
+                    if first && i == 0 {
+                        " ├─ "
+                    } else {
+                        " │  "
+                    },
+                ) + &s
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
-    result
-        .into_iter()
-        .enumerate()
-        .map(|(i, s)| ui.paint(Rule, if i == 0 { " ├─ " } else { " │  " }) + &s)
-        .collect::<Vec<_>>()
-        .join("\n")
 }
+// Keep only the unfinished line or table mutable. Committed rows belong to
+// terminal scrollback and must never be repainted by a later delta.
+#[derive(Default)]
+pub(crate) struct Stream {
+    filter: crate::style::Filter,
+    blocks: Blocks,
+    pending: String,
+    draft: String,
+}
+impl Stream {
+    pub fn push(&mut self, ui: Ui, delta: &str, finish: bool) -> String {
+        let safe = self.filter.feed(delta);
+        if !ui.live {
+            return safe;
+        }
+        self.pending += &safe;
+        let (width, height) = crate::style::size();
+        let width = width.max(5);
+        let mut end = self.pending.len();
+        if !finish {
+            end = self.pending.rfind('\n').map_or(0, |n| n + 1);
+            // A single delta can close a code fence and start a table.
+            let mut code = self.blocks.code.as_deref();
+            let mut stable = 0;
+            let mut offset = 0;
+            for line in self.pending[..end].split_inclusive('\n') {
+                offset += line.len();
+                let trimmed = line.trim();
+                if let Some(marker) = code {
+                    if closes(trimmed, marker) {
+                        code = None;
+                    }
+                } else if let Some((marker, _)) = fence(trimmed) {
+                    code = Some(marker);
+                } else if line.contains('|') {
+                    continue;
+                }
+                stable = offset;
+            }
+            end = stable;
+        }
+        let mut out = String::new();
+        if end > 0 {
+            let committed = self
+                .blocks
+                .paint(ui, &self.pending[..end], width, false, |_, _| {});
+            self.pending.drain(..end);
+            if !committed.is_empty() {
+                out += &self.repaint(&committed);
+                if !finish {
+                    out.push('\n');
+                }
+                self.draft.clear();
+            }
+        }
+        if finish || self.pending.is_empty() {
+            out += &self.repaint("");
+            self.draft.clear();
+            return out;
+        }
+        // Do not advance the syntax highlighter until the line is complete.
+        let mut draft = Blocks {
+            started: self.blocks.started,
+            gap: self.blocks.gap,
+            code: self.blocks.code.clone(),
+            ..Default::default()
+        };
+        let display = draft.paint(ui, &self.pending, width, true, |_, _| {});
+        // Only address rows that still fit on screen. Flush the full block once
+        // it is stable, even for tables taller than the terminal.
+        let rows = display
+            .lines()
+            .flat_map(|line| chunks(line, width))
+            .take(height.max(1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        out += &self.repaint(&rows);
+        self.draft = rows;
+        out
+    }
+    fn repaint(&self, text: &str) -> String {
+        if let Some(rest) = text.strip_prefix(&self.draft) {
+            return rest.to_owned();
+        }
+        let mut before = self.draft.as_str();
+        let mut after = text;
+        while let (Some((a, old)), Some((b, new))) =
+            (before.split_once('\n'), after.split_once('\n'))
+        {
+            if a != b {
+                break;
+            }
+            before = old;
+            after = new;
+        }
+        let mut out = "\r\x1b[2K\x1b[A".repeat(before.matches('\n').count());
+        out += "\r\x1b[2K";
+        out += after;
+        out
+    }
+}
+
 pub fn blocks(s: &str) -> Vec<(&str, String)> {
     let mut language = "";
     let mut marker = "";
@@ -417,6 +676,93 @@ pub fn blocks(s: &str) -> Vec<(&str, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn split_stream_finishes_like_a_single_render() {
+        let mut ui = Ui::new(crate::style::Theme::Dark);
+        ui.live = true;
+        let source = "## 进度\n\n> - [x] **检查** *ok* ~~old~~ `v`\n\n```rs\nfn f() {}\n```\n| name | value |\n| :- | -: |\n| 一 | 2 |\n\n[link](https://example.org)";
+        let expected = render(ui, source, crate::style::size().0.max(5));
+        for (i, _) in source.char_indices() {
+            let mut stream = Stream::default();
+            let mut raw = stream.push(ui, &source[..i], false);
+            let split = source.find("| :-").unwrap().max(i);
+            raw += &stream.push(ui, &source[i..split], false);
+            raw += &stream.push(ui, &source[split..], false);
+            raw += &stream.push(ui, "", true);
+            let mut rows = vec![String::new()];
+            for (index, update) in raw.split("\r\x1b[2K").enumerate() {
+                if index > 0 {
+                    rows.last_mut().unwrap().clear();
+                }
+                if update == "\x1b[A" {
+                    rows.pop();
+                    continue;
+                }
+                let mut lines = update.split('\n');
+                *rows.last_mut().unwrap() += lines.next().unwrap();
+                rows.extend(lines.map(str::to_owned));
+            }
+            let visible = rows.join("\n");
+            assert_eq!(visible, expected, "split at {i}");
+        }
+    }
+
+    #[test]
+    fn open_styles_only_affect_live_text() {
+        let mut ui = Ui::new(crate::style::Theme::Dark);
+        ui.live = true;
+        for (input, style, body) in [
+            ("**重点", "1", "重点"),
+            ("**重点*", "1", "重点"),
+            ("***重点***", "3;1", "重点"),
+            ("*斜体", "3", "斜体"),
+            ("~~删除", "9", "删除"),
+            ("**重点：**说明", "1", "重点："),
+        ] {
+            let live = preview(ui, input, 80);
+            assert!(
+                live.contains(&format!("\x1b[{style}m{body}\x1b[0m")),
+                "{live:?}"
+            );
+        }
+        assert!(preview(ui, "看 `a*b", 80).contains(&ui.paint(Code, "a*b")));
+        for input in [
+            "a_b_c",
+            "`*a*`",
+            "\\*literal",
+            "```txt\n**text",
+            "**a *b***",
+            "`a` 和 `b`",
+        ] {
+            assert_eq!(preview(ui, input, 80), render(ui, input, 80), "{input}");
+        }
+        assert!(clean(&render(ui, "**unfinished", 80)).ends_with("**unfinished"));
+    }
+
+    #[test]
+    fn partial_rows_and_compact_tables_keep_their_columns() {
+        let ui = Ui::new(Default::default());
+        let source = "| 名称 | 值 |\n| :- | -: |\n| 甲 | `a|b` |\n| 乙 |\n| 丙";
+        let text = clean(&render(ui, source, 40));
+        assert!(text.contains('┌') && text.contains('┘'), "{text}");
+        for row in ["甲", "乙", "丙"] {
+            let line = text.lines().find(|s| s.contains(row)).unwrap();
+            assert_eq!(line.width(), text.lines().next().unwrap().width(), "{text}");
+        }
+        assert!(text.contains("a|b"));
+    }
+
+    #[test]
+    fn ordered_lists_and_spaced_rules_keep_their_markers() {
+        let ui = Ui::new(Default::default());
+        let display = clean(&render(ui, "1) **第一步**\n   - [x] 通过\n\n* * *", 40));
+        assert!(display.contains("1) 第一步"), "{display}");
+        assert!(
+            display.contains("☑ 通过") && display.contains("────"),
+            "{display}"
+        );
+    }
+
     #[test]
     fn long_fences_preserve_nested_fences() {
         assert_eq!(

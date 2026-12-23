@@ -403,7 +403,7 @@ async fn invalid_settings_fail_before_creating_a_session() {
 }
 
 #[tokio::test]
-async fn trust_gates_layered_context_templates_and_skills() {
+async fn trust_gates_instructions_and_templates_but_not_skills() {
     let tmp = tempdir().unwrap();
     let home = tmp.path();
     let repo = home.join("project");
@@ -429,7 +429,7 @@ async fn trust_gates_layered_context_templates_and_skills() {
     for (args, expected) in [
         (vec!["--yes", "/explain main"], "/explain main"),
         (vec!["--trust-project", "/explain main"], "explain main"),
-        (vec!["--trust-project", "use /tester now"], "read-on-demand"),
+        (vec!["use /tester now"], "read-on-demand"),
     ] {
         let (out, req) = run_with(&cwd, &args, vec![complete(vec![text("ok")])], |cmd| {
             cmd.env("HOME", home);
@@ -441,7 +441,8 @@ async fn trust_gates_layered_context_templates_and_skills() {
         assert!(!req[0]["instructions"].to_string().contains("always-global"));
         assert!(prompt.contains("always-global"));
         assert!(!prompt.contains("wrong-fallback") && !prompt.contains("read-on-demand"));
-        for note in ["repo-rule", "inner-rule", "run tests"] {
+        assert!(prompt.contains("run tests"));
+        for note in ["repo-rule", "inner-rule"] {
             assert_eq!(prompt.contains(note), args[0] == "--trust-project");
         }
         assert!(task.contains(expected));
@@ -957,7 +958,60 @@ async fn magpie_skill_links_are_scoped_to_user_skills_and_the_library() {
 }
 
 #[tokio::test]
-async fn skills_command_lists_only_trusted_metadata_without_model_requests() {
+async fn project_skills_follow_the_path_to_the_working_directory_by_default() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    let repo = dir.join("project");
+    let cwd = repo.join("app/src");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+    for (base, name, label) in [
+        (".novi", "demo", "global"),
+        ("project", "root-skill", "root"),
+        ("project/.github", "github-skill", "github"),
+        ("project/.cursor", "cursor-skill", "cursor"),
+        ("project/.claude", "claude-skill", "claude"),
+        ("project/.codex", "codex-skill", "codex"),
+        ("project/.novi", "demo", "parent"),
+        ("project/app/.agents", "demo", "nearer"),
+        ("project/app/src/.agents", "local", "agents"),
+        ("project/app/src/.novi", "local", "novi"),
+        ("project/other", "unrelated", "sibling"),
+        (".", "unrelated", "above"),
+    ] {
+        let folder = dir.join(base).join("skills").join(name);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("SKILL.md"),
+            format!("---\ndescription: about-{label}\n---\nbody-{label}"),
+        )
+        .unwrap();
+    }
+    let (out, req) = run_with(
+        dir,
+        &["use /root-skill /claude-skill /codex-skill /github-skill /cursor-skill /demo /local"],
+        vec![complete(vec![text("ok")])],
+        |cmd| {
+            cmd.current_dir(&cwd);
+        },
+    )
+    .await;
+    assert!(out.status.success(), "{out:?}");
+    let message = req[0]["input"][0]["content"][0]["text"].as_str().unwrap();
+    let (context, task) = message.split_once("</context>\n\n").unwrap();
+    for label in [
+        "root", "claude", "codex", "github", "cursor", "nearer", "novi",
+    ] {
+        assert!(context.contains(&format!("about-{label}")), "{context}");
+        assert!(task.contains(&format!("body-{label}")), "{task}");
+    }
+    for label in ["global", "parent", "agents", "sibling", "above"] {
+        assert!(!message.contains(&format!("about-{label}")), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn skills_command_respects_project_skills_without_model_requests() {
     let home = tempdir().unwrap();
     let dir = home.path();
     let repo = dir.join("project");
@@ -970,10 +1024,17 @@ async fn skills_command_lists_only_trusted_metadata_without_model_requests() {
         )
         .unwrap();
     }
-    for (args, trusted) in [
-        (vec!["skills"], false),
-        (vec!["--trust-project", "skills"], true),
+    for (args, config, enabled) in [
+        (vec!["skills"], json!({}), true),
+        (vec!["skills"], json!({"project_skills": true}), true),
+        (vec!["skills"], json!({"project_skills": false}), false),
+        (
+            vec!["--trust-project", "skills"],
+            json!({"project_skills": false}),
+            false,
+        ),
     ] {
+        fs::write(dir.join(".novi/config.json"), config.to_string()).unwrap();
         let (out, _) = run_with(dir, &args, vec![], |cmd| {
             cmd.current_dir(&repo);
         })
@@ -985,7 +1046,8 @@ async fn skills_command_lists_only_trusted_metadata_without_model_requests() {
                 && stdout.contains("SKILL.md")
                 && !stdout.contains("private body")
         );
-        assert_eq!(stdout.contains("local-skill"), trusted);
+        assert_eq!(stdout.contains("local-skill"), enabled);
+        assert!(!stdout.contains("--trust-project"));
     }
     assert!(!dir.join(".novi/sessions").exists());
 }

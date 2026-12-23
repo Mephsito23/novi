@@ -23,12 +23,24 @@ pub enum SkillMode {
     Inline,
     Reference,
 }
+// Later entries win within a directory. A nearer directory wins over its parents.
+const PROJECT_SKILLS: &[&str] = &[
+    "skills",
+    ".github/skills",
+    ".cursor/skills",
+    ".codex/skills",
+    ".claude/skills",
+    ".agents/skills",
+    ".novi/skills",
+];
+
 #[derive(Default, Clone)]
 pub struct Project {
     pub root: PathBuf,
     pub trusted: bool,
     pub commands: BTreeMap<String, Command>,
-    bases: Vec<PathBuf>,
+    skill_dirs: Vec<PathBuf>,
+    command_dirs: Vec<PathBuf>,
     instructions: Vec<(PathBuf, &'static str)>,
     skill_mode: SkillMode,
     servers: Vec<String>,
@@ -99,29 +111,32 @@ impl Project {
         let home = crate::platform::home()?.canonicalize()?.join(".novi");
         let git = cwd.ancestors().find(|p| p.join(".git").exists());
         let root = git.unwrap_or(&cwd);
-        let trusted = trust || crate::config::trusted(root)?;
+        let (trusted, project_skills) = crate::config::project_settings(root)?;
         let mut project = Self {
             root: root.into(),
-            trusted,
-            instructions: vec![(home.clone(), "user")],
+            trusted: trust || trusted,
+            skill_dirs: vec![home.join("skills")],
+            command_dirs: vec![home.join("commands")],
+            instructions: vec![(home, "user")],
             ..Default::default()
         };
-        let mut bases = vec![home];
-        if trusted {
-            let mut dirs: Vec<_> = cwd
-                .ancestors()
-                .take_while(|p| p.starts_with(root))
-                .collect();
-            dirs.reverse();
-            for dir in dirs {
+        let dirs: Vec<_> = cwd
+            .ancestors()
+            .take_while(|p| p.starts_with(root))
+            .collect();
+        for dir in dirs.into_iter().rev() {
+            if project_skills {
+                project
+                    .skill_dirs
+                    .extend(PROJECT_SKILLS.iter().map(|suffix| dir.join(suffix)));
+            }
+            if project.trusted {
                 project.instructions.push((dir.to_owned(), "project"));
                 if dir == root || dir == cwd {
-                    bases.push(dir.join(".agents"));
-                    bases.push(dir.join(".novi"));
+                    project.command_dirs.push(dir.join(".novi/commands"));
                 }
             }
         }
-        project.bases = bases;
         project.refresh()?;
         Ok(project)
     }
@@ -129,13 +144,11 @@ impl Project {
     // cannot extend the trust boundary of an already open session.
     pub fn refresh(&mut self) -> Result<()> {
         let mut found = BTreeMap::new();
-        for base in &self.bases {
-            self.scan(&mut found, &base.join("skills"), true)?;
+        for dir in &self.skill_dirs {
+            self.scan(&mut found, dir, true)?;
         }
-        for base in &self.bases {
-            if !base.ends_with(".agents") {
-                self.scan(&mut found, &base.join("commands"), false)?;
-            }
+        for dir in &self.command_dirs {
+            self.scan(&mut found, dir, false)?;
         }
         let (mode, servers) = crate::config::project_extensions()?;
         self.skill_mode = mode;
@@ -210,12 +223,9 @@ impl Project {
         }
         if lines.is_empty() {
             lines += "No skills. Looked for SKILL.md in:\n";
-            for base in &self.bases {
-                lines += &format!("  {}\n", single(&base.join("skills").to_string_lossy()));
+            for dir in &self.skill_dirs {
+                lines += &format!("  {}\n", single(&dir.to_string_lossy()));
             }
-        }
-        if !self.trusted {
-            lines += "Project skills excluded (untrusted directory).\n";
         }
         lines
     }
@@ -266,7 +276,7 @@ impl Project {
             let path = if !skill {
                 p.clone()
             } else if p.is_symlink() {
-                if dir.parent() != self.bases.first().map(PathBuf::as_path) {
+                if dir != self.skill_dirs[0] {
                     continue;
                 }
                 let Some(folder) = magpie_skill(&p) else {

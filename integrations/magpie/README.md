@@ -31,7 +31,7 @@ novi mcp list
 
 `agents` 命令设置完整分配列表。如果还要保留其他 Agent，请一起列出，例如 `novi,claude`。仅查看分配状态用 `magpie library`。
 
-- **技能**：分发到 `~/.novi/skills/`。支持副本和指向 `~/.config/magpie/library/skills/` 下同名目录的链接（设置了绝对路径 `XDG_CONFIG_HOME` 时以它替代 `~/.config`）。便携版或技能源在其他位置时，可用 `magpie library skill how copy novi` 切换为副本。项目技能不会因此获得信任。
+- **技能**：分发到 `~/.novi/skills/`。支持副本和指向 `~/.config/magpie/library/skills/` 下同名目录的链接（设置了绝对路径 `XDG_CONFIG_HOME` 时以它替代 `~/.config`）。便携版或技能源在其他位置时，可用 `magpie library skill how copy novi` 切换为副本。[项目技能](../../README.zh-CN.md#使用项目技能)默认开启，独立于 Magpie 分发的全局技能。
 - **MCP**：使用 Cursor 格式的 `~/.novi/config.json` → `mcpServers`。支持 stdio 和 Streamable HTTP。开启 Magpie 的 MCP 路由时，共享服务在 novi 中合并显示为 `magpie`。原有 `mcp_servers` 仍由 novi 管理，不会自动导入 Magpie。两边不要用相同的服务名。连接和变量规则见 [MCP 服务](../../README.md#mcp-服务)。
 - `novi skills` 和 `novi mcp list` 只列本地信息。变更后新开会话，让模型在首条消息中看到更新后的目录。
 

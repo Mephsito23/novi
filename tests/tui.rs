@@ -242,6 +242,53 @@ async fn interrupt_restores_terminal_and_plain_mode_never_paints() {
 }
 
 #[tokio::test]
+async fn print_terminal_formats_split_markdown_and_preserves_the_transcript() {
+    let home = tempdir().unwrap();
+    let p = pty();
+    let reader = interact(p.master, &[]);
+    let chunks = [
+        "## 状态\n> - [x] **完",
+        "成** ~~旧版~~\n| 项目 | 数量 |\n| :- | -: |\n| 测试 | 1 |",
+        "\n\n```rs\nfn main() {}\n```\n[说明](https://example.org)",
+    ];
+    let answer = chunks.concat();
+    let mut stream = String::new();
+    for delta in chunks {
+        let event = serde_json::json!({"type":"response.output_text.delta", "delta":delta});
+        stream += &format!("data: {event}\n\n");
+    }
+    let done =
+        serde_json::json!({"type":"response.completed", "response":complete(vec![text(&answer)])});
+    stream += &format!("data: {done}\n\n");
+    let (out, _) = run_with(home.path(), &["-p", "go"], vec![stream.into()], |cmd| {
+        cmd.env("TERM", "xterm-256color")
+            .stdin(p.slave.try_clone().unwrap())
+            .stdout(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let display = reader.join().unwrap();
+    assert!(out.status.success(), "{display:?}");
+    for fragment in [
+        "▌ ☑ ",
+        "\x1b[1m完\x1b[0m",
+        "\x1b[9m旧版",
+        "┌",
+        "┘",
+        "\x1b[38;2;",
+        "\x1b]8;;https://example.org",
+    ] {
+        assert!(
+            display.contains(fragment),
+            "missing {fragment:?} in {display:?}"
+        );
+    }
+    assert_eq!(display.matches("状态").count(), 1);
+    let transcript = fs::read_to_string(transcript_path(home.path())).unwrap();
+    assert!(transcript.contains("**完成** ~~旧版~~") && !transcript.contains("\\u001b"));
+}
+
+#[tokio::test]
 async fn piped_stream_and_json_keep_original_markdown_and_usage() {
     let home = tempdir().unwrap();
     let answer = "## Title\n**bold** `code`";
@@ -1141,7 +1188,8 @@ async fn tool_batches_expand_and_collapse_together() {
             && log.contains("\x1b[38;2;156;156;161mbroken\x1b[0m")
             && log
                 .contains("\x1b[38;2;85;85;92m │    \x1b[0m\x1b[38;2;156;156;161m续行内容\x1b[0m")
-            && log.contains("\x1b[38;2;255;107;107m[exit 3,"),
+            && log.contains("\x1b[38;2;156;156;161m[exit 3,")
+            && !log.contains("\x1b[38;2;255;107;107m[exit 3,"),
         "{log}"
     );
 }
@@ -1676,7 +1724,7 @@ async fn vim_visual_and_double_escape_handle_multiline_drafts() {
 }
 
 #[tokio::test]
-async fn streamed_rows_stay_pinned_until_scrolling_to_the_bottom_or_pressing_end() {
+async fn streamed_rows_stay_pinned_until_end_scroll_or_click_on_newer_lines() {
     use serde_json::json;
     use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
     let home = tempdir().unwrap();
@@ -1709,6 +1757,8 @@ async fn streamed_rows_stay_pinned_until_scrolling_to_the_bottom_or_pressing_end
             ("~120 tokens", "\x1b[F"),
             ("line-59", "\x1b[<64;8;6M"),
             ("3 newer lines", "\x1b[<65;8;6M"),
+            ("line-59", "\x1b[<64;8;6M"),
+            ("3 newer lines", "click-latest"),
             ("line-59", ""),
             ("line-64", "\x1b[5~"),
             ("16 newer lines", ""),
@@ -1727,7 +1777,20 @@ async fn streamed_rows_stay_pinned_until_scrolling_to_the_bottom_or_pressing_end
             if keys.is_empty() {
                 tx.send(()).unwrap();
             }
-            terminal.write_all(keys.as_bytes()).unwrap();
+            if keys == "click-latest" {
+                let frame = String::from_utf8_lossy(&log);
+                let before = frame.rsplit_once("3 newer lines").unwrap().0;
+                let row = before
+                    .rsplit_once(";1H")
+                    .unwrap()
+                    .0
+                    .rsplit_once("\x1b[")
+                    .unwrap()
+                    .1;
+                write!(terminal, "\x1b[<0;9;{row}M\x1b[<0;9;{row}m").unwrap();
+            } else {
+                terminal.write_all(keys.as_bytes()).unwrap();
+            }
         }
         let _ = terminal.read_to_end(&mut log);
         String::from_utf8(log).unwrap()
@@ -1800,7 +1863,9 @@ async fn streaming_table_and_syntax_are_visible_before_completion() {
         &[
             ("Ask novi anything", "go\r"),
             ("┌", ""),
-            ("\x1b[38;2;", "\x1b"),
+            ("\x1b[38;2;", ""),
+            ("▌ ☑ ", ""),
+            ("\x1b[1m正在输出\x1b[0m", "\x1b"),
             ("Interrupted", "\x04"),
         ],
     );
@@ -1825,7 +1890,7 @@ async fn streaming_table_and_syntax_are_visible_before_completion() {
         .unwrap();
     common::read_request(&mut socket, None).await;
     let body = format!(
-        "{}预览续行。\n| A | B |\n| --- | --- |\n| 一 | 二 |\n\n```rust\nfn f() {{\n    /* test\n       comment */\n}}",
+        "{}预览续行。\n| A | B |\n| :- | -: |\n| 一 | 二 |\n\n```rust\nfn f() {{\n    /* test\n       comment */\n}}\n```\n> - [x] **正在输出",
         "文".repeat(37)
     );
     let delta = serde_json::json!({"type":"response.output_text.delta","delta":body});
@@ -3256,6 +3321,18 @@ async fn commands_and_skills_refresh_without_restarting_or_granting_project_trus
     let root = home.path().join("work");
     fs::create_dir_all(root.join(".novi/commands")).unwrap();
     fs::write(root.join(".novi/commands/newcmd.md"), "untrusted-template").unwrap();
+    fs::create_dir(home.path().join(".novi")).unwrap();
+    fs::write(
+        home.path().join(".novi/config.json"),
+        r#"{"project_skills":false}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(root.join(".claude/skills/newskill")).unwrap();
+    fs::write(
+        root.join(".claude/skills/newskill/SKILL.md"),
+        "---\ndescription: hidden-project-skill\n---\nuntrusted-body",
+    )
+    .unwrap();
     fs::write(
         root.join("add"),
         r#"mkdir -p "$HOME/.novi/commands" "$HOME/.novi/skills/newskill"
@@ -3301,6 +3378,10 @@ echo 'fresh-skill' > "$HOME/.novi/skills/newskill/SKILL.md"
             && req[1]["input"][0].to_string().contains("/newskill:")
     );
     assert!(!req[1].to_string().contains("untrusted-template"));
+    assert!(!log.contains("--trust-project"), "{log}");
+    assert!(!log.contains("hidden-project-skill"));
+    assert!(!req[1].to_string().contains("hidden-project-skill"));
+    assert!(!req[1].to_string().contains("untrusted-body"));
 }
 
 #[tokio::test]
@@ -3718,7 +3799,7 @@ async fn screen_drag_copies_offscreen_rows_without_editor_or_scroll_hint() {
             (
                 "Ask novi anything",
                 concat!(
-                    "draft-only\x1b[<0;16;12M",
+                    "draft-only\x1b[<0;30;19M",
                     "\x1b[<32;1;1M\x1b[<32;1;1M\x1b[<32;1;1M\x1b[<32;1;1M\x1b[<32;1;1M\x1b[<32;1;1M\x1b[<32;1;1M\x1b[<32;1;1M\x1b[<32;1;1M\x1b[<32;1;1M\x1b[<32;1;1M\x1b[<32;1;1M\x1b[<0;1;1m"
                 ),
             ),
@@ -3751,7 +3832,11 @@ async fn screen_drag_copies_offscreen_rows_without_editor_or_scroll_hint() {
         .unwrap();
     let copy = String::from_utf8(STANDARD.decode(data).unwrap()).unwrap();
     assert!(
-        copy.lines().count() >= 23 && !copy.contains("newer lines") && !copy.contains("draft-only"),
+        copy.lines().count() >= 23
+            && copy.contains("line-69\n✓ Done in")
+            && !copy.contains(['│', '├', '╰', '─'])
+            && !copy.contains("newer lines")
+            && !copy.contains("draft-only"),
         "{copy}"
     );
 }
