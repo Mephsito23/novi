@@ -76,6 +76,7 @@ async fn summary_is_isolated_and_keeps_the_original_history_and_call_ids() {
         .unwrap();
     assert_eq!(read(&archive.path())["items"][0], items[0]);
     let journal = fs::read_to_string(path.with_file_name("history.jsonl")).unwrap();
+    assert!(journal.contains("Context compacted"));
     assert!(journal.contains("earlier answer") && !journal.contains("hidden summary"));
     let (out, _) = run(
         dir,
@@ -171,6 +172,10 @@ async fn failed_summaries_fall_back_without_running_summary_tools() {
         assert!(req[1]["tools"][0]["name"] == "bash");
         assert!(!home.path().join("marker").exists());
         assert_eq!(read(&transcript_path(home.path()))["items"][0], old()[0]);
+        let events =
+            fs::read_to_string(transcript_path(home.path()).with_file_name("history.jsonl"))
+                .unwrap();
+        assert!(events.contains("compaction_failed") && !events.contains("Context compacted"));
     }
 }
 
@@ -229,6 +234,8 @@ async fn rejected_compacted_input_leaves_the_original_and_stops() {
         let saved = read(&path);
         assert_eq!(saved["items"][0], old()[0]);
         assert_eq!(saved["items"][2], user("continue"));
+        let events = fs::read_to_string(path.with_file_name("history.jsonl")).unwrap();
+        assert!(events.contains("compaction_failed") && !events.contains("Context compacted"));
         assert_eq!(read(&path.with_file_name("last_good.json")), saved);
     }
 }
@@ -357,4 +364,71 @@ async fn tool_progress_can_trigger_compaction_without_replaying_the_command() {
     assert_eq!(meta["input_tokens"], 1560);
     assert_eq!(meta["cost_usd"], 0.03);
     assert_eq!(meta["turns"], 2);
+}
+
+#[tokio::test]
+async fn json_compaction_reports_commit_or_failure_but_not_private_summary() {
+    for mode in ["accepted", "empty", "rejected"] {
+        let home = session(enabled(), old());
+        let summary = if mode == "empty" {
+            complete(vec![])
+        } else {
+            reply("private compaction summary")
+        };
+        let validation = if mode == "rejected" {
+            json!({"error":{"message":"bad transcript"}})
+        } else {
+            reply("ok")
+        };
+        let (out, _) = run(
+            home.path(),
+            &["-p", "--json", "--resume", "old", "continue"],
+            vec![summary, validation],
+        )
+        .await;
+        assert_eq!(out.status.success(), mode != "rejected", "{out:?}");
+        let raw = String::from_utf8(out.stdout).unwrap();
+        assert!(!raw.contains("private compaction summary"));
+        let rows: Vec<Value> = raw
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        let events: Vec<_> = rows
+            .iter()
+            .filter(|e| e["type"].as_str().unwrap().starts_with("compaction"))
+            .collect();
+        assert_eq!(
+            events.len(),
+            if mode == "rejected" { 3 } else { 2 },
+            "{raw}"
+        );
+        assert_eq!(events[0]["type"], "compaction_start");
+        if mode != "accepted" {
+            let failure = events.last().unwrap();
+            assert_eq!(failure["type"], "compaction_failed");
+            assert!(failure["error"].is_string());
+            assert_eq!(
+                failure["stage"],
+                if mode == "rejected" {
+                    "validation"
+                } else {
+                    "summary"
+                }
+            );
+        }
+        if mode != "empty" {
+            let pos = |name: &str| rows.iter().position(|e| e["type"] == name).unwrap();
+            assert!(
+                pos("compaction_start") < pos("compaction")
+                    && pos("compaction") < pos("model_call")
+            );
+            assert_eq!(events[1]["type"], "compaction");
+            assert_eq!(events[1]["tokens_before"], events[0]["tokens_before"]);
+            assert!(Path::new(events[1]["archive"].as_str().unwrap()).is_file());
+        }
+        assert_eq!(
+            rows.last().unwrap()["usage"]["model_calls"],
+            if mode == "rejected" { 1 } else { 2 }
+        );
+    }
 }

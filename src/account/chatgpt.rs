@@ -23,6 +23,8 @@ struct Account {
     client_id: String,
     host: String,
     subject: String,
+    #[serde(default)]
+    email: Option<String>,
     expires: i64,
     access: String,
     refresh: String,
@@ -60,38 +62,55 @@ fn challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 fn lock() -> Result<File> {
-    let file = File::open(crate::session::home()?)?;
+    let file = crate::platform::private_file()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(crate::session::home()?.join(".login.lock"))?;
     file.try_lock()
         .context("another sign-in or refresh is in progress")?;
     Ok(file)
 }
-fn load() -> Result<Option<Account>> {
-    #[cfg(target_os = "macos")]
-    match super::passwords::get_generic_password(super::SERVICE, "chatgpt") {
+pub fn key(profile: &str) -> Result<String> {
+    ensure!(
+        (1..=40).contains(&profile.len())
+            && profile
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+        "profile names take 1–40 letters, digits, - or _"
+    );
+    Ok(if profile == "default" {
+        "chatgpt".into()
+    } else {
+        format!("chatgpt/{profile}")
+    })
+}
+fn load(profile: &str) -> Result<Option<Account>> {
+    match super::entry(&key(profile)?)?.get_secret() {
         Ok(bytes) => Ok(Some(
             serde_json::from_slice(&bytes).context("invalid sign-in record")?,
         )),
-        Err(e) if e.code() == -25300 => Ok(None),
+        Err(keyring::Error::NoEntry) => Ok(None),
         Err(e) => Err(e.into()),
     }
-    #[cfg(not(target_os = "macos"))]
-    anyhow::bail!("ChatGPT login requires macOS Keychain")
 }
-fn save(acct: &Account) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        super::passwords::set_generic_password(
-            super::SERVICE,
-            "chatgpt",
-            &serde_json::to_vec(acct)?,
-        )?;
-        Ok(())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = acct;
-        anyhow::bail!("ChatGPT login requires macOS Keychain")
-    }
+fn activate(connection: &super::services::Connection) -> Result<()> {
+    let (_, mut names) = crate::config::profiles()?;
+    names.insert(connection.alias.clone());
+    crate::config::switch_service(
+        Some(connection),
+        None,
+        &[("chatgpt_profiles", serde_json::to_value(names)?)],
+    )
+}
+pub fn identity(profile: &str) -> Result<String> {
+    let acct = load(profile)?.context("missing ChatGPT login")?;
+    let name = acct.email.as_deref().unwrap_or(&acct.subject);
+    Ok(format!(
+        "{} · ChatGPT plan · usage counts toward your plan",
+        crate::style::single(name)
+    ))
 }
 async fn exchange(fields: &[(&str, &str)]) -> Result<Grant> {
     let mut form = Url::parse(RESOURCE)?;
@@ -133,16 +152,17 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 impl Account {
-    fn apply(&mut self, grant: Grant) -> Result<()> {
+    fn apply(&mut self, profile: &str, grant: Grant) -> Result<()> {
         self.access = grant.access_token;
         self.refresh = grant.refresh_token;
         self.expires = now().saturating_add(grant.expires_in);
-        save(self)
+        super::entry(&key(profile)?)?.set_secret(&serde_json::to_vec(self)?)?;
+        Ok(())
     }
 }
-pub async fn token() -> Result<String> {
+pub async fn token(profile: &str) -> Result<String> {
     let _guard = lock()?;
-    let mut acct = load()?.context("use /login chatgpt")?;
+    let mut acct = load(profile)?.context("use /login chatgpt")?;
     if acct.expires <= now() + 300 {
         let grant = exchange(&[
             ("grant_type", "refresh_token"),
@@ -150,13 +170,13 @@ pub async fn token() -> Result<String> {
             ("refresh_token", &acct.refresh),
         ])
         .await?;
-        acct.apply(grant)?;
+        acct.apply(profile, grant)?;
     }
     Ok(acct.access)
 }
 // Only called for an ID token received directly from the TLS-authenticated
 // token endpoint (OIDC Core 3.1.3.7). Never trust claims from the redirect.
-fn subject(jwt: &str, client: &str, nonce: &str) -> Result<String> {
+fn subject(jwt: &str, client: &str, nonce: &str) -> Result<(String, Option<String>)> {
     let parts: Vec<_> = jwt.split('.').collect();
     ensure!(parts.len() == 3, "invalid ID token");
     let claims: serde_json::Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1])?)?;
@@ -172,11 +192,18 @@ fn subject(jwt: &str, client: &str, nonce: &str) -> Result<String> {
             && claims.get("azp").is_none_or(|a| a == client),
         "invalid ChatGPT identity claims"
     );
-    Ok(claims["sub"]
+    let email = claims["email"]
         .as_str()
-        .filter(|s| !s.is_empty())
-        .context("missing subject")?
-        .into())
+        .filter(|s| s.len() <= 254 && s.contains('@') && !s.chars().any(char::is_control))
+        .map(str::to_owned);
+    Ok((
+        claims["sub"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("missing subject")?
+            .into(),
+        email,
+    ))
 }
 async fn callback(listener: TcpListener, state: &str) -> Result<HashMap<String, String>> {
     loop {
@@ -212,17 +239,32 @@ async fn callback(listener: TcpListener, state: &str) -> Result<HashMap<String, 
         }
     }
 }
-async fn login() -> Result<()> {
+fn instructions(port: u16, ssh: bool) -> String {
+    if ssh {
+        format!(
+            "SSH · forward on the local machine: ssh -N -L {port}:127.0.0.1:{port} user@host · then open the link locally"
+        )
+    } else {
+        "Open this link if your browser did not open".into()
+    }
+}
+async fn login(connection: &super::services::Connection, options: &super::Login) -> Result<()> {
+    let profile = &connection.alias;
     let _guard = lock()?;
-    let existing = load()?;
+    let existing = load(profile)?;
+    ensure!(
+        !options.new_account || existing.is_none(),
+        "profile already exists · choose another name"
+    );
     let host = match &existing {
         Some(a) => a.host.clone(),
         None => host_id()?,
     };
     let client = existing.as_ref().map_or(DYNAMIC, |a| &a.client_id);
-    let listener = match TcpListener::bind(("127.0.0.1", 1455)).await {
+    let listener = match TcpListener::bind(("127.0.0.1", options.port.unwrap_or(1455))).await {
         Ok(l) => l,
-        Err(_) => TcpListener::bind(("127.0.0.1", 0)).await?,
+        Err(_) if options.port.is_none() => TcpListener::bind(("127.0.0.1", 0)).await?,
+        Err(e) => return Err(e).context("cannot bind requested ChatGPT callback port"),
     };
     let redirect = format!("http://{}/auth/callback", listener.local_addr()?);
     let (verifier, state, nonce) = (random()?, random()?, random()?);
@@ -246,16 +288,56 @@ async fn login() -> Result<()> {
         url.query_pairs_mut().append_pair("agent_name_hint", "novi");
     }
     tui::phase("Continue with ChatGPT in your browser");
-    let status = tokio::process::Command::new("/usr/bin/open")
-        .arg(url.as_str())
-        .env_clear()
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .status()
-        .await?;
-    ensure!(status.success(), "could not open browser");
+    let ssh = std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some();
+    tui::login_url(
+        url.to_string(),
+        &instructions(listener.local_addr()?.port(), ssh),
+    );
+    if options.copy_link && tui::copy(url.to_string()).is_err() {
+        tui::line!("  Clipboard unavailable · copy the displayed link manually");
+    }
+    if !ssh && !options.no_browser {
+        #[cfg(target_os = "macos")]
+        let mut open = tokio::process::Command::new("/usr/bin/open");
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let mut open = tokio::process::Command::new("/usr/bin/xdg-open");
+        #[cfg(windows)]
+        let mut open = {
+            let mut cmd = tokio::process::Command::new(
+                std::path::PathBuf::from(
+                    std::env::var_os("SystemRoot").context("missing SystemRoot")?,
+                )
+                .join("System32/rundll32.exe"),
+            );
+            cmd.arg("url.dll,FileProtocolHandler");
+            cmd
+        };
+        let _ = timeout(
+            Duration::from_secs(5),
+            open.arg(url.as_str())
+                .current_dir(crate::session::home()?)
+                .env_clear()
+                .envs(std::env::vars_os().filter(|(k, _)| {
+                    matches!(
+                        k.to_str(),
+                        Some(
+                            "HOME"
+                                | "DISPLAY"
+                                | "WAYLAND_DISPLAY"
+                                | "XDG_RUNTIME_DIR"
+                                | "DBUS_SESSION_BUS_ADDRESS"
+                                | "SystemRoot"
+                        )
+                    )
+                }))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await;
+    }
     let params = timeout(Duration::from_secs(600), callback(listener, &state))
         .await
         .context("sign-in timed out")??;
@@ -278,7 +360,7 @@ async fn login() -> Result<()> {
     ])
     .await?;
     ensure!(grant.scope.is_some(), "missing ChatGPT scopes");
-    let subject = subject(
+    let (subject, email) = subject(
         grant.id_token.as_deref().context("missing ID token")?,
         issued,
         &nonce,
@@ -291,44 +373,105 @@ async fn login() -> Result<()> {
         client_id: issued.into(),
         host,
         subject,
+        email,
         expires: 0,
         access: String::new(),
         refresh: String::new(),
     }
-    .apply(grant)?;
-    crate::config::save_preference("chatgpt", true.into())?;
-    tui::line!("  ChatGPT connected · direct OpenAI Responses only · use /new to reload");
+    .apply(profile, grant)?;
+    activate(connection)?;
+    tui::line!(
+        "  ChatGPT connected · {} · /usage for plan usage",
+        identity(profile)?
+    );
     Ok(())
 }
-pub async fn change(sign_in: bool) -> Result<()> {
+pub async fn change(sign_in: bool, requested: Option<&str>, options: &super::Login) -> Result<()> {
+    let (current, mut profiles) = crate::config::profiles()?;
+    let fresh;
+    let profile = if options.new_account && requested.is_none() {
+        fresh = tui::ask("ChatGPT profile", "A new local name for this account", "")
+            .await?
+            .context("cancelled")?;
+        fresh.as_str()
+    } else {
+        requested.or(current.as_deref()).unwrap_or("default")
+    };
+    ensure!(
+        !options.new_account || !profiles.contains(profile),
+        "profile already exists · choose another name"
+    );
+    let account = key(profile)?;
     if !sign_in {
+        ensure!(profiles.contains(profile), "unknown ChatGPT profile");
         ensure!(
-            tui::confirm("Delete the local ChatGPT sign-in from macOS Keychain? [y/N]".into())
-                .await?,
+            tui::confirm(format!(
+                "Delete ChatGPT profile {profile} from this computer's credential store? [y/N]"
+            ))
+            .await?,
             "cancelled"
         );
         let _guard = lock()?;
-        #[cfg(target_os = "macos")]
-        super::passwords::delete_generic_password(super::SERVICE, "chatgpt")?;
-        crate::config::save_preference("chatgpt", false.into())?;
-        tui::line!("  ChatGPT signed out locally");
+        match super::entry(&account)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => {}
+            Err(e) => return Err(e.into()),
+        }
+        profiles.remove(profile);
+        let changes = [("chatgpt_profiles", serde_json::to_value(profiles)?)];
+        crate::config::switch_service(None, Some(&format!("profile/chatgpt/{profile}")), &changes)?;
+        tui::line!("  ChatGPT profile {profile} signed out locally");
         return Ok(());
     }
-    ensure!(tui::confirm("Open ChatGPT in your browser and save sign-in tokens in macOS Keychain for direct OpenAI requests? [y/N]".into()).await?,"cancelled");
-    tui::work(true, Box::pin(login())).await
+    ensure!(
+        std::env::var_os("OPENAI_API_KEY").is_none(),
+        "unset OPENAI_API_KEY to use a ChatGPT plan"
+    );
+    let connection = super::services::Connection::chatgpt(profile)?;
+    if requested.is_some() && profiles.contains(profile) {
+        ensure!(
+            tui::confirm(format!(
+                "Use ChatGPT profile {profile} for new direct OpenAI sessions? [y/N]"
+            ))
+            .await?,
+            "cancelled"
+        );
+        let _guard = lock()?;
+        let who = identity(profile)?;
+        activate(&connection)?;
+        tui::line!("  ChatGPT profile {profile} selected · {who}");
+        return Ok(());
+    }
+    let copy = if options.copy_link {
+        " and copy the sign-in URL to the clipboard"
+    } else {
+        ""
+    };
+    ensure!(tui::confirm(format!("Start ChatGPT login for {profile}{copy}, store tokens in the system credential store and use the plan for new sessions? [y/N]")).await?,"cancelled");
+    tui::work(true, Box::pin(login(&connection, options))).await
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_key_and_remote_callback_are_scoped() {
+        assert_eq!(key("default").unwrap(), "chatgpt");
+        assert_eq!(key("work").unwrap(), "chatgpt/work");
+        assert!(key("../other").is_err());
+        assert!(instructions(1745, true).contains("1745:127.0.0.1:1745"));
+        assert!(!instructions(1745, false).contains("ssh"));
+    }
     #[test]
     fn pkce_and_claims() {
         assert_eq!(
             challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         );
-        let payload = serde_json::json!({"aud":"local","iss":ISSUER,"exp":now()+60,"nonce":"abc","sub":"fixture"});
+        let payload = serde_json::json!({"aud":"local","iss":ISSUER,"exp":now()+60,"nonce":"abc","sub":"fixture","email":"fixture@example.org"});
         let token = format!("e30.{}.test", URL_SAFE_NO_PAD.encode(payload.to_string()));
-        assert_eq!(subject(&token, "local", "abc").unwrap(), "fixture");
+        assert_eq!(
+            subject(&token, "local", "abc").unwrap(),
+            ("fixture".into(), Some("fixture@example.org".into()))
+        );
         assert!(subject(&token, "other", "abc").is_err());
         assert!(subject(&token, "local", "other").is_err());
     }

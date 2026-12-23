@@ -1,9 +1,6 @@
 //! Full-screen rendering after the reply is complete. During streaming the
 //! incremental renderer paints a temporary preview without waiting for tables.
-use crate::{
-    style::{Tone::*, Ui, clean},
-    ui::Markdown,
-};
+use crate::style::{Tone::*, Ui, clean};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -186,23 +183,104 @@ fn fence(s: &str) -> Option<(&str, &str)> {
 fn closes(line: &str, marker: &str) -> bool {
     fence(line).is_some_and(|(m, tail)| m.starts_with(marker) && tail.trim().is_empty())
 }
-fn links(s: &str) -> String {
-    let mut rest = s;
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+fn parser(s: &str) -> Parser<'_> {
+    Parser::new_ext(
+        s,
+        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS,
+    )
+}
+pub fn web_url(s: &str) -> bool {
+    s.len() <= 2048
+        && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+        && reqwest::Url::parse(s).is_ok_and(|u| {
+            matches!(u.scheme(), "http" | "https")
+                && u.has_host()
+                && u.username().is_empty()
+                && u.password().is_none()
+        })
+}
+pub fn html(text: &str) -> String {
     let mut out = String::new();
-    while let Some((prefix, after)) = rest.split_once('[') {
-        let Some((label, tail)) = after.split_once("](") else {
-            break;
-        };
-        let Some((url, tail)) = tail.split_once(')') else {
-            break;
-        };
-        out += prefix;
-        out += &format!("{label} ‹{url}›");
-        rest = tail;
+    let events = parser(text).map(|event| match event {
+        Event::Html(raw) | Event::InlineHtml(raw) => Event::Text(raw),
+        Event::Start(Tag::Link { ref dest_url, .. }) if !web_url(dest_url.as_ref()) => {
+            Event::Start(Tag::Link {
+                link_type: pulldown_cmark::LinkType::Inline,
+                dest_url: "".into(),
+                title: "".into(),
+                id: "".into(),
+            })
+        }
+        // Markdown images may expose the reader's network address. Only local snapshots are embedded.
+        Event::Start(Tag::Image { .. }) | Event::End(TagEnd::Image) => Event::Text("".into()),
+        other => other,
+    });
+    pulldown_cmark::html::push_html(&mut out, events);
+    out
+}
+fn inline(ui: Ui, s: &str) -> String {
+    let mut out = String::new();
+    let mut styles = Vec::new();
+    let mut link = None;
+    for event in parser(s) {
+        match event {
+            Event::Start(tag) => match tag {
+                Tag::Strong => styles.push("1"),
+                Tag::Emphasis => styles.push("3"),
+                Tag::Strikethrough => styles.push("9"),
+                Tag::Heading { .. } => styles.push(if ui.light() {
+                    "1;38;5;62"
+                } else {
+                    "1;38;5;141"
+                }),
+                Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
+                    let url = clean(&dest_url);
+                    if ui.live && web_url(&url) {
+                        out += &format!("\x1b]8;;{url}\x1b\\");
+                    }
+                    link = Some(url);
+                }
+                _ => {}
+            },
+            Event::End(
+                TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough | TagEnd::Heading(_),
+            ) => {
+                styles.pop();
+            }
+            Event::End(TagEnd::Link | TagEnd::Image) => {
+                if let Some(url) = link.take() {
+                    if ui.live && web_url(&url) {
+                        out += "\x1b]8;;\x1b\\";
+                    }
+                    out += &ui.paint(Dim, &format!(" ‹{url}›"));
+                }
+            }
+            Event::Text(t) | Event::Html(t) | Event::InlineHtml(t) => {
+                let safe = clean(&t);
+                if ui.live && !styles.is_empty() {
+                    out += &format!("\x1b[{}m{safe}\x1b[0m", styles.join(";"));
+                } else {
+                    out += &safe;
+                }
+            }
+            Event::Code(t) => out += &ui.paint(Code, &clean(&t)),
+            _ => {}
+        }
     }
-    out + rest
+    out
 }
 pub fn render(ui: Ui, reply: &str, columns: usize) -> String {
+    layout(ui, reply, columns, |_, _| {})
+}
+// A list or quote can wrap before the terminal does. Mark continuation padding
+// separately so copied text never has to guess whether an indent was authored.
+pub(crate) fn layout(
+    ui: Ui,
+    reply: &str,
+    columns: usize,
+    mut continuation: impl FnMut(usize, usize),
+) -> String {
     let width = columns.saturating_sub(4).max(4);
     let text = clean(reply).replace('\t', "    ");
     let lines: Vec<_> = text.lines().collect();
@@ -284,25 +362,22 @@ pub fn render(ui: Ui, reply: &str, columns: usize) -> String {
             lead += &format!("{num}. ");
             body = tail;
         }
-        let body = links(body);
-        let mut md = Markdown::new();
-        let rendered = md.push(ui, &body, true);
-        let body = rendered
-            .strip_prefix(&ui.paint(Rule, " ├─ "))
-            .unwrap_or(&rendered);
+        let rendered = inline(ui, body);
+        let body = rendered.as_str();
         if lead.is_empty()
             || lead.width() + clean(body).width() <= width
             || lead.width() >= width - 2
         {
             result.push(ui.paint(Dim, &lead) + body);
         } else {
-            for (num, line) in chunks(&clean(body), width - lead.width())
+            for (num, line) in crate::tui::wrap(body, width - lead.width())
                 .into_iter()
                 .enumerate()
             {
                 let prefix = if num == 0 {
                     ui.paint(Dim, &lead)
                 } else {
+                    continuation(result.len(), 4 + lead.width());
                     " ".repeat(lead.width())
                 };
                 result.push(prefix + &line);
@@ -316,18 +391,20 @@ pub fn render(ui: Ui, reply: &str, columns: usize) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
-pub fn blocks(s: &str) -> Vec<String> {
+pub fn blocks(s: &str) -> Vec<(&str, String)> {
+    let mut language = "";
     let mut marker = "";
     let mut out = vec![];
     let mut body = vec![];
     for line in s.lines() {
         let t = line.trim();
         if marker.is_empty() {
-            if let Some((m, _)) = fence(t) {
+            if let Some((m, info)) = fence(t) {
+                language = info.split_whitespace().next().unwrap_or("text");
                 marker = m;
             }
         } else if closes(t, marker) {
-            out.push(body.join("\n"));
+            out.push((language, body.join("\n")));
             body.clear();
             marker = "";
         } else {
@@ -343,7 +420,7 @@ mod tests {
     fn long_fences_preserve_nested_fences() {
         assert_eq!(
             blocks("````md\n```rust\nfoo\n```\n````"),
-            ["```rust\nfoo\n```"]
+            [("md", "```rust\nfoo\n```".into())]
         );
         assert!(
             clean(&render(
@@ -355,13 +432,26 @@ mod tests {
         );
     }
     #[test]
+    fn nested_inline_and_safe_links() {
+        let mut ui = Ui::new(Default::default());
+        ui.live = true;
+        let s = inline(
+            ui,
+            r"**bold *em*** ~~gone~~ \* [link](https://example.org) [bad](file:///tmp/a)",
+        );
+        assert!(s.contains("\x1b[1;3m") && s.contains("\x1b[9m"));
+        assert!(s.contains("\x1b]8;;https://example.org") && !s.contains("\x1b]8;;file:"));
+        assert!(clean(&s).starts_with("bold em gone * link"));
+        assert!(!inline(ui, "&#27;]52;c;secret&#7;").contains('\x1b'));
+    }
+    #[test]
     fn table_and_code() {
         let ui = Ui::new(Default::default());
         let s = "| 名称 | 值 |\n| --- | --- |\n|文件|多行换行的内容|\n\n```rust\nfn f() {}\n```\n> [label](url)";
         let out = clean(&render(ui, s, 22));
         assert!(out.contains('┌') && out.contains('┘') && out.contains("▌ label ‹url›"));
         assert!(out.lines().all(|s| s.width() <= 22), "{out}");
-        assert_eq!(blocks(s), ["fn f() {}"]);
+        assert_eq!(blocks(s), [("rust", "fn f() {}".into())]);
         assert_eq!(chunks("你好，今天", 4), ["你", "好，", "今天"]);
     }
 }

@@ -1,7 +1,6 @@
 //! Dialogs for local commands. No model request is made to pick an option.
 use super::*;
 use crate::style::{fit, single};
-use serde_json::json;
 
 pub(crate) async fn theme(arg: &str) -> Result<Option<Ui>> {
     let choice;
@@ -11,7 +10,7 @@ pub(crate) async fn theme(arg: &str) -> Result<Option<Ui>> {
             Theme::Dark => "dark",
             Theme::Light => "light",
         };
-        choice = tui::pick(
+        choice = tui::fixed_pick(
             "Theme",
             "",
             vec![
@@ -42,17 +41,20 @@ pub(crate) async fn theme(arg: &str) -> Result<Option<Ui>> {
 }
 
 pub(super) async fn mcp(arg: &str) -> Result<()> {
-    use crate::extensions::Mcp;
+    use crate::extensions::mcp;
     let mut args = arg.split_whitespace();
     let server = if let Some(name) = args.next() {
         name.to_owned()
     } else if tui::active() {
         let servers = crate::config::servers()?;
         if servers.is_empty() {
-            tui::line!("  No MCP servers · configure mcp_servers in ~/.novi/config.json");
+            tui::line!("  No MCP servers · novi mcp add NAME -- COMMAND or --url URL");
             return Ok(());
         }
-        let rows = servers.into_keys().map(|n| (n, "stdio".into())).collect();
+        let rows = servers
+            .into_iter()
+            .map(|(n, s)| Ok((n, s.description()?)))
+            .collect::<Result<Vec<_>>>()?;
         let Some(name) = tui::pick(
             "MCP servers",
             "Enter lists tools · does not call a tool",
@@ -65,19 +67,15 @@ pub(super) async fn mcp(arg: &str) -> Result<()> {
         };
         name
     } else {
-        tui::line!("{}", serde_json::to_string_pretty(&Mcp::List.run().await?)?);
+        tui::line!("{}", serde_json::to_string_pretty(&mcp::list()?)?);
         return Ok(());
     };
     let tool = args.next().map(str::to_owned);
     ensure!(args.next().is_none(), "usage: /mcp [server [tool]]");
     tui::work(true, async {
         tui::phase("Loading MCP tools");
-        let result = Mcp::Tools {
-            server: server.clone(),
-            tool: tool.clone(),
-        }
-        .run()
-        .await?;
+        let result =
+            mcp::tools(&server, tool.as_deref(), std::time::Duration::from_secs(30)).await?;
         if tool.is_none() && tui::active() {
             let tools = result["tools"]
                 .as_array()
@@ -112,26 +110,32 @@ pub(crate) async fn copy(arg: &str, replies: &[String]) -> Result<()> {
     } else {
         (false, arg)
     };
-    let index = if n.is_empty() {
-        0
+    let number = if n.is_empty() {
+        1
     } else {
         n.trim()
-            .parse::<usize>()?
-            .checked_sub(1)
-            .context("numbering starts at 1")?
+            .parse::<usize>()
+            .context("Use /copy, /copy N or /copy code N")?
     };
-    let text = replies.iter().rev().nth(index).context("no such reply")?;
+    let text = number
+        .checked_sub(1)
+        .and_then(|index| replies.iter().rev().nth(index))
+        .with_context(|| match replies.len() {
+            0 => "No reply to copy yet.".to_owned(),
+            1 => "There is 1 reply to copy from.".into(),
+            n => format!("There are {n} replies to copy from."),
+        })?;
     let text = if code {
         let blocks = crate::markdown::blocks(text);
         let at = if blocks.len() > 1 && tui::active() {
             let rows = blocks
                 .iter()
                 .enumerate()
-                .map(|(i, s)| {
+                .map(|(i, (lang, s))| {
                     (
                         (i + 1).to_string(),
                         format!(
-                            "{} lines · {}",
+                            "{lang} · {} lines · {}",
                             s.lines().count(),
                             single(s.lines().next().unwrap_or_default())
                         ),
@@ -140,7 +144,7 @@ pub(crate) async fn copy(arg: &str, replies: &[String]) -> Result<()> {
                 .collect();
             let Some(n) = tui::pick(
                 "Copy which code block?",
-                &format!("Reply {} from the end", index + 1),
+                &format!("Reply {number} from the end"),
                 rows,
                 "",
             )
@@ -156,6 +160,7 @@ pub(crate) async fn copy(arg: &str, replies: &[String]) -> Result<()> {
             .into_iter()
             .nth(at)
             .context("no code block in this reply")?
+            .1
     } else {
         text.clone()
     };
@@ -165,16 +170,18 @@ pub(crate) async fn copy(arg: &str, replies: &[String]) -> Result<()> {
 }
 
 impl Console {
-    fn current_config(&self) -> Result<Config> {
+    pub(super) fn current_config(&self) -> Result<Config> {
         if let Some(agent) = &self.active {
             return Ok(agent.model.config.clone());
         }
-        let mut cfg = Config::load()?;
+        let mut cfg = self.overrides.load()?;
         if let Some(name) = &self.model {
             cfg.select(name)?;
         }
         if let Some(effort) = &self.effort {
             cfg.reasoning_effort = effort.clone();
+        } else {
+            cfg.override_effort(self.overrides.effort.as_deref())?;
         }
         Ok(cfg)
     }
@@ -211,7 +218,7 @@ impl Console {
                         )
                     })
                     .collect();
-                choice = tui::pick("Reasoning effort", &cfg.model, rows, current).await?;
+                choice = tui::fixed_pick("Reasoning effort", &cfg.model, rows, current).await?;
                 let Some(value) = choice.as_deref() else {
                     return Ok(());
                 };
@@ -228,11 +235,14 @@ impl Console {
             offered.join(", ")
         );
         let effort = (arg != "default").then(|| arg.to_owned());
-        if tui::active() {
-            crate::config::save_preference("reasoning_effort", json!(effort))?;
+        if tui::active() && !self.overrides.connection() {
+            cfg.reasoning_effort = effort.clone();
+            crate::config::save_effort(&cfg)?;
         }
         if let Some(agent) = &mut self.active {
             agent.model.config.reasoning_effort = effort.clone();
+            agent.session.info.remember(&agent.model.config);
+            agent.session.save_info()?;
         }
         self.effort = Some(effort);
         self.ui.notice(&format!("Effort: {arg}"));
@@ -240,7 +250,39 @@ impl Console {
     }
     pub(super) async fn choose_model(&mut self, arg: &str) -> Result<()> {
         let mut cfg = self.current_config()?;
-        let mut known = crate::model::catalog::cached(&cfg.endpoint).unwrap_or_default();
+        let mut known = crate::model::catalog::available(&cfg.endpoint).unwrap_or_default();
+        if let Some(service) = cfg.service.as_ref().filter(|c| !c.models.is_empty()) {
+            known = service
+                .models
+                .iter()
+                .map(|name| {
+                    (
+                        name.clone(),
+                        crate::model::catalog::lookup(&cfg.endpoint, name),
+                    )
+                })
+                .collect();
+        }
+        if !arg.is_empty() && arg != cfg.model && cfg.prefetch && tui::active() && known.is_empty()
+        {
+            let mut unavailable = false;
+            tui::work(true, async {
+                tui::phase("Checking model name");
+                unavailable = crate::model::catalog(&cfg).await.is_err();
+                Ok(())
+            })
+            .await?;
+            if unavailable
+                && !tui::confirm(format!(
+                    "Model list unavailable · use {} anyway? [y/N]",
+                    single(arg)
+                ))
+                .await?
+            {
+                return Ok(());
+            }
+            known = crate::model::catalog::available(&cfg.endpoint).unwrap_or_default();
+        }
         let model = if arg.is_empty() {
             if known.is_empty() {
                 tui::work(true, async {
@@ -302,7 +344,7 @@ impl Console {
         let old = cfg.provider;
         let effort = cfg.reasoning_effort.clone();
         cfg.select(&model)?;
-        if tui::active() {
+        if tui::active() && !self.overrides.connection() && self.overrides.effort.is_none() {
             crate::config::save_model(&cfg)?;
         }
         if cfg.provider != old {
@@ -321,9 +363,12 @@ impl Console {
         self.model = Some(model.clone());
         if let Some(agent) = &mut self.active {
             agent.switch_model(cfg);
+            agent.session.info.remember(&agent.model.config);
+            agent.session.save_info()?;
         } else {
-            tui::image_budget(&model)?;
+            tui::reset_image_budget(Some(&model))?;
         }
+        tui::refresh_footer();
         self.ui.notice(&format!("Model: {model}"));
         Ok(())
     }

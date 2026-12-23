@@ -7,32 +7,30 @@ use std::collections::HashMap;
 pub(super) enum Step {
     User(String, Vec<String>),
     Reply(String),
-    Tool(String, String, String),
+    Tool(String, String, String, Option<std::path::PathBuf>),
+    Summary(String),
     Receipt(String),
+    Notice(String),
 }
 impl Step {
     pub(super) fn show(self, screen: &mut Screen, ui: Ui) {
         match self {
             Self::User(text, labels) => {
-                for (i, s) in clean(&text).lines().enumerate() {
-                    let lead = if i == 0 {
-                        ui.paint(Accent, " › ")
-                    } else {
-                        ui.paint(Rule, " │ ")
-                    };
-                    screen.append(&format!("{lead}{}\n", ui.paint(Bold, s)));
-                }
+                screen.append(&format!("{}\n", ui.user_text(&text)));
                 for label in labels {
                     screen.append(&format!(" ◇ {}\n", single(&label)));
                 }
             }
+            Self::Summary(s) => show_summary(screen, ui, &s),
             Self::Reply(s) => screen.reply(s),
-            Self::Tool(cmd, out, desc) => screen.tool(&cmd, &out, &desc),
+            Self::Tool(cmd, out, desc, file) => screen.tool(&cmd, &out, &desc, file),
+            Self::Notice(note) => screen.append(&format!(" ◇ {}\n", single(&note))),
             Self::Receipt(note) => screen.append(&format!(" ╰─ {}\n", single(&note))),
         }
     }
 }
 pub fn replay(session: &Session) -> Result<()> {
+    let full = with(|v| v.thinking == "full").unwrap_or(false);
     let mut steps = Vec::new();
     let mut commands = HashMap::new();
     session.visit_history(|item| {
@@ -53,7 +51,29 @@ pub fn replay(session: &Session) -> Result<()> {
                             .into(),
                         item["output"].as_str().unwrap_or_default().into(),
                         args["description"].as_str().unwrap_or_default().into(),
+                        item["output_file"]
+                            .as_str()
+                            .filter(|name| {
+                                std::path::Path::new(name)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    == Some(*name)
+                            })
+                            .map(|name| session.transcript.dir.join(name)),
                     ));
+                }
+            }
+            Some(
+                "view_image" | "context_edit" | "tool_result_repair" | "reasoning_strip"
+                | "image_strip" | "compaction" | "compaction_failed",
+            ) => {
+                if let Some(note) = item["note"].as_str() {
+                    steps.push(Step::Notice(note.into()));
+                }
+            }
+            Some("summary") if full => {
+                if let Some(note) = item["note"].as_str() {
+                    steps.push(Step::Summary(note.into()));
                 }
             }
             Some("receipt") => {
@@ -74,7 +94,13 @@ pub fn replay(session: &Session) -> Result<()> {
                             .or_else(|| p["image_url"].as_str().map(crate::attachments::describe))
                     })
                     .collect();
-                steps.push(Step::User(content_text(&item["content"]), labels));
+                let text = content_text(&item["content"]);
+                let text = match item["source"].as_str() {
+                    Some("queue") => format!("Queued · {text}"),
+                    Some("shell") => format!("Shared shell · {text}"),
+                    _ => text,
+                };
+                steps.push(Step::User(text, labels));
             }
             _ if item["role"] == "assistant" => {
                 steps.push(Step::Reply(content_text(&item["content"])))
@@ -86,8 +112,8 @@ pub fn replay(session: &Session) -> Result<()> {
     if cut > 0 {
         cut += steps[cut..]
             .iter()
-            .position(|s| matches!(s, Step::User(..)))
-            .unwrap_or(0);
+            .take_while(|s| !matches!(s, Step::User(..)))
+            .count();
     }
     with(|v| {
         let recent = steps.split_off(cut);

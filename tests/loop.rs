@@ -176,3 +176,68 @@ async fn malformed_edit_keeps_prior_context_and_hides_secret_output() {
     assert!(req[1].to_string().contains("Invalid transcript"));
     assert!(!req[1].to_string().contains("local-secret"));
 }
+
+#[tokio::test]
+async fn runtime_parity_progress_cache_and_unicode_output() {
+    let home = tempfile::tempdir().unwrap();
+    let d = home.path();
+    fs::create_dir(d.join(".novi")).unwrap();
+    fs::write(
+        d.join(".novi/config.json"),
+        r#"{"progress_updates":true,"tool_output_max_chars":14}"#,
+    )
+    .unwrap();
+    let mut replies: Vec<_> = (0..5)
+        .map(|i| complete(vec![call(&i.to_string(), "printf 甲乙丙丁戊己庚辛壬癸")]))
+        .collect();
+    replies.push(complete(vec![text("finished")]));
+    let (out, r) = run(d, &["--yes", "task"], replies).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let id = transcript_path(d)
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(r.iter().all(|q| q["prompt_cache_key"] == id));
+    assert!(
+        r[1]["input"][2]["output"]
+            .as_str()
+            .unwrap()
+            .contains("甲乙丙丁戊己庚\n…[")
+    );
+    assert!(!r[4]["input"].to_string().contains("hasn't heard"));
+    assert!(r[5]["input"].to_string().contains("hasn't heard"));
+}
+#[tokio::test]
+async fn runtime_parity_budget_stops_next_request() {
+    let home = tempfile::tempdir().unwrap();
+    let d = home.path();
+    fs::create_dir(d.join(".novi")).unwrap();
+    fs::write(
+        d.join(".novi/config.json"),
+        r#"{"max_cost_usd":0.01,"progress_updates":false,"prompt_cache_key":false}"#,
+    )
+    .unwrap();
+    let (out, r) = run(
+        d,
+        &["--yes", "task"],
+        vec![complete(vec![call("a", "echo ok")])],
+    )
+    .await;
+    assert_eq!(r.len(), 1);
+    assert!(r[0].get("prompt_cache_key").is_none());
+    assert!(
+        !r[0]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("## Progress updates")
+    );
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("max_cost_usd"));
+}

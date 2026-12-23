@@ -227,3 +227,224 @@ async fn replay_replaces_only_indexed_items_in_the_same_response() {
     assert!(out.status.success());
     assert_eq!(out.stdout, b"ABCD\n");
 }
+
+#[tokio::test]
+async fn retry_explicit_busy_stream_only_before_output() {
+    let failure = event(
+        json!({"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","retry_after_ms":0}}}),
+    );
+    for (partial, allowed) in [(false, true), (true, false)] {
+        let dir = tempdir().unwrap();
+        let mut responses = vec![if partial {
+            format!("{}{failure}", done(0, call("tool", "touch marker"))).into()
+        } else {
+            Value::String(failure.clone())
+        }];
+        if allowed {
+            responses.push(complete(vec![text("ok")]));
+        }
+        let (out, requests) = run(dir.path(), &["--yes", "task"], responses).await;
+        assert_eq!(out.status.success(), allowed, "{out:?}");
+        if allowed {
+            assert_eq!(requests[0], requests[1]);
+        }
+        assert!(!dir.path().join("marker").exists());
+    }
+}
+
+#[tokio::test]
+async fn idle_stream_honors_zero_retry_limit() {
+    use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    fs::create_dir(d.join(".novi")).unwrap();
+    fs::write(
+        d.join(".novi/config.json"),
+        r#"{"stream_idle_timeout_ms":200,"stream_max_retries":0}"#,
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_novi"))
+        .arg("task")
+        .env_clear()
+        .env("HOME", d)
+        .env(
+            "OPENAI_BASE_URL",
+            format!("http://{}/v1", listener.local_addr().unwrap()),
+        )
+        .current_dir(d)
+        .kill_on_drop(true)
+        .output();
+    let server = async {
+        let (mut s, _) = listener.accept().await.unwrap();
+        common::read_request(&mut s, None).await;
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"ping\"}\n\n").await.unwrap();
+        listener.accept().await.unwrap();
+        panic!("stream replayed");
+    };
+    let out = tokio::select! {out=child=>out.unwrap(),_=server=>unreachable!(),_=tokio::time::sleep(std::time::Duration::from_secs(5))=>panic!("idle request stalled")};
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("idle timeout"),
+        "{out:?}"
+    );
+}
+
+#[tokio::test]
+async fn disconnected_text_retries_only_the_current_model_step() {
+    let dir = tempdir().unwrap();
+    let cut = event(json!({"type":"response.output_text.delta","delta":"lost fragment"}));
+    let (out, requests) = run(
+        dir.path(),
+        &["--yes", "task"],
+        vec![
+            complete(vec![call("once", "echo once >> marker")]),
+            cut.into(),
+            complete(vec![text("recovered")]),
+        ],
+    )
+    .await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"recovered\n");
+    assert_eq!(requests[1], requests[2]);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("marker")).unwrap(),
+        "once\n"
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("retry 1/5"));
+    let path = transcript_path(dir.path());
+    for file in [&path, &path.with_file_name("history.jsonl")] {
+        assert!(!fs::read_to_string(file).unwrap().contains("lost fragment"));
+    }
+}
+
+#[tokio::test]
+async fn premature_eof_uses_stream_budget_only() {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join(".novi")).unwrap();
+    fs::write(
+        dir.path().join(".novi/config.json"),
+        r#"{"stream_max_retries":1,"request_max_retries":0}"#,
+    )
+    .unwrap();
+    let cut = event(json!({"type":"response.created","response":{"id":"r1"}}));
+    let (out, requests) = run(dir.path(), &["task"], vec![cut.into(), ": ping\n\n".into()]).await;
+    assert_eq!(requests[0], requests[1]);
+    assert!(!out.status.success() && out.stdout.is_empty());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("retry 1/1") && err.contains("stream ended"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn interruption_stops_at_irreversible_output_tool_and_budget_boundaries() {
+    let text = event(json!({"type":"response.output_text.delta","delta":"first fragment"}));
+    let tool =
+        event(json!({"type":"response.function_call_arguments.delta","delta":"touch forbidden"}));
+    for (settings, args, stream, reason) in [
+        (json!({}), vec!["--yes", "task"], tool, "not replayed"),
+        (
+            json!({}),
+            vec!["-p", "--json", "task"],
+            text.clone(),
+            "after text was emitted",
+        ),
+        (
+            json!({"max_cost_usd":1}),
+            vec!["task"],
+            text.clone(),
+            "max_cost_usd",
+        ),
+        (
+            json!({"retry_budget_s":0}),
+            vec!["task"],
+            text.clone(),
+            "retry_budget_s",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        fs::create_dir(dir.path().join(".novi")).unwrap();
+        fs::write(dir.path().join(".novi/config.json"), settings.to_string()).unwrap();
+        let (out, _) = run(dir.path(), &args, vec![stream.into()]).await;
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{out:?}"
+        );
+        if args.contains(&"--json") {
+            let events = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(events.matches("first fragment").count(), 1);
+            assert_eq!(
+                serde_json::from_str::<Value>(events.lines().last().unwrap()).unwrap()["status"],
+                "error"
+            );
+        } else {
+            assert!(out.stdout.is_empty());
+        }
+        assert!(!dir.path().join("forbidden").exists());
+        let path = transcript_path(dir.path());
+        assert!(
+            !fs::read_to_string(&path)
+                .unwrap()
+                .contains("first fragment")
+        );
+        let meta: Value =
+            serde_json::from_slice(&fs::read(path.with_file_name("session.json")).unwrap())
+                .unwrap();
+        assert!(meta["cost_usd"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn stream_recovers_from_idle_and_http_body_loss() {
+    use std::time::Duration;
+    use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    fs::create_dir(d.join(".novi")).unwrap();
+    fs::write(
+        d.join(".novi/config.json"),
+        r#"{"stream_idle_timeout_ms":350,"stream_max_retries":2,"request_max_retries":0}"#,
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_novi"))
+        .arg("task")
+        .env_clear()
+        .env("HOME", d)
+        .env(
+            "OPENAI_BASE_URL",
+            format!("http://{}/v1", listener.local_addr().unwrap()),
+        )
+        .current_dir(d)
+        .kill_on_drop(true)
+        .output();
+    let server = async {
+        let (mut first, _) = listener.accept().await.unwrap();
+        let original = common::read_request(&mut first, None).await;
+        first.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: waiting\n\n").await.unwrap();
+        let (mut second, _) = listener.accept().await.unwrap();
+        assert_eq!(common::read_request(&mut second, None).await, original);
+        second.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 500\r\n\r\ndata: {\"type\":\"response.created\"}\n\n").await.unwrap();
+        drop(second);
+        let (mut last, _) = listener.accept().await.unwrap();
+        assert_eq!(common::read_request(&mut last, None).await, original);
+        let reply =
+            event(json!({"type":"response.completed","response":complete(vec![text("restored")])}));
+        last.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{reply}").as_bytes()).await.unwrap();
+    };
+    let out = tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::join!(child, server).0.unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"restored\n");
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        log.contains("idle timeout") && log.contains("retry 2/2"),
+        "{log}"
+    );
+}

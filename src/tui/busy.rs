@@ -7,27 +7,36 @@ use tokio::sync::mpsc;
 
 tokio::task_local! {static SIDE_SHELL: ();}
 
-pub(super) fn preview(text: &str) -> bool {
+pub(super) fn preview(text: &str, replace_last: bool, clear: bool) -> bool {
     SIDE_SHELL
         .try_with(|_| {
             with(|v| {
-                v.side_tail = clean(text)
-                    .lines()
-                    .rev()
-                    .take(4)
-                    .map(str::to_owned)
-                    .collect();
+                let tail = &mut v.side_tail;
+                if clear {
+                    tail.clear();
+                }
+                if replace_last {
+                    tail.truncate(tail.rfind('\n').map_or(0, |i| i + 1));
+                }
+                tail.push_str(&clean(text));
+                let skip = tail
+                    .trim_end_matches('\n')
+                    .rmatch_indices('\n')
+                    .nth(3)
+                    .map_or(0, |(i, _)| i + 1)
+                    .max(tail.ceil_char_boundary(tail.len().saturating_sub(40000)));
+                tail.drain(..skip);
                 v.screen.dirty = true;
-            })
+            });
         })
         .is_ok()
 }
-
 // Finish an already authorized command even if the final model event arrives
 // first. Console::send drains shared results before deciding whether to stop.
 pub async fn during(
     yes: bool,
     key: Option<String>,
+    output_limit: usize,
     turn: impl Future<Output = Result<()>>,
 ) -> Result<()> {
     if !active() {
@@ -42,7 +51,7 @@ pub async fn during(
             task=rx.recv()=>task.context("command channel closed")?,
             result=&mut turn=>break result,
         };
-        let mut action = Box::pin(run(task, yes, key.as_deref()));
+        let mut action = Box::pin(run(task, yes, key.as_deref(), output_limit));
         tokio::select! {
             biased;
             _=&mut action=>{},
@@ -56,8 +65,8 @@ pub async fn during(
     with(|v| v.side = None);
     result
 }
-async fn run(task: String, yes: bool, key: Option<&str>) {
-    let result = dispatch(&task, yes, key).await;
+async fn run(task: String, yes: bool, key: Option<&str>, output_limit: usize) {
+    let result = dispatch(&task, yes, key, output_limit).await;
     with(|v| {
         v.side_tail.clear();
         v.side_stop = None;
@@ -66,7 +75,7 @@ async fn run(task: String, yes: bool, key: Option<&str>) {
         line!("  {}", single(&format!("{err:#}")));
     }
 }
-async fn dispatch(task: &str, yes: bool, key: Option<&str>) -> Result<()> {
+async fn dispatch(task: &str, yes: bool, key: Option<&str>, output_limit: usize) -> Result<()> {
     let (name, arg) = task.split_once(char::is_whitespace).unwrap_or((task, ""));
     let arg = arg.trim();
     match name {
@@ -89,20 +98,31 @@ async fn dispatch(task: &str, yes: bool, key: Option<&str>) -> Result<()> {
             interactive::copy(arg, &crate::session::replies(&info)?).await?;
         }
         "/status" | "/usage" => {
-            let (ui, info, provider, credential) = with(|v| {
+            let (ui, info, provider, credential, chatgpt, skills, commands) = with(|v| {
                 (
                     v.ui,
                     v.info.clone(),
                     v.status["provider"].as_str().unwrap_or_default().to_owned(),
                     v.credential.clone(),
+                    v.chatgpt,
+                    v.project.commands.values().filter(|c| c.skill).count(),
+                    v.project.commands.len(),
                 )
             })
             .context("missing TUI")?;
             if let Some(info) = info {
                 let footer = with(|v| v.footer.clone()).context("missing footer")?;
                 ui.status(&footer, &info, &provider);
+                if chatgpt {
+                    line!("  ChatGPT plan usage · https://chatgpt.com/settings/usage");
+                }
                 if name == "/status" {
-                    ui.notice(&credential);
+                    line!("  Accounts      {}", crate::config::account_status()?);
+                    line!(
+                        "  Extras        {} MCP servers · {skills} skills",
+                        crate::config::servers()?.len()
+                    );
+                    line!("  Gateway       {credential} · {commands} extensions");
                 }
             }
         }
@@ -113,7 +133,8 @@ async fn dispatch(task: &str, yes: bool, key: Option<&str>) -> Result<()> {
         }
         "/skills" => {
             let skills = with(|v| {
-                v.commands
+                v.project
+                    .commands
                     .iter()
                     .filter(|(_, c)| c.skill)
                     .map(|(n, c)| format!("  {n}  {}", single(&c.about)))
@@ -138,15 +159,22 @@ async fn dispatch(task: &str, yes: bool, key: Option<&str>) -> Result<()> {
             let output = tokio::select! {
                 biased;
                 _=rx=>anyhow::bail!("Shell stopped · check for partial changes"),
-                output=SIDE_SHELL.scope((),crate::bash::execute(cmd,None,120,key))=>crate::bash::for_model(output?),
+                output=SIDE_SHELL.scope((),crate::bash::execute(cmd,None,120,key))=>output?,
             };
-            line!("{}", clean(&output));
+            line!("{}", clean(&crate::bash::for_model(output.clone())));
             if !private {
+                let output = crate::bash::truncate_middle(output, output_limit);
                 let mut msg = format!("I ran this command myself:\n$ {cmd}\n{output}");
                 if let Some(k) = key {
                     msg = msg.replace(k, "[redacted]");
                 }
-                with(|v| v.queue.push(clean(&msg).into()));
+                let message = clean(&msg);
+                with(|v| {
+                    v.queue.push(Queued {
+                        draft: Draft::shared(message.clone()),
+                        message,
+                    })
+                });
                 line!("  Shared at the next step");
             }
         }

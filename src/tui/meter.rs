@@ -80,10 +80,10 @@ impl Slam {
             )
         };
         let label = if f < HIT {
-            let pulse = ["◇", "◈", "◆", "◈"][(frame as usize / 9) % 4];
+            let pulse = ui.tint("◆", 0.5 + 0.5 * (frame * std::f64::consts::TAU / 36.).sin());
             format!(
                 " {} {}",
-                ui.paint(Accent, pulse),
+                pulse,
                 shimmer(
                     ui,
                     &fit(self.doing, width.saturating_sub(4)),
@@ -97,12 +97,14 @@ impl Slam {
         let glow = (self.edge(f - 1.) - ratio).abs() * n as f64;
         if glow > 0.25 || (0.0..7.0).contains(&impact) {
             let fill = (n as f64 * ratio).round() as usize;
-            track += &ui.paint(Accent, &"━".repeat(fill.saturating_sub(1)));
+            track += &bar.draw(ui, fill.saturating_sub(1), 1.);
             if fill > 0 {
                 track += &ui.paint(Bold, "━");
             }
             let trail = (glow.ceil() as usize).min(n - fill);
-            track += &ui.paint(Code, &"━".repeat(trail));
+            for i in 0..trail {
+                track += &ui.tint("━", 1. - i as f64 / trail as f64);
+            }
             track += &ui.paint(Rule, &"━".repeat(n - fill - trail));
         } else {
             track += &bar.draw(ui, n, ratio);

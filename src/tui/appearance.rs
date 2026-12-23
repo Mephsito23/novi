@@ -1,15 +1,23 @@
-//! Crossterm emits OSC introducers as Alt+] and terminators as Ctrl+G or
-//! Alt+backslash. Keep reports out of the draft, including during a picker.
+//! Unix delivers complete appearance reports. Keep the key-based OSC fallback
+//! for other terminals, including during a picker.
 use super::*;
 #[derive(Default)]
 pub(super) struct Background {
     report: Option<String>,
     queried: Option<Instant>,
+    owns: bool,
+    #[cfg(unix)]
+    negotiated: bool,
 }
 impl Background {
     pub fn poll(&mut self, ui: Ui, force: bool) -> io::Result<()> {
         if !ui.automatic {
-            return Ok(());
+            return self.pause();
+        }
+        #[cfg(unix)]
+        if !self.negotiated {
+            io::stderr().write_all(b"\x1b[?2031$p")?;
+            self.negotiated = true;
         }
         if force
             || self
@@ -19,6 +27,44 @@ impl Background {
             self.queried = Some(Instant::now());
             self.report = None;
             io::stderr().write_all(b"\x1b]11;?\x1b\\")?;
+        }
+        Ok(())
+    }
+    pub fn pause(&mut self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            self.negotiated = false;
+        }
+        if self.owns {
+            io::stderr().write_all(b"\x1b[?2031l")?;
+            self.owns = false;
+        }
+        self.queried = None;
+        Ok(())
+    }
+    #[cfg(unix)]
+    pub fn report(&mut self, ui: Ui, p: &[u8]) -> io::Result<()> {
+        if !ui.automatic {
+            return Ok(());
+        }
+        match p {
+            b"\x1b[?2031;1$y" | b"\x1b[?2031;2$y" | b"\x1b[?2031;3$y" if self.negotiated => {
+                if p == b"\x1b[?2031;2$y" && !self.owns {
+                    io::stderr().write_all(b"\x1b[?2031h")?;
+                    self.owns = true;
+                }
+                io::stderr().write_all(b"\x1b[?996n")?;
+            }
+            b"\x1b[?997;1n" => Ui::background(false),
+            b"\x1b[?997;2n" => Ui::background(true),
+            _ => {
+                if let Ok(s) = std::str::from_utf8(p)
+                    && let Some(rgb) = s.strip_prefix("\x1b]")
+                    && let Some(light) = parse(rgb.trim_end_matches(['\x07', '\x1b', '\\']))
+                {
+                    Ui::background(light);
+                }
+            }
         }
         Ok(())
     }
@@ -55,6 +101,11 @@ impl Background {
         false
     }
 }
+impl Drop for Background {
+    fn drop(&mut self) {
+        let _ = self.pause();
+    }
+}
 fn parse(s: &str) -> Option<bool> {
     let mut rgb = s.strip_prefix("11;rgb:")?.split('/');
     let mut brightness = 0.;
@@ -74,10 +125,10 @@ pub(super) const HELP: &[(&str, &str)] = &[
     ("@", "Find files and folders"),
     ("! / !!", "Run and share / run privately"),
     ("Enter", "Send or queue"),
-    ("Alt+Enter / Ctrl+J", "New line"),
+    ("Alt/Shift/Ctrl+Enter", "New line · also Ctrl+J"),
     ("↑ ↓", "Move vertically, then history"),
     ("Ctrl+R", "Search input history"),
-    ("Ctrl+P / Ctrl+N", "Previous / next choice"),
+    ("Ctrl+P / Ctrl+N", "History or previous/next choice"),
     ("Ctrl+G / Ctrl+X Ctrl+E", "Open message in editor"),
     ("Alt+P", "Switch model, keep draft"),
     ("Ctrl+V", "Attach clipboard image"),
@@ -86,7 +137,10 @@ pub(super) const HELP: &[(&str, &str)] = &[
     ("Ctrl+C / Ctrl+X", "Copy / cut selection"),
     ("Ctrl+Y", "Paste selection when no redo"),
     ("Alt+B / Alt+F", "Move by word"),
-    ("Ctrl+W / Alt+D", "Delete word"),
+    ("Ctrl+W / Alt+D", "Cut word"),
+    ("Alt+Y", "Cycle past cuts after Ctrl+Y"),
+    ("Alt+U/L/C", "Upper/lower/capitalize word"),
+    ("Ctrl+K / Ctrl+T", "Cut to end / transpose"),
     ("Ctrl+O", "Expand tool groups"),
     ("Ctrl+F", "Find in conversation"),
     ("Alt or Ctrl + ↑↓", "Jump between messages"),

@@ -45,7 +45,15 @@ pub async fn run_with(
     responses: Vec<Value>,
     configure: impl FnOnce(&mut Command),
 ) -> (Output, Vec<Value>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // Each current-thread test owns one endpoint across child process restarts.
+    thread_local! {
+        static SERVER: std::net::TcpListener = {
+            let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            socket.set_nonblocking(true).unwrap();
+            socket
+        };
+    }
+    let listener = TcpListener::from_std(SERVER.with(|s| s.try_clone().unwrap())).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_novi"));
     child
         .current_dir(dir)
@@ -86,10 +94,11 @@ pub async fn run_with(
                 .get(requests.len())
                 .expect("unexpected extra model request");
             requests.push(read_request(&mut socket, auth.as_deref()).await);
-            let status = if response.get("error").is_some() {
-                "400 Bad Request"
-            } else {
-                "200 OK"
+            let status = match response.get("mock_http").and_then(Value::as_u64) {
+                Some(422) => "422 Unprocessable Entity",
+                Some(429) => "429 Too Many Requests",
+                _ if response.get("error").is_some() => "400 Bad Request",
+                _ => "200 OK",
             };
             let (content_type, body) = match response {
                 Value::String(events) => ("text/event-stream; charset=utf-8", events.clone()),

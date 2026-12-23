@@ -43,17 +43,30 @@ impl ContextBar {
         // whole-cell line and eighth-cell block have different minimums.
         let pct = ratio.clamp(0., 1.) * 100.;
         let cells = pct / 100. * n as f64;
+        let gradient = |s: &str| -> String {
+            let count = s.chars().count();
+            s.chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    let t = (i + 1) as f64 / count as f64;
+                    if ratio >= 0.85 && i + 1 == count {
+                        ui.paint(Warn, &c.to_string())
+                    } else {
+                        ui.tint(&c.to_string(), 0.28 + 0.72 * t)
+                    }
+                })
+                .collect()
+        };
         if matches!(self, Self::Block) {
             let edge = cells.max(if pct > 0.25 { 0.125 } else { 0. });
             let eighths = (edge * 8.).round_ties_even() as usize;
             let whole = eighths / 8;
             let partial = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"][eighths % 8];
             let filled = format!("{}{partial}", "█".repeat(whole));
-            return ui.paint(Accent, &filled)
-                + &ui.paint(Rule, &"█".repeat(n - eighths.div_ceil(8)));
+            return gradient(&filled) + &ui.paint(Rule, &"█".repeat(n - eighths.div_ceil(8)));
         }
         let filled = (cells.round() as usize).max(usize::from(pct >= 0.5));
-        ui.paint(Accent, &"━".repeat(filled)) + &ui.paint(Rule, &"━".repeat(n - filled))
+        gradient(&"━".repeat(filled)) + &ui.paint(Rule, &"━".repeat(n - filled))
     }
 }
 
@@ -152,7 +165,15 @@ impl Footer {
             right.push_str(&ui.paint(Dim, &cost));
         }
         let left_room = room.saturating_sub(right_width + 2);
-        let mut left = fit(&model, left_room);
+        let short = model.rsplit('/').next().unwrap_or(&model);
+        let mut left = fit(
+            if model.width() > left_room && short.width() >= 4 {
+                short
+            } else {
+                &model
+            },
+            left_room,
+        );
         for hint in [hint, if busy { "   enter queues" } else { "   /help" }] {
             if left.width() + hint.width() <= left_room {
                 left.push_str(hint);
@@ -187,7 +208,7 @@ impl Ui {
             "This session",
             format!(
                 "{} model calls · {} tool calls · {} context edits",
-                info.turns, info.tool_calls, info.context_edits
+                info.calls(), info.tool_calls, info.context_edits
             ),
         );
         row("Session ID", info.id.clone());
@@ -270,15 +291,35 @@ impl Ui {
         }
     }
 
-    pub fn resume(self, session: &crate::session::Session) {
+    pub fn resume(self, session: &crate::session::Session, footer: &Footer) {
         self.notice(&session.info.label());
+        let context = footer
+            .level()
+            .map(|ratio| {
+                format!(
+                    " · {}{:.0}% context",
+                    if footer.estimated { "≈" } else { "" },
+                    ratio * 100.
+                )
+            })
+            .unwrap_or_default();
+        let cost = footer
+            .cost
+            .map(|usd| format!(" · ${usd:.4}"))
+            .unwrap_or_default();
+        let summary = format!(
+            "Resumed · {} model calls · {}{context}{cost}",
+            session.info.calls(), footer.model
+        );
         if crate::tui::active() {
             let result = crate::tui::replay(session);
             if let Err(err) = result {
                 self.notice(&format!("history: {err}"));
             }
+            self.notice(&summary);
             return;
         }
+        self.notice(&summary);
         if let Some(last) = session
             .transcript
             .items()
@@ -301,14 +342,29 @@ impl Ui {
     }
 
     pub fn user(self, text: &str) {
-        for (i, line) in clean(text).lines().enumerate() {
-            let lead = if i == 0 {
-                self.paint(Accent, " › ")
-            } else {
-                self.paint(Rule, " │ ")
-            };
-            crate::tui::line!("{lead}{}", self.paint(Bold, line));
+        crate::tui::line!("{}", self.user_text(text));
+    }
+    pub fn user_text(self, text: &str) -> String {
+        let text = clean(text);
+        let mut lines: Vec<_> = text.lines().collect();
+        let gap;
+        if lines.len() > 12 {
+            gap = format!("… {} more lines", lines.len() - 9);
+            lines.splice(6..lines.len() - 3, [gap.as_str()]);
         }
+        lines
+            .into_iter()
+            .enumerate()
+            .map(|(i, line)| {
+                let mark = if i == 0 {
+                    self.paint(Accent, " › ")
+                } else {
+                    self.paint(Rule, " │ ")
+                };
+                format!("{mark}{}", self.paint(crate::style::Tone::User, line))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     pub fn receipt(self, info: &Info, elapsed: Duration, context: Option<u64>) {
@@ -456,7 +512,7 @@ impl Activity {
                 }
                 _ = tokio::time::sleep(Duration::from_millis(125)), if self.active.get() => {
                     if !self.active.get() {continue;}
-                    let label = format!("{}…  {}s  ·  Ctrl+C to stop", self.label, start.elapsed().as_secs());
+                    let label = format!("{}…  {}  ·  Ctrl+C to stop", self.label, duration(start.elapsed()));
                     let label = fit(&label, size().0.saturating_sub(3));
                     let frame = frames[i % frames.len()].to_string();
                     eprint!("\r {} {}\x1b[K", self.ui.paint(Accent, &frame), self.ui.paint(Dim, &label));
@@ -659,9 +715,25 @@ impl Drop for Preview {
     }
 }
 
+pub fn duration(elapsed: Duration) -> String {
+    let s = elapsed.as_secs();
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m {:02}s", s / 60, s % 60),
+        _ => format!("{}h {:02}m", s / 3600, s / 60 % 60),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn folded_user_keeps_the_question() {
+        let ui = Ui::new(crate::style::Theme::Light);
+        let body = ui.user_text(&format!("{}question", "row\n".repeat(16)));
+        assert_eq!(body.lines().count(), 10);
+        assert!(clean(&body).contains("… 8 more lines"));
+        assert!(clean(&body).ends_with("question"));
+    }
     #[test]
     fn streamed_markdown_keeps_code_and_ignores_terminal_commands() {
         let mut ui = Ui::new(crate::style::Theme::Light);
@@ -744,10 +816,7 @@ mod tests {
                 assert_eq!(clean(&line).width(), 16);
             }
         }
-        assert_eq!(
-            ContextBar::Line.draw(ui, 12, 0.25),
-            ui.paint(Accent, "━━━") + &ui.paint(Rule, "━━━━━━━━━")
-        );
+        assert_eq!(clean(&ContextBar::Line.draw(ui, 12, 0.25)), "━".repeat(12));
     }
     // FreeHand ui.context_share and meter.footer, 16-column wide bar.
     #[test]
@@ -769,9 +838,13 @@ mod tests {
                 clean(&line).contains(&format!("{used} · {percent}%")),
                 "{line:?}"
             );
-            let bar =
-                ui.paint(Accent, &"━".repeat(cells)) + &ui.paint(Rule, &"━".repeat(16 - cells));
-            assert!(line.contains(&bar), "{line:?}");
+            assert_eq!(
+                line.matches("\x1b[38;2;").count()
+                    + usize::from(line.contains(&ui.paint(Warn, "━"))),
+                cells,
+                "{line:?}"
+            );
+            assert!(line.contains(&ui.paint(Rule, &"━".repeat(16 - cells))));
         }
         for (used, window) in [
             (Some(0), Some(922000)),

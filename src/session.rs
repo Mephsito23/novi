@@ -19,11 +19,21 @@ use tempfile::NamedTempFile;
 pub struct Info {
     pub id: String,
     pub cwd: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactive: Option<bool>,
     pub title: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<Selection>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub status: Option<String>,
     pub turns: u64,
+    #[serde(default)]
+    pub model_calls: Option<u64>,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
     #[serde(default)]
     pub tool_calls: u64,
     #[serde(default)]
@@ -39,6 +49,29 @@ pub struct Info {
     pub compaction_usage: Option<crate::compaction::Usage>,
 }
 
+// Only store selectors. A journal must never supply an API URL or credential.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Selection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<String>,
+    pub provider: String,
+    pub profile: Option<String>,
+    pub service: Option<String>,
+    pub effort: Option<String>,
+    pub model: String,
+}
+impl Info {
+    pub fn remember(&mut self, cfg: &crate::config::Config) {
+        self.selection = Some(Selection {
+            binding: Some(cfg.binding.clone()),
+            profile: cfg.chatgpt.then(|| cfg.profile.clone()),
+            provider: cfg.provider.name().to_owned(),
+            service: cfg.service.as_ref().map(|s| s.account()),
+            effort: cfg.reasoning_effort.clone(),
+            model: cfg.model.clone(),
+        });
+    }
+}
 pub(crate) fn directory(path: PathBuf) -> Result<PathBuf> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -119,11 +152,16 @@ impl Info {
         Ok(Self {
             id,
             cwd: Some(env::current_dir()?),
+            interactive: None,
             title: String::new(),
             model: String::new(),
+            selection: None,
             created_at: now,
             updated_at: now,
+            status: None,
             turns: 0,
+            model_calls: Some(0),
+            cache_write_tokens: 0,
             tool_calls: 0,
             context_edits: 0,
             input_tokens: 0,
@@ -142,7 +180,9 @@ impl Info {
             .and_then(|n| n.to_str())
             .context("invalid session name")?;
         if let Some(bytes) = read(&dir.join("session.json"))? {
-            let meta: Self = serde_json::from_slice(&bytes)?;
+            let mut meta: Self = serde_json::from_slice(&bytes)?;
+            // Older sessions only counted attempts.
+            meta.model_calls.get_or_insert(meta.turns);
             ensure!(meta.id == id, "session id mismatch");
             return Ok(meta);
         }
@@ -163,10 +203,14 @@ impl Info {
             .iter()
             .filter(|it| it["role"] == "developer" && text(it).starts_with("[harness] turn "))
             .count() as u64;
+        meta.model_calls = Some(meta.turns);
         meta.cost_usd = None;
         Ok(meta)
     }
 
+    pub fn calls(&self)->u64 {
+        self.model_calls.unwrap_or(self.turns)
+    }
     pub fn picker_label(&self, n: usize, width: usize) -> String {
         let elapsed = (Utc::now() - self.updated_at).num_seconds().max(0);
         let ago = match elapsed {
@@ -188,7 +232,7 @@ impl Info {
         let title = crate::style::fit(&crate::style::single(&self.title), (width / 3).max(6));
         format!(
             "{n}. {title} · {ago} · {} calls{cost} · {} · {}",
-            self.turns,
+            self.calls(),
             crate::style::single(&folder),
             self.id
         )
@@ -216,7 +260,13 @@ fn dirs(trash: bool) -> Result<Vec<PathBuf>> {
     for entry in fs::read_dir(root(trash)?)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() && entry.file_name().to_str().is_some_and(valid_id) {
-            paths.push(entry.path());
+            let path = entry.path();
+            // A reserved ID isn't a session on disk yet, including for prefix lookup.
+            if ["session.json", "transcript.json"].iter().any(|file| {
+                !matches!(path.join(file).symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound)
+            }) {
+                paths.push(path);
+            }
         }
     }
     Ok(paths)
@@ -291,10 +341,12 @@ pub struct Session {
     pub info: Info,
     pub transcript: Transcript,
     _lock: File,
+    reservation: Option<tempfile::TempDir>,
 }
 
 impl Session {
-    pub fn new() -> Result<Self> {
+    // An idle prompt has an ID and a lock, but no saved files until it is used.
+    pub fn reserve(interactive: bool) -> Result<Self> {
         let tmp = tempfile::Builder::new()
             .prefix("")
             .rand_bytes(10)
@@ -304,13 +356,33 @@ impl Session {
             .file_name()
             .and_then(|n| n.to_str())
             .context("invalid session name")?;
-        let session = Self {
-            info: Info::new(id.to_owned())?,
+        let mut info = Info::new(id.to_owned())?;
+        info.interactive = Some(interactive);
+        Ok(Self {
+            info,
             transcript: Transcript::new(dir),
             _lock: lock(dir)?,
-        };
-        let _ = tmp.keep();
-        Ok(session)
+            reservation: Some(tmp),
+        })
+    }
+
+    pub fn reserved(&self) -> bool {
+        self.reservation.is_some()
+    }
+
+    pub fn keep(&mut self) {
+        if let Some(dir) = self.reservation.take() {
+            let _ = dir.keep();
+        }
+    }
+
+    pub fn initialize(&mut self) -> Result<()> {
+        if self.reservation.is_some() {
+            self.transcript.append(vec![])?;
+            self.save_info()?;
+            self.keep();
+        }
+        Ok(())
     }
 
     pub fn open(id: &str) -> Result<Self> {
@@ -322,6 +394,7 @@ impl Session {
             info,
             transcript,
             _lock: guard,
+            reservation: None,
         })
     }
 
@@ -358,14 +431,25 @@ impl Session {
         self.save_info()
     }
 
-    pub fn fork(&self) -> Result<Self> {
-        let mut branch = Self::new()?;
+    pub fn record_edit(&mut self, note: &str) -> Result<()> {
+        self.info.context_edits = self.info.context_edits.saturating_add(1);
+        self.event("context_edit", note);
+        self.save_info()
+    }
+
+    pub fn fork(&self, config: Option<&crate::config::Config>) -> Result<Self> {
+        let mut branch = Self::reserve(false)?;
         branch.info = Info {
             id: branch.info.id,
             created_at: branch.info.created_at,
             updated_at: branch.info.updated_at,
             parent: Some(self.info.id.clone()),
-            title: format!("{} (branch)", self.info.title),
+            status: None,
+            title: if self.info.title.is_empty() {
+                String::new()
+            } else {
+                format!("{} (branch)", self.info.title)
+            },
             ..self.info.clone()
         };
         branch.transcript.copy_from(&self.transcript)?;
@@ -375,7 +459,19 @@ impl Session {
                 write(&branch.transcript.dir.join(name), &bytes)?;
             }
         }
+        self.visit_history(|item| {
+            if let Some(name) = item["output_file"].as_str()
+                && let Some(text) = crate::bash::capture(&self.transcript.dir, name)
+                && let Err(e) = write(&branch.transcript.dir.join(name), text.as_bytes())
+            {
+                crate::tui::line!("novi: branch kept the journal excerpt: {e}");
+            }
+        })?;
+        if let Some(cfg) = config {
+            branch.info.remember(cfg);
+        }
         branch.save_info()?;
+        branch.keep();
         Ok(branch)
     }
 
@@ -414,7 +510,7 @@ impl Session {
                     .iter()
                     .any(|item| item["type"] == "function_call_output" && item["call_id"] == id)
                 {
-                    items.push(json!({"type":"function_call_output","call_id":id,"output":"[interrupted; result unknown. Check effects before retrying.]"}));
+                    items.push(crate::transcript::unknown_result(&id));
                 }
             }
             self.append(items)?;
@@ -440,6 +536,7 @@ impl Session {
             self.info.last_context_tokens = None;
         }
         self.info.model = model.to_owned();
+        self.info.remember(&service.config);
         let mut item = message("user", task);
         let parts = item["content"]
             .as_array_mut()
@@ -448,8 +545,15 @@ impl Session {
             let url = crate::tui::fit_image(url, service.config.image_limit)?;
             parts.push(json!({"type":"input_image","image_url":url}));
         }
-        if draft.images().next().is_some() {
-            let entry = crate::attachments::journal(&self.transcript.dir, &item, draft, service)?;
+        if draft.queued || draft.shared_shell || draft.images().next().is_some() {
+            let mut entry =
+                crate::attachments::journal(&self.transcript.dir, &item, draft, service)?;
+            if draft.shared_shell {
+                entry["input_history"] = json!("");
+                entry["source"] = json!("shell");
+            } else if draft.queued {
+                entry["source"] = json!("queue");
+            }
             self.append_record(vec![item], Some(entry))
         } else {
             self.append(vec![item])
@@ -459,7 +563,29 @@ impl Session {
     pub fn append(&mut self, items: Vec<Value>) -> Result<()> {
         self.append_record(items, None)
     }
-    fn append_record(&mut self, items: Vec<Value>, entry: Option<Value>) -> Result<()> {
+    fn append_record(&mut self, mut items: Vec<Value>, entry: Option<Value>) -> Result<()> {
+        let mut journal = self.journal()?;
+        for item in &mut items {
+            record(&mut journal, entry.as_ref().unwrap_or(item))?;
+            if item["role"] == "user"
+                && let Some(obj) = item.as_object_mut()
+            {
+                obj.remove("source");
+            }
+            // Local output references may survive a pending batch recovery but
+            // must never appear in the API transcript.
+            if item["type"] == "function_call_output"
+                && let Some(obj) = item.as_object_mut()
+            {
+                obj.remove("output_file");
+            }
+        }
+        self.transcript.append(items)?;
+        self.info.updated_at = Utc::now();
+        self.save_info()
+    }
+
+    fn journal(&self) -> Result<File> {
         let path = self.transcript.dir.join("history.jsonl");
         let mut journal = crate::platform::private_file()
             .append(true)
@@ -471,24 +597,16 @@ impl Session {
                 record(&mut journal, item)?;
             }
         }
-        for item in &items {
-            record(&mut journal, entry.as_ref().unwrap_or(item))?;
-        }
-        self.transcript.append(items)?;
-        self.info.updated_at = Utc::now();
-        self.save_info()
+        Ok(journal)
     }
-
-    // UI receipts are journal-only. They never enter the editable transcript.
-    pub fn receipt(&self, note: &str) -> Result<()> {
-        let mut journal = crate::platform::private_file()
-            .append(true)
-            .open(self.transcript.dir.join("history.jsonl"))?;
-        ensure!(journal.metadata()?.is_file(), "invalid journal");
-        record(
-            &mut journal,
-            &serde_json::json!({"type":"receipt","note":note}),
-        )
+    // Local events never enter the editable transcript or the next model request.
+    pub fn event(&self, kind: &str, note: &str) {
+        if let Err(err) = self
+            .journal()
+            .and_then(|mut file| record(&mut file, &json!({"type":kind,"note":note})))
+        {
+            crate::tui::line!("novi: could not record {kind}: {err}");
+        }
     }
     pub fn visit_history(&self, mut visit: impl FnMut(&Value)) -> Result<()> {
         if !visit_journal(&self.transcript.dir, &mut visit)? {
@@ -554,19 +672,51 @@ pub fn replies(info: &Info) -> Result<Vec<String>> {
 
 fn record(file: &mut File, item: &Value) -> Result<()> {
     if item["type"] != "reasoning" && item["role"] != "developer" {
-        writeln!(file, "{}", item)?;
+        let mut entry = item.clone();
+        if let Some(map) = entry.as_object_mut() {
+            for k in [
+                "reasoning_content",
+                "reasoning_details",
+                "encrypted_content",
+                "signature",
+            ] {
+                map.remove(k);
+            }
+        }
+        if entry.is_object() {
+            entry["recorded_at"] =
+                json!(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        }
+        writeln!(file, "{entry}")?;
     }
     Ok(())
 }
 
 pub(crate) fn render(out: &mut String, item: &Value) {
-    if item["type"] == "receipt" {
+    if matches!(
+        item["type"].as_str(),
+        Some(
+            "summary"
+                | "receipt"
+                | "view_image"
+                | "context_edit"
+                | "tool_result_repair"
+                | "reasoning_strip"
+                | "image_strip"
+                | "compaction"
+                | "compaction_failed"
+        )
+    ) {
         if let Some(note) = item["note"].as_str() {
             out.push_str(&format!("> {}\n\n", crate::style::single(note)));
         }
     } else if matches!(item["role"].as_str(), Some("user" | "assistant")) {
         let role = if item["role"] == "user" {
-            "You"
+            match item["source"].as_str() {
+                Some("queue") => "You · queued",
+                Some("shell") => "You · shared command",
+                _ => "You",
+            }
         } else {
             "novi"
         };
@@ -583,13 +733,95 @@ pub(crate) fn render(out: &mut String, item: &Value) {
     }
 }
 
+// Keep local commands separate from the API journal. A bounded file per cwd
+// avoids storing cross-project entries in the active project's history.
+fn inputs_path(cwd: &Path) -> Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    Ok(directory(home()?.join("inputs"))?.join(format!(
+        "{:x}.json",
+        Sha256::digest(cwd.as_os_str().as_encoded_bytes())
+    )))
+}
+fn inputs(path: &Path) -> Result<Vec<String>> {
+    let Some(bytes) = read(path)? else {
+        return Ok(vec![]);
+    };
+    let values: Vec<String> = serde_json::from_slice(&bytes)?;
+    ensure!(values.len() <= 300, "invalid input history");
+    Ok(values
+        .into_iter()
+        .filter(|s| {
+            s.len() <= 65536
+                && !s.trim_start().starts_with("!!")
+                && !s.trim_start().starts_with("/login")
+                && !s.trim_start().starts_with("/logout")
+        })
+        .map(|s| crate::style::clean(&s))
+        .collect())
+}
+pub fn remember_input(text: &str) -> Result<()> {
+    let trimmed = text.trim_start();
+    if trimmed.is_empty()
+        || text.len() > 65536
+        || trimmed.starts_with("!!")
+        || trimmed.starts_with("/login")
+        || trimmed.starts_with("/logout")
+        || matches!(trimmed, "/quit" | "/exit")
+        || crate::bash::redact_output(text) != text
+    {
+        return Ok(());
+    }
+    for (key, value) in env::vars_os() {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        if ["KEY", "TOKEN", "SECRET", "PASSWORD"]
+            .iter()
+            .any(|s| name.contains(s))
+            && let Some(v) = value.to_str()
+            && !v.is_empty()
+            && text.contains(v)
+        {
+            return Ok(());
+        }
+    }
+    let path = inputs_path(&env::current_dir()?)?;
+    let guard = crate::platform::private_file()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))?;
+    guard.try_lock()?;
+    let mut history = inputs(&path)?;
+    history.retain(|s| s != text);
+    history.push(text.into());
+    history.drain(..history.len().saturating_sub(300));
+    write(&path, &serde_json::to_vec(&history)?)
+}
 // Read user journals in project order. Other folders are opt-in.
 pub fn input_history(all: bool) -> Result<Vec<String>> {
     let mut history = Vec::new();
     let cwd = env::current_dir()?;
+    let mut loaded = HashSet::new();
+    let mut load = |dir: &Path, history: &mut Vec<String>| {
+        if loaded.insert(dir.to_path_buf())
+            && let Ok(lines) = inputs_path(dir).and_then(|p| inputs(&p))
+        {
+            for text in lines.into_iter().rev() {
+                if !history.contains(&text) && history.len() < 300 {
+                    history.push(text);
+                }
+            }
+        }
+    };
+    load(&cwd, &mut history);
     let mut rows = list(all, false)?;
     rows.sort_by_key(|r| r.cwd.as_ref() != Some(&cwd));
     for row in rows.into_iter().take(100) {
+        if let Some(dir) = &row.cwd {
+            load(dir, &mut history);
+        }
+        if history.len() >= 300 {
+            break;
+        }
         let path = root(false)?.join(row.id).join("history.jsonl");
         let Ok(file) = crate::platform::private_file().read(true).open(path) else {
             continue;

@@ -1,7 +1,8 @@
+pub(crate) mod events;
 pub(crate) mod interactive;
 use crate::{
     agent::Agent,
-    config::Config,
+    config::{Config, Overrides},
     read_input,
     session::{self, Session},
     style::{Theme, Ui, clean},
@@ -9,7 +10,7 @@ use crate::{
     ui::Footer,
 };
 use anyhow::{Context, Result, bail, ensure};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::{
     env,
     io::{self, IsTerminal, Write},
@@ -26,35 +27,49 @@ struct Cli {
     /// Allow Bash commands without confirmation (no sandbox)
     #[arg(long)]
     yes: bool,
-    /// Run one non-interactive task
+    /// Run one non-interactive task (use -p - to read stdin)
     #[arg(short = 'p', long)]
     print: bool,
-    /// Emit newline-delimited JSON events instead of plain answers
-    #[arg(long, requires = "print")]
-    json: bool,
+    /// Emit schema 1 newline-delimited JSON events instead of plain answers
+    #[arg(long = "json", requires = "print")]
+    task_json: bool,
+    /// Use the original novi JSON event names and success status
+    #[arg(long, requires = "print", conflicts_with = "task_json")]
+    json_legacy: bool,
     /// Load this repository's instructions, skills and command templates
     #[arg(long)]
     trust_project: bool,
     /// Override the configured model for this process
     #[arg(long)]
     model: Option<String>,
-    /// Continue the latest session in this directory
+    #[command(flatten)]
+    overrides: Overrides,
+    /// Continue the latest session here (interactive sessions in the TUI); start fresh if none
     #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
     cont: bool,
     /// Resume a unique ID or prefix, or pick from this directory
     #[arg(long, value_name = "ID")]
     resume: Option<Option<String>>,
     /// Continue in a copy of the selected session
-    #[arg(long)]
+    #[arg(long, visible_alias = "fork-session")]
     fork: bool,
     #[command(subcommand)]
     command: Option<Command>,
-    #[arg(trailing_var_arg = true)]
+    /// Task text; use -- before literal options
     task: Vec<String>,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Configure or select a connection in a terminal
+    Login(crate::account::Login),
+    /// Disconnect a saved account in a terminal
+    Logout {
+        service: Option<String>,
+        profile: Option<String>,
+    },
+    /// Show local connection and credential sources without making a request
+    Status,
     /// List or manage saved sessions locally, without calling a model
     Sessions(Sessions),
     /// Serve one ACP v1 text session over stdio in this directory
@@ -62,9 +77,10 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
-    /// List configured stdio servers, inspect tools or make one call
-    #[command(subcommand)]
+    /// Manage MCP servers, inspect tools or make one call
     Mcp(crate::extensions::Mcp),
+    /// List available skills locally, without contacting a model
+    Skills,
     /// List models from the configured service
     Models,
     /// Verify connectivity by listing models
@@ -226,7 +242,7 @@ impl Sessions {
             ),
             Action::Export { id, output, html } => export(&Session::open(&id)?, output, html)?,
             Action::Rename { id, title } => Session::open(&id)?.rename(&title.join(" "))?,
-            Action::Fork { id } => println!("{}", Session::open(&id)?.fork()?.info.id),
+            Action::Fork { id } => println!("{}", Session::open(&id)?.fork(None)?.info.id),
             Action::Rm { id, yes } => {
                 let session = Session::open(&id)?;
                 let id = &session.info.id;
@@ -243,16 +259,25 @@ impl Sessions {
     }
 }
 
-async fn pick(ui: Ui) -> Result<String> {
+fn candidates(all: bool, current: Option<&str>) -> Result<Vec<session::Info>> {
+    let mut rows = session::list(all, false)?;
+    rows.retain(|row| Some(row.id.as_str()) != current && (all || row.interactive != Some(false)));
+    Ok(rows)
+}
+
+async fn pick(ui: Ui, current: Option<&str>) -> Result<Option<String>> {
     let mut all = false;
     if tui::active() {
         loop {
-            let rows = session::list(all, false)?;
-
-            let action = tui::read(ui, Footer::idle(""), Some(&rows))
-                .await?
-                .context("cancelled")?
-                .text;
+            let rows = candidates(all, current)?;
+            if current.is_none() && !all && rows.is_empty() {
+                ui.notice("No earlier session in this directory; starting a new one.");
+                return Ok(None);
+            }
+            let Some(line) = tui::read(ui, Footer::idle(""), Some(&rows)).await? else {
+                return Ok(None);
+            };
+            let action = line.text;
             if action == "toggle-all" {
                 all = !all;
                 continue;
@@ -270,47 +295,74 @@ async fn pick(ui: Ui) -> Result<String> {
                 Session::open(id)?.rename(title)?;
                 continue;
             }
-            return Ok(action);
+            return Ok(Some(action));
         }
     }
-    let rows = session::list(false, false)?;
-    ensure!(
-        !rows.is_empty(),
-        "no sessions here; try novi sessions --all"
-    );
+    let rows = candidates(false, current)?;
+    if rows.is_empty() {
+        ui.notice("No earlier sessions here; try novi sessions --all");
+        return Ok(None);
+    }
     for (i, row) in rows.iter().enumerate() {
         tui::line!("{:3}  {}", i + 1, row.label());
     }
     eprint!("Session number or ID (Enter cancels): ");
     let line = read_input(false).await?;
     let value = line.trim();
-    ensure!(!value.is_empty(), "cancelled");
+    if value.is_empty() {
+        return Ok(None);
+    }
     if let Ok(n) = value.parse::<usize>()
         && let Some(row) = n.checked_sub(1).and_then(|i| rows.get(i))
     {
-        return Ok(row.id.clone());
+        return Ok(Some(row.id.clone()));
     }
-    Ok(value.to_owned())
+    Ok(Some(value.to_owned()))
 }
 
 struct Console {
+    interactive: bool,
     ui: Ui,
     yes: bool,
     terminal: bool,
     max_turns: usize,
     active: Option<Agent>,
+    pending: Option<Session>,
     project: crate::project::Project,
+    initial_model: Option<String>,
+    overrides: Overrides,
     model: Option<String>,
     effort: Option<Option<String>>,
 }
 
 impl Console {
+    async fn change_account(&mut self, arg: &str, login: bool) -> Result<()> {
+        let before = crate::config::connection()?.map(|s| s.account());
+        crate::account::change(arg, login).await?;
+        if before != crate::config::connection()?.map(|s| s.account()) {
+            self.model = self.initial_model.clone();
+            self.effort = None;
+            if let Some(agent) = &self.active {
+                if agent.session.info.turns > 0 || !agent.session.transcript.items().is_empty() {
+                    self.ui
+                        .notice("Current conversation keeps its connection · /new to switch");
+                    return Ok(());
+                }
+                self.new_session()?;
+            }
+            tui::reset_image_budget(self.model.as_deref())?;
+            self.ui
+                .notice(&self.overrides.label(self.model.as_deref())?);
+            tui::refresh_footer();
+        }
+        Ok(())
+    }
     async fn submit_interactive(&mut self, task: &str, draft: tui::Draft) -> Result<()> {
         if let Err(err) = self.agent() {
             let missing = err.is::<crate::config::MissingCredential>();
             tui::failed(self.ui, &err);
             tui::refill(draft);
-            if missing && let Err(e) = crate::account::change("", true).await {
+            if missing && let Err(e) = self.change_account("", true).await {
                 self.ui.notice(&e.to_string());
             }
             self.ui
@@ -318,6 +370,9 @@ impl Console {
             return Ok(());
         }
         if let Err(err) = tui::work(false, Box::pin(self.send(task, draft))).await {
+            if let Some(a) = &mut self.active {
+                a.finish_turn("interrupted").await?;
+            }
             self.failed(&err)?;
             if err
                 .downcast_ref::<crate::model::ApiError>()
@@ -334,25 +389,23 @@ impl Console {
             active.session.recover()?;
             active.keep_interrupted()?;
             let note = if err.to_string().starts_with("Interrupted") {
-                "Interrupted"
+                "Interrupted".into()
             } else {
-                "Turn failed"
+                let reason = active
+                    .model
+                    .redact(crate::bash::redact_output(&err.to_string()));
+                format!(
+                    "Turn failed · {}",
+                    crate::style::fit(&crate::style::single(&reason), 256)
+                )
             };
-            if let Err(e) = active.session.receipt(note) {
-                self.ui
-                    .notice(&format!("Could not record turn outcome: {e}"));
-            }
+            active.session.event("receipt", &note);
         }
         tui::failed(self.ui, err);
         Ok(())
     }
     fn switch(&mut self, session: Session, mut config: Config) -> Result<()> {
-        if let Some(model) = &self.model {
-            config.select(model)?;
-        }
-        if let Some(effort) = &self.effort {
-            config.reasoning_effort = effort.clone();
-        }
+        config.progress_updates.get_or_insert(self.interactive);
         self.active = Some(Agent::new(
             session,
             config,
@@ -362,37 +415,96 @@ impl Console {
             self.ui,
             &self.project.context,
         )?);
+        self.pending = None;
         Ok(())
     }
 
     fn current(&mut self) -> Result<&mut Session> {
-        self.active
-            .as_mut()
-            .map(|a| &mut a.session)
-            .context("no session; send a message or use /resume")
+        if let Some(agent) = &mut self.active {
+            return Ok(&mut agent.session);
+        }
+        if self.pending.is_none() {
+            self.pending = Some(Session::reserve(self.interactive)?);
+        }
+        let session = self.pending.as_mut().context("no session")?;
+        session.initialize()?;
+        Ok(session)
     }
 
-    fn resume(&mut self, id: &str, fork: bool) -> Result<()> {
+    fn new_session(&mut self) -> Result<()> {
+        let pending = Session::reserve(self.interactive)?;
+        self.active = None;
+        self.model = self.initial_model.clone();
+        self.effort = None;
+        tui::reset_image_budget(self.model.as_deref())?;
+        tui::clear();
+        self.ui.notice(&format!(
+            "New session {} · empty context; previous session kept",
+            pending.info.id
+        ));
+        self.pending = Some(pending);
+        Ok(())
+    }
+
+    fn show_history(&self, source: Option<&str>) {
+        if !self.terminal {
+            return;
+        }
+        tui::clear();
+        if let Some(agent) = &self.active {
+            tui::session_status(&agent.session.info, &agent.model.config);
+            self.ui.resume(&agent.session, &agent.footer());
+            if agent.session.info.cwd.is_none() {
+                self.ui
+                    .notice("Legacy session: the next message binds it to this directory");
+            }
+        } else if let Some(session) = &self.pending {
+            self.ui.resume(session, &Footer::idle("not connected"));
+        }
+        if let Some(id) = source {
+            self.ui.notice(&format!("Branched from {id}"));
+        }
+    }
+
+    async fn resume(&mut self, id: &str, fork: bool) -> Result<()> {
         if self
             .active
             .as_ref()
             .is_some_and(|a| a.session.info.id == id)
-            && !fork
+            || self.pending.as_ref().is_some_and(|s| s.info.id == id)
         {
             self.ui.notice("Already in this session");
             return Ok(());
         }
         let session = Session::open(id)?;
-        session.check_cwd()?;
-        let config = Config::load()?;
-        if session.info.cwd.is_none() {
-            tui::line!("legacy session: next message binds it to this directory");
+        let source = session.info.id.clone();
+        if self.interactive
+            && session.info.interactive == Some(true)
+            && session.info.selection.is_none()
+            && session.info.turns == 0
+            && session.transcript.items().is_empty()
+        {
+            session.check_cwd()?;
+            self.pending = Some(if fork { session.fork(None)? } else { session });
+            self.active = None;
+        } else {
+            if self.overrides.connection() {
+                self.ui
+                    .notice("Ignoring connection overrides for a resumed session");
+            }
+            let mut config = Config::for_session(&session, self.initial_model.as_deref()).await?;
+            config.override_effort(self.overrides.effort.as_deref())?;
+            let session = if fork {
+                session.fork(Some(&config))?
+            } else {
+                session
+            };
+            self.switch(session, config)?;
         }
-        if self.terminal {
-            tui::clear();
-            self.ui.resume(&session);
-        }
-        self.switch(if fork { session.fork()? } else { session }, config)
+        self.model = self.initial_model.clone();
+        self.effort = None;
+        self.show_history(fork.then_some(&source));
+        Ok(())
     }
 
     async fn local(&mut self, line: &str) -> Result<()> {
@@ -401,11 +513,21 @@ impl Console {
         match cmd {
             "/help" => tui::help(self.ui),
             "/mcp" => interactive::mcp(arg).await?,
-            "/login" | "/logout" => crate::account::change(arg, cmd == "/login").await?,
+            "/login" | "/logout" => {
+                self.change_account(arg, cmd == "/login").await?;
+            }
             "/thinking" => tui::thinking(arg).await?,
             "/effort" => self.effort(arg).await?,
             "/model" => self.choose_model(arg).await?,
-            "/copy" => interactive::copy(arg, &session::replies(&self.current()?.info)?).await?,
+            "/copy" => {
+                let replies = self
+                    .active
+                    .as_ref()
+                    .map(|a| session::replies(&a.session.info))
+                    .transpose()?
+                    .unwrap_or_default();
+                interactive::copy(arg, &replies).await?;
+            }
             "/vim" => self
                 .ui
                 .notice(if tui::vim(arg)? { "Vim on" } else { "Vim off" }),
@@ -429,8 +551,23 @@ impl Console {
                 self.ui.notice(&format!("{count} skills"));
             }
             "/status" | "/usage" => {
+                if let Some(s) = &self.pending {
+                    tui::line!("  Session ID    {}", s.info.id);
+                }
+                if self.active.is_none() && cmd == "/usage" {
+                    self.ui
+                        .notice("This session · 0 model calls · 0 in · 0 cached · 0 out · $0.00");
+                    return Ok(());
+                }
                 if self.active.is_none() && cmd == "/status" {
-                    let cfg = Config::load()?;
+                    tui::line!("  Accounts      {}", crate::config::account_status()?);
+                    let cfg = self.current_config()?;
+                    if cfg.chatgpt {
+                        tui::line!(
+                            "  Signed in     {}",
+                            crate::account::chatgpt::identity(&cfg.profile)?
+                        );
+                    }
                     self.ui.notice(&format!(
                         "{} · {} · {} · credential {} · {} extensions",
                         self.model.as_ref().unwrap_or(&cfg.model),
@@ -455,6 +592,13 @@ impl Console {
                 }
                 if cmd == "/status" {
                     let cfg = &agent.model.config;
+                    if cfg.chatgpt {
+                        tui::line!(
+                            "  Signed in     {}",
+                            crate::account::chatgpt::identity(&cfg.profile)?
+                        );
+                    }
+                    tui::line!("  Accounts      {}", crate::config::account_status()?);
                     tui::line!(
                         "  Extras        {} MCP servers · {} skills",
                         crate::config::servers()?.len(),
@@ -495,23 +639,33 @@ impl Console {
                     tui::line!("{}", row.label());
                 }
             }
-            "/new" | "/clear" if arg.is_empty() => {
-                self.active = None;
-                tui::clear();
-                self.ui.notice("empty context; previous session kept");
-            }
+            "/new" | "/clear" if arg.is_empty() => self.new_session()?,
             "/resume" => {
+                let current = self
+                    .active
+                    .as_ref()
+                    .map(|a| &a.session)
+                    .or(self.pending.as_ref());
                 let id = if arg.is_empty() {
-                    pick(self.ui).await?
+                    pick(self.ui, current.map(|s| s.info.id.as_str())).await?
                 } else {
-                    arg.to_owned()
+                    Some(arg.to_owned())
                 };
-                self.resume(&id, false)?;
+                if let Some(id) = id {
+                    self.resume(&id, false).await?;
+                }
             }
             "/fork" | "/branch" => {
-                let branch = self.current()?.fork()?;
-                let id = branch.info.id.clone();
-                self.switch(branch, Config::load()?)?;
+                let source = self.current()?.info.id.clone();
+                if let Some(agent) = &self.active {
+                    let config = agent.model.config.clone();
+                    let branch = agent.session.fork(Some(&config))?;
+                    self.switch(branch, config)?;
+                } else {
+                    self.pending = Some(self.current()?.fork(None)?);
+                }
+                self.show_history(Some(&source));
+                let id = self.current()?.info.id.clone();
                 self.ui.notice(&format!("Forked into session {id}"));
             }
             "/rename" => self.current()?.rename(arg)?,
@@ -525,18 +679,25 @@ impl Console {
                 export(session, target, false)?;
             }
             "/context" if tui::active() && arg.is_empty() => {
-                let agent = self
-                    .active
-                    .as_mut()
-                    .context("no session; send a message or use /resume")?;
-                let path = agent.session.transcript.path();
+                let session = self.current()?;
+                let path = session.transcript.path();
                 // Reject missing files and symlinks before handing a path to the editor.
                 session::read(&path)?.context("missing transcript.json")?;
                 let result = tui::edit(&path).await;
-                let changed = agent.session.transcript.refresh()?;
+                let changed = session.transcript.refresh()?;
                 if changed {
-                    agent.estimate_context(false);
-                    agent.session.save_info()?;
+                    if let Some(agent) = &mut self.active {
+                        agent.estimate_context(false, true)?;
+                    } else if let Some(session) = &mut self.pending
+                        && let Some((before, after)) = session.transcript.take_edit()
+                    {
+                        let note = format!(
+                            "You edited context · {} → {} items",
+                            before.items, after.items
+                        );
+                        session.record_edit(&note)?;
+                        self.ui.notice(&note);
+                    }
                 }
                 result?;
                 self.ui.notice(if changed {
@@ -582,6 +743,8 @@ impl Console {
                 confirm_delete(&id, self.terminal).await?;
                 self.current()?.trash()?;
                 self.active = None;
+                self.pending = None;
+                tui::clear();
                 tui::line!("moved to trash; restore with novi sessions restore {id}");
             }
             _ => bail!(
@@ -615,14 +778,20 @@ impl Console {
     }
     fn agent(&mut self) -> Result<&mut Agent> {
         if self.active.is_none() {
-            let config = Config::load()?;
-            self.switch(Session::new()?, config)?;
+            let config = self.current_config()?;
+            let session = match self.pending.take() {
+                Some(s) => s,
+                None => Session::reserve(self.interactive)?,
+            };
+            self.switch(session, config)?;
         }
         self.active.as_mut().context("no active session")
     }
     async fn send(&mut self, task: &str, mut draft: tui::Draft) -> Result<()> {
         let ui = self.ui;
-        let agent = self.agent()?;
+        self.agent()?;
+        let agent = self.active.as_mut().context("missing agent")?;
+        agent.model.set_context(&self.project.context);
         let mut task = task.to_owned();
         loop {
             agent.submit(&task, &draft).await?;
@@ -632,10 +801,11 @@ impl Console {
             }
             draft = tui::Draft::default();
             let mut lines = vec![];
-            for line in queued {
-                lines.push(literal_task(line.expanded().trim()).to_owned());
-                draft.append(line);
+            for item in queued {
+                lines.push(item.message);
+                draft.append(item.draft);
             }
+            draft.queued = true;
             task = lines.join("\n\n");
             ui.user(&draft.text);
             for label in draft.labels() {
@@ -654,7 +824,29 @@ pub fn literal_task(text: &str) -> &str {
 }
 
 pub async fn run() -> Result<()> {
-    let args = Cli::parse();
+    // In print mode every positional word belongs to the task, even if it
+    // is also a subcommand. Let clap parse the flags on either side of it.
+    let print = env::args_os().skip(1).take_while(|s|s!="--").any(|s|s=="-p" || s=="--print");
+    let matches=Cli::command().args_conflicts_with_subcommands(print).get_matches();
+    let args=Cli::from_arg_matches(&matches).unwrap_or_else(|e|e.exit());
+    let legacy = args.json_legacy;
+    let json = args.command.is_none() && args.print && (args.task_json || legacy);
+    let task = async {
+        // Drop the active task before reporting cancellation or emitting the final result.
+        tokio::select! {
+            biased;
+            _ = tokio::signal::ctrl_c() => Err(io::Error::new(io::ErrorKind::Interrupted,"interrupted").into()),
+            result = execute(args) => result,
+        }
+    };
+    if json {
+        events::run(task, legacy).await
+    } else {
+        task.await
+    }
+}
+
+async fn execute(args: Cli) -> Result<()> {
     let terminal = !args.print && io::stdin().is_terminal() && io::stderr().is_terminal();
     if let Some(command) = args.command {
         ensure!(
@@ -663,16 +855,40 @@ pub async fn run() -> Result<()> {
                 && !args.fork
                 && !args.cont
                 && args.resume.is_none()
-                && !args.trust_project
-                && args.model.is_none(),
+                && (!args.trust_project || matches!(command, Command::Skills))
+                && args.model.is_none()
+                && !args.overrides.connection()
+                && args.overrides.effort.is_none(),
             "task options cannot be used with subcommands"
         );
         match command {
+            Command::Login(options) => return options.run(true, terminal).await,
+            Command::Logout { service, profile } => {
+                return crate::account::Login::logout(service, profile, terminal).await;
+            }
+            Command::Status => {
+                println!(
+                    "New sessions · {}",
+                    crate::style::single(&Overrides::default().label(None)?)
+                );
+                println!("Accounts · {}", crate::config::account_status()?);
+            }
+            Command::Skills => {
+                let project = crate::project::Project::load(args.trust_project)?;
+                print!("{}", project.skill_list());
+            }
             Command::Sessions(sessions) => return sessions.run(terminal).await,
             Command::Acp { yes } => return crate::acp::run(yes, max_turns()?).await,
-            Command::Mcp(mcp) => println!("{}", serde_json::to_string_pretty(&mcp.run().await?)?),
+            Command::Mcp(mcp) => return mcp.run().await,
             Command::Models | Command::Check => {
-                let models = crate::model::catalog(&Config::load()?).await?;
+                let cfg = Config::load()?;
+                let models = if matches!(command, Command::Models)
+                    && let Some(c) = cfg.service.as_ref().filter(|s| !s.models.is_empty())
+                {
+                    c.models.clone()
+                } else {
+                    crate::model::catalog(&cfg).await?
+                };
                 if matches!(command, Command::Check) {
                     println!("OK · {} models", models.len());
                 } else {
@@ -717,29 +933,17 @@ pub async fn run() -> Result<()> {
         "--fork requires --resume or -c"
     );
     let max_turns = max_turns()?;
-    let (theme, label) = crate::config::appearance()
+    let (theme, label) = args
+        .overrides
+        .appearance()
         .unwrap_or_else(|_| (Default::default(), "configure ~/.novi/config.json".into()));
     let ui = Ui::new(theme);
     ensure!(
         !args.print || !args.task.is_empty() || !io::stdin().is_terminal(),
         "-p needs a task or piped input"
     );
-    let json = args.json;
     let interactive = terminal && (args.task.is_empty() || io::stdout().is_terminal());
     let app = conversation(args, terminal, max_turns, ui, &label);
-    if json {
-        return EVENTS
-            .scope((), async {
-                let result = app.await;
-                if let Err(err) = &result {
-                    emit(serde_json::json!({
-                        "type": "result", "status": "error", "error": clean(&err.to_string())
-                    }))?;
-                }
-                result
-            })
-            .await;
-    }
     if ui.live && interactive {
         tui::run(ui, &label, app).await
     } else {
@@ -756,7 +960,11 @@ async fn conversation(
 ) -> Result<()> {
     if tui::active() {
         ui.banner(args.yes);
-        let connection = crate::config::connection_label(args.model.as_deref())?;
+        let connection = if args.cont || args.resume.is_some() {
+            Overrides::default().label(args.model.as_deref())?
+        } else {
+            args.overrides.label(args.model.as_deref())?
+        };
         ui.notice(&connection);
         if connection.ends_with(" · no key") {
             ui.notice("Use /login to set up credentials");
@@ -771,7 +979,10 @@ async fn conversation(
     let project = crate::project::Project::load(args.trust_project)?;
     tui::project(&project);
     let mut console = Console {
+        interactive: tui::active() || terminal && args.task.is_empty(),
         project,
+        initial_model: args.model.clone(),
+        overrides: args.overrides,
         model: args.model,
         effort: None,
         ui,
@@ -779,43 +990,50 @@ async fn conversation(
         terminal,
         max_turns,
         active: None,
+        pending: None,
     };
     if let Some(model) = &console.model {
-        tui::image_budget(model)?;
+        tui::reset_image_budget(Some(model))?;
     }
-    if let Some(id) = args.resume {
-        let id = match id {
-            Some(id) => id,
+    let selected = if let Some(id) = args.resume {
+        match id {
+            Some(id) => Some(id),
             None => {
                 ensure!(terminal, "--resume requires an ID without a terminal");
-                pick(ui).await?
+                pick(ui, None).await?
             }
-        };
-        console.resume(&id, args.fork)?;
+        }
     } else if args.cont {
         let latest = session::list(false, false)?
             .into_iter()
-            .next()
-            .context("no previous session in this directory")?;
-        console.resume(&latest.id, args.fork)?;
+            .find(|i| !console.interactive || i.interactive != Some(false));
+        if latest.is_none() {
+            ensure!(!args.fork, "no previous session in this directory to fork");
+            ui.notice("No earlier session in this directory; starting a new one.");
+        }
+        latest.map(|s| s.id)
+    } else {
+        None
+    };
+    if let Some(id) = selected {
+        console.resume(&id, args.fork).await?;
+    } else if console.interactive {
+        console.pending = Some(Session::reserve(true)?);
     }
-    if !args.task.is_empty() || !terminal {
-        let task = if args.task.is_empty() {
+    if !tui::active() && (!args.task.is_empty() || !terminal) {
+        let task = if args.print && args.task == ["-"] {
+            read_input(true).await?.trim().to_owned()
+        } else if args.task.is_empty() {
             read_input(true).await?
         } else {
             args.task.join(" ")
         };
         ensure!(!task.trim().is_empty(), "no task given; see novi --help");
         let task = console.project.expand(&task)?.unwrap_or(task);
-        if !tui::active() {
-            return console.send(&task, tui::Draft::default()).await;
-        }
-        ui.user(&task);
-        console
-            .submit_interactive(&task, args.task.join(" ").into())
-            .await?;
+        return console.send(&task, tui::Draft::default()).await;
     }
-
+    let mut warmed = std::collections::HashSet::new();
+    let mut first = (!args.task.is_empty()).then(|| args.task.join(" "));
     loop {
         if let Some(ui) = tui::take_theme() {
             console.ui = ui;
@@ -823,32 +1041,78 @@ async fn conversation(
                 agent.ui = ui;
             }
         }
+        if tui::active() {
+            if let Err(e) = console.project.refresh() {
+                console.ui.notice(&format!("Skill discovery: {e}"));
+            }
+            tui::project(&console.project);
+        }
         let ui = console.ui;
-        let draft = if tui::active() {
+        let draft = if let Some(input) = first.take() {
+            match tui::first_message(input) {
+                Ok(line) => {
+                    if let Err(e) = session::remember_input(&line.history_text()) {
+                        ui.notice(&format!("Input history: {e}"));
+                    }
+                    line
+                }
+                Err(e) => {
+                    ui.notice(&format!("{e:#}"));
+                    continue;
+                }
+            }
+        } else if tui::active() {
             if let Some(a) = &console.active {
                 tui::session_status(&a.session.info, &a.model.config);
+            } else if let Some(session) = &console.pending {
+                tui::pending_session(&session.info);
             }
             let footer = console
                 .active
                 .as_ref()
                 .map(Agent::footer)
                 .unwrap_or_else(|| {
-                    if console.model.is_none() && console.effort.is_some() {
-                        Footer::idle(
-                            &crate::config::appearance()
-                                .map(|v| v.1)
-                                .unwrap_or_else(|_| label.into()),
-                        )
-                    } else if let Some(name) = console.model.as_deref() {
+                    if let Some(name) = console.model.as_deref() {
                         Footer::idle(&crate::config::model_label(
                             name,
-                            console.effort.as_ref().and_then(|s| s.as_deref()),
+                            console
+                                .effort
+                                .as_ref()
+                                .map_or(console.overrides.effort.as_deref(), |e| e.as_deref()),
                         ))
                     } else {
-                        Footer::idle(label)
+                        Footer::idle(
+                            &console
+                                .overrides
+                                .appearance()
+                                .map(|p| p.1)
+                                .unwrap_or_else(|_| label.into()),
+                        )
                     }
                 });
-            let read = tui::read(ui, footer, None);
+            let warm = match &console.active {
+                Some(agent) => Some(agent.model.config.clone()),
+                None if console.overrides.connection() => None,
+                None => Config::for_prefetch().ok().flatten().and_then(|mut cfg| {
+                    if let Some(name) = &console.model {
+                        cfg.select(name).ok()?;
+                    }
+                    Some(cfg)
+                }),
+            }
+            .filter(|cfg| {
+                cfg.prefetch
+                    && warmed.insert(cfg.endpoint.clone())
+                    && crate::model::catalog::cached(&cfg.endpoint).is_none()
+            });
+            let read = async {
+                let input = tui::read(ui, footer, None);
+                tokio::pin!(input);
+                if let Some(cfg) = warm {
+                    tokio::select! {biased;line=&mut input=>return line,_=crate::model::catalog(&cfg)=>{}}
+                }
+                input.await
+            };
             tokio::pin!(read);
             let draft = if let Some(agent) = &mut console.active {
                 tokio::select! {biased;line=&mut read=>line?,_=Box::pin(agent.title_while_idle())=>read.await?}
@@ -858,16 +1122,6 @@ async fn conversation(
             let Some(line) = draft else {
                 break;
             };
-            if !line.text.trim().is_empty() {
-                if line.text.trim_start().starts_with("/login ") {
-                    ui.user("/login");
-                } else {
-                    ui.user(&line.text);
-                    for label in line.labels() {
-                        ui.notice(&label);
-                    }
-                }
-            }
             line
         } else {
             eprint!("novi> ");
@@ -877,9 +1131,23 @@ async fn conversation(
             }
             line.into()
         };
+        if tui::active() && !draft.text.trim().is_empty() {
+            if draft.text.trim_start().starts_with("/login ") {
+                ui.user("/login");
+            } else if draft.command().is_some() {
+                tui::line!(
+                    "  {}",
+                    ui.paint(crate::style::Tone::Dim, &clean(&draft.text))
+                );
+            } else {
+                ui.user(&draft.text);
+                for label in draft.labels() {
+                    ui.notice(&label);
+                }
+            }
+        }
         let line = draft.expanded();
-        let slash = draft.text.starts_with('/')
-            && (draft.images().next().is_none() || draft.text.contains(char::is_whitespace));
+        let slash = draft.command().is_some();
         if slash && matches!(line.trim(), "/exit" | "/quit") {
             break;
         }
@@ -893,11 +1161,15 @@ async fn conversation(
             }
             continue;
         }
-        let expanded = match if task.starts_with('/') && !slash {
-            Ok(None)
-        } else {
-            console.project.expand(task)
-        } {
+        if task.contains('/') {
+            if let Err(err) = console.project.refresh() {
+                ui.notice(&err.to_string());
+                tui::refill(draft);
+                continue;
+            }
+            tui::project(&console.project);
+        }
+        let expanded = match console.project.message(&draft) {
             Ok(x) => x,
             Err(e) => {
                 tui::line!("{}", clean(&format!("{e:#}")));
@@ -905,7 +1177,7 @@ async fn conversation(
                 continue;
             }
         };
-        if slash && expanded.is_none() && task.starts_with('/') && !task.starts_with("//") {
+        if expanded.is_none() {
             if !tui::builtin(task.split_whitespace().next().unwrap_or_default()) {
                 tui::refill(draft);
             }
@@ -942,22 +1214,6 @@ async fn conversation(
             "Session saved · {} in · {} out{cost} · novi -c resumes it here (or --resume {})",
             info.input_tokens, info.output_tokens, info.id
         ));
-    }
-    Ok(())
-}
-
-tokio::task_local! {static EVENTS:();}
-pub fn events() -> bool {
-    EVENTS.try_with(|_| ()).is_ok() || crate::acp::active()
-}
-pub fn emit(value: serde_json::Value) -> io::Result<()> {
-    if crate::acp::active() {
-        return crate::acp::event(&value);
-    }
-    if events() {
-        let mut out = io::stdout().lock();
-        writeln!(out, "{value}")?;
-        out.flush()?;
     }
     Ok(())
 }

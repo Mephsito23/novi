@@ -17,16 +17,20 @@ fn decode(url: &str) -> Option<(&str, Vec<u8>)> {
     }
     Some((mime, BASE64_STANDARD.decode(data).ok()?))
 }
-pub fn describe(url: &str) -> String {
-    let Some((_, bytes)) = decode(url) else {
-        return "image".into();
-    };
-    let size = image::ImageReader::new(Cursor::new(&bytes))
+pub fn image_info(url: &str) -> Option<(usize, Option<(u32, u32)>)> {
+    let (_, bytes) = decode(url)?;
+    let dimensions = image::ImageReader::new(Cursor::new(&bytes))
         .with_guessed_format()
         .ok()
-        .and_then(|r| r.into_dimensions().ok())
-        .map_or(String::new(), |(w, h)| format!("{w}×{h} · "));
-    format!("{size}{} KB", bytes.len().div_ceil(1024))
+        .and_then(|r| r.into_dimensions().ok());
+    Some((bytes.len(), dimensions))
+}
+pub fn describe(url: &str) -> String {
+    let Some((bytes, dimensions)) = image_info(url) else {
+        return "image".into();
+    };
+    let size = dimensions.map_or(String::new(), |(w, h)| format!("{w}×{h} · "));
+    format!("{size}{} KB", bytes.div_ceil(1024))
 }
 fn file(dir: &Path, name: &str) -> Result<PathBuf> {
     ensure!(
@@ -144,16 +148,23 @@ impl Session {
     pub fn html(&self) -> Result<String> {
         let title = escape(&self.info.title);
         let mut out = format!(
-            r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none';img-src data:;style-src 'unsafe-inline'"><title>{title}</title><style>body{{color-scheme:light dark;font:16px/1.55 system-ui;margin:3em auto;max-width:54em;padding:0 1em}}article{{border-top:1px solid #8886;padding:1em 0}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}img{{max-width:100%}}figcaption{{opacity:.7}}</style><main><h1>{title}</h1>"#
+            r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="default-src 'none';img-src data:;style-src 'unsafe-inline'"><title>{title}</title><style>
+:root{{color-scheme:light dark;font:16px/1.6 system-ui}}body{{max-width:52rem;margin:3em auto;padding:0 1em;overflow-wrap:anywhere}}article{{border-top:1px solid #8885;padding:1em 0}}time,small,figcaption{{opacity:.7;font-size:.82em}}time{{float:right}}details,pre,blockquote{{background:#8881;padding:.65em 1em;border-radius:.6em}}summary{{cursor:pointer}}pre{{white-space:pre-wrap}}code{{font-size:.94em}}table{{border-collapse:collapse}}td,th{{border:1px solid #8886;padding:.35em .7em}}img{{max-width:100%}}h1,h2,h3{{line-height:1.25}}a{{color:light-dark(#4851ba,#aeb6ff)}}</style><main><h1>{title}</h1><p>{} · {} model calls · {} in · {} out</p>"#,
+            escape(&self.info.model),
+            self.info.calls(),
+            self.info.input_tokens,
+            self.info.output_tokens
         );
+        let mut calls = std::collections::HashMap::new();
         let mut result = Ok(());
         self.visit_history(|item| {
             if result.is_err() {
                 return;
             }
-            let mut text = String::new();
-            crate::session::render(&mut text, item);
-            out += &format!("<article><pre>{}</pre>", escape(&text));
+            let Some(html) = article(&self.transcript.dir, item, &mut calls) else {
+                return;
+            };
+            out += &html;
             if let Some(parts) = item["content"].as_array() {
                 for part in parts.iter().filter(|p| p["type"] == "input_image") {
                     match embedded(&self.transcript.dir, part) {
@@ -170,4 +181,93 @@ impl Session {
         result?;
         Ok(out + "</main></html>\n")
     }
+}
+
+// Use the same checked, redacted capture as Ctrl+O. Keep the exit status
+// separate so that it doesn't count against the 400 lines of command output.
+fn tool_text(dir: &Path, item: &Value, status: &str) -> String {
+    let capture = item["output_file"]
+        .as_str()
+        .and_then(|name| crate::bash::capture(dir, name));
+    let text = capture
+        .as_deref()
+        .or_else(|| item["output"].as_str())
+        .unwrap_or_default();
+    let body = text
+        .rsplit_once('\n')
+        .filter(|(_, last)| !status.is_empty() && *last == status)
+        .map_or(text, |(body, _)| body);
+    let count = body.lines().count();
+    if count <= 400 {
+        return body.to_owned();
+    }
+    let head = body.lines().take(200).collect::<Vec<_>>().join("\n");
+    let tail = body
+        .lines()
+        .skip(count - 200)
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("{head}\n… {} lines …\n{tail}", count - 400)
+}
+
+fn article(
+    dir: &Path,
+    item: &Value,
+    calls: &mut std::collections::HashMap<String, Value>,
+) -> Option<String> {
+    let id = item["call_id"].as_str().unwrap_or_default();
+    let stamp = escape(item["recorded_at"].as_str().unwrap_or_default());
+    let mut body = String::new();
+    if item["type"] == "function_call" {
+        let args = serde_json::from_str::<Value>(item["arguments"].as_str().unwrap_or_default())
+            .unwrap_or_default();
+        calls.insert(id.to_string(), args);
+        return None;
+    } else if item["type"] == "function_call_output" {
+        let args = calls.remove(id).unwrap_or_default();
+        let cmd = escape(args["command"].as_str().unwrap_or("[unknown command]"));
+        let desc = escape(
+            args["description"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Bash"),
+        );
+        let text = item["output"].as_str().unwrap_or_default();
+        let status = text
+            .lines()
+            .last()
+            .filter(|s| s.starts_with('[') && s.ends_with(']'))
+            .unwrap_or_default();
+        let output = tool_text(dir, item, status);
+        let status = escape(status);
+        body += &format!(
+            "<details><summary>{desc} <small>{status}</small></summary><pre><code>$ {cmd}</code></pre><pre>{}</pre></details>",
+            escape(&output)
+        );
+    } else if item["role"] == "assistant" {
+        body += "<b>novi</b>";
+        body += &crate::markdown::html(&crate::session::content_text(&item["content"]));
+    } else if item["role"] == "user" {
+        let label = match item["source"].as_str() {
+            Some("queue") => "You · queued",
+            Some("shell") => "You · shared command",
+            _ => "You",
+        };
+        body += &format!(
+            "<b>{label}</b><pre>{}</pre>",
+            escape(&crate::session::content_text(&item["content"]))
+        );
+    } else if let Some(note) = item["note"].as_str() {
+        body += &if item["type"] == "summary" {
+            format!(
+                "<details><summary>Reasoning summary</summary>{}</details>",
+                crate::markdown::html(note)
+            )
+        } else {
+            format!("<small>{}</small>", escape(note))
+        };
+    } else {
+        return None;
+    }
+    Some(format!("<article><time>{stamp}</time>{body}"))
 }

@@ -40,12 +40,14 @@ struct Bash {
 
 pub async fn invoke(
     call: &Value,
-    dir: &Path,
+    session: &mut crate::session::Session,
     yes: bool,
     terminal: bool,
     ui: crate::style::Ui,
-    cfg: &crate::config::Config,
+    model: &crate::model::Model,
+    cache: &mut Option<crate::model::cache::Cache>,
 ) -> Result<String> {
+    let cfg = &model.config;
     if call["name"] != "bash" {
         return Ok("Unknown tool. Only bash is available; nothing was run.".into());
     }
@@ -65,12 +67,13 @@ pub async fn invoke(
         if let Some(key) = &cfg.key {
             command = command.replace(key, "[redacted]");
         }
-        crate::tui::action(command.lines().next().unwrap_or_default());
-        crate::tui::live_tool(&format!("$ {command}"));
-    } else if ui.live {
-        ui.command(&args.command, args.description.as_deref(), timeout, !yes);
-    } else if let Some(description) = args.description {
-        eprintln!("bash: {description:?}");
+        crate::tui::action(&command);
+    } else if !crate::cli::events::active() {
+        if ui.live {
+            ui.command(&args.command, args.description.as_deref(), timeout, !yes);
+        } else if let Some(description) = args.description {
+            eprintln!("bash: {description:?}");
+        }
     }
     if !yes {
         ensure!(
@@ -102,25 +105,37 @@ pub async fn invoke(
             bail!("Bash denied; command not run");
         }
     }
-    let payload = json!({"event":"pre_bash","cwd":env::current_dir()?,"command":args.command,"timeout_s":timeout});
+    let cwd = env::current_dir()?;
+    // A local policy hook must inspect the exact command it is asked to allow.
+    let hook_command = &args.command;
+    let payload = json!({"event":"pre_bash","session":session.info.id,"cwd":cwd,"command":hook_command,"timeout_s":timeout});
     for hook in &cfg.hooks.pre_bash {
-        if hook.run(&payload).await.is_err() {
-            return Ok("pre_bash rejected or failed; command not run".into());
+        if let Err(err) = hook.run(&payload).await {
+            let why = model.redact(crate::style::single(&err.to_string()));
+            return Ok(format!(
+                "pre_bash rejected or failed; command not run · {why}"
+            ));
         }
     }
-    let output = ui
+    crate::tui::start_tool();
+    let dir = session.transcript.dir.clone();
+    let started = Instant::now();
+    let command = run_command(&args.command, Some(&dir), timeout, cfg.key.as_deref());
+    let (output, exit_code) = ui
         .activity("Running Bash")
-        .wait(execute(
-            &args.command,
-            Some(dir),
-            timeout,
-            cfg.key.as_deref(),
+        .wait(crate::model::cache::Cache::during(
+            cache, model, session, command,
         ))
         .await
-        .unwrap_or_else(|e| format!("bash: {e}; check for partial effects before retrying"));
+        .unwrap_or_else(|e| {
+            (
+                format!("bash: {e}; check for partial effects before retrying"),
+                None,
+            )
+        });
     crate::extensions::notify(
         &cfg.hooks.post_bash,
-        json!({"event":"post_bash","command":args.command,"status":output.lines().last()}),
+        json!({"event":"post_bash","session":session.info.id,"cwd":cwd,"command":hook_command,"status":output.lines().last(),"exit_code":exit_code,"duration_s":started.elapsed().as_secs_f64()}),
     )
     .await;
     Ok(output)
@@ -209,6 +224,14 @@ pub async fn execute(
     seconds: u64,
     key: Option<&str>,
 ) -> Result<String> {
+    Ok(run_command(command, dir, seconds, key).await?.0)
+}
+async fn run_command(
+    command: &str,
+    dir: Option<&Path>,
+    seconds: u64,
+    key: Option<&str>,
+) -> Result<(String, Option<i32>)> {
     let start = Instant::now();
     #[cfg(unix)]
     let (fd, mut read) = {
@@ -243,7 +266,8 @@ pub async fn execute(
     let mut truncated = false;
     let mut last = 0;
     let mut withheld = false;
-    let mut preview = String::new();
+
+    let mut overwrite = false;
     let capture = async {
         let mut buf = [0; 8192];
         loop {
@@ -257,51 +281,63 @@ pub async fn execute(
             // Redact whole lines before trimming. A label or private key header can cross reads.
             if crate::tui::active()
                 && !withheld
-                && let Some(newline) = buf[..keep].iter().rposition(|&b| b == b'\n')
+                && let Some(newline) = buf[..keep]
+                    .iter()
+                    .rposition(|&b| matches!(b, b'\n' | b'\r'))
             {
                 let end = output.len() - keep + newline + 1;
                 let lines = String::from_utf8_lossy(&output[last..end]);
                 last = end;
                 withheld = lines.contains("PRIVATE KEY-----");
-                if withheld {
-                    preview.clear();
+                let mut preview = String::new();
+                let mut replace_last = false;
+                if !withheld {
+                    for part in lines.split_inclusive(['\n', '\r']) {
+                        if overwrite && part != "\n" {
+                            if !preview.contains('\n') {
+                                replace_last = true;
+                            }
+                            preview.truncate(preview.rfind('\n').map_or(0, |i| i + 1));
+                        }
+                        let mut safe = redact_output(part.trim_end_matches(['\n', '\r']));
+                        if let Some(secret) = key {
+                            safe = safe.replace(secret, "[redacted]");
+                        }
+                        preview.push_str(safe.trim_end_matches('\n'));
+                        overwrite = part.ends_with('\r');
+                        if !overwrite {
+                            preview.push('\n');
+                        }
+                    }
                 }
-                let mut safe = redact_output(&lines);
-                if let Some(secret) = key {
-                    safe = safe.replace(secret, "[redacted]");
-                }
-                preview += &safe;
-                let limit = if crate::tui::expanded() {
-                    4_000_000
-                } else {
-                    OUTPUT_LIMIT
-                };
-                if preview.len() > limit {
-                    let cut = preview.ceil_char_boundary(preview.len() - limit);
-                    preview.drain(..cut);
-                    preview.insert_str(0, "[earlier output omitted]\n");
-                }
-                crate::tui::live_tool(&preview);
+                crate::tui::live_tool(&preview, replace_last, withheld);
             }
         }
         group.0.wait().await
     };
     let result = tokio::time::timeout(Duration::from_secs(seconds), capture).await;
     drop(group);
-    let tail = match result {
+    let (tail, exit_code) = match result {
         Ok(status) => {
             let status = status?;
             let code = status
                 .code()
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| status.to_string());
-            format!("[exit {code}, {:.1}s]", start.elapsed().as_secs_f64())
+            (
+                format!("[exit {code}, {:.1}s]", start.elapsed().as_secs_f64()),
+                status.code(),
+            )
         }
-        Err(_) => {
-            format!("[killed after {seconds}s timeout; effects unknown]")
-        }
+        Err(_) => (
+            format!("[killed after {seconds}s timeout; effects unknown]"),
+            None,
+        ),
     };
-    let mut text = redact_output(&String::from_utf8_lossy(&output));
+    let normalized = String::from_utf8_lossy(&output)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let mut text = redact_output(&normalized);
     if let Some(secret) = key {
         text = text.replace(secret, "[redacted]");
     }
@@ -312,29 +348,77 @@ pub async fn execute(
         text.push('\n');
     }
     text.push_str(&tail);
-    if let Some(dir) = dir {
-        let save = || -> Result<()> {
-            use std::io::Write;
-            let mut file = tempfile::Builder::new()
-                .prefix("output-")
-                .suffix(".txt")
-                .tempfile_in(dir)?;
-            file.write_all(text.as_bytes())?;
-            file.keep()?;
-            Ok(())
-        };
-        if let Err(err) = save() {
-            crate::tui::line!("novi: could not save tool output: {err}");
-        }
-    }
-    Ok(text)
+    Ok((text, exit_code))
 }
 
-pub fn for_model(mut text: String) -> String {
-    if text.len() > OUTPUT_LIMIT {
-        let tail = text.lines().last().unwrap_or_default().to_owned();
-        text.truncate(text.floor_char_boundary(OUTPUT_LIMIT));
-        text += &format!("\n[output truncated at 40000 bytes]\n{tail}");
+pub fn archive(dir: &Path, text: &str) -> Option<String> {
+    let save = || -> Result<String> {
+        use std::io::Write;
+        let mut file = tempfile::Builder::new()
+            .prefix("output-")
+            .suffix(".txt")
+            .tempfile_in(dir)?;
+        file.write_all(text.as_bytes())?;
+        let (_, path) = file.keep()?;
+        Ok(path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned())
+    };
+    match save() {
+        Ok(name) => Some(name),
+        Err(err) => {
+            crate::tui::line!("novi: could not save tool output: {err}");
+            None
+        }
+    }
+}
+
+// The journal is editable. Only regular capture files in this session are eligible.
+pub fn capture(dir: &Path, name: &str) -> Option<String> {
+    use std::io::Read;
+    let id = name.strip_prefix("output-")?.strip_suffix(".txt")?;
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    let path = dir.join(name);
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let f = crate::platform::private_file().read(true).open(path).ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    f.take(4_001_025).read_to_string(&mut text).ok()?;
+    (text.len() <= 4_001_024).then(|| redact_output(&text))
+}
+
+pub fn for_model(text: String) -> String {
+    truncate_middle(text, OUTPUT_LIMIT)
+}
+pub fn truncate_middle(mut text: String, limit: usize) -> String {
+    if limit == 0 || text.len() <= limit {
+        return text;
+    }
+    let chars = text.chars().count();
+    if chars > limit {
+        let head = limit / 2;
+        let left = text.char_indices().nth(head).map_or(text.len(), |p| p.0);
+        let right = text
+            .char_indices()
+            .rev()
+            .nth(limit - head - 1)
+            .map_or(text.len(), |p| p.0);
+        text.replace_range(
+            left..right,
+            &format!("\n…[{} chars truncated]…\n", chars - limit),
+        );
     }
     text
 }

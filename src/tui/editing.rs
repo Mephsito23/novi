@@ -3,6 +3,68 @@ use super::*;
 use std::ops::Range;
 
 impl Editor {
+    pub(super) fn kill(&mut self, range: Range<usize>, continue_kill: bool, backward: bool) {
+        if range.is_empty() {
+            return;
+        }
+        self.cut(range, 'd', false);
+        if continue_kill && let Some(mut old) = self.kills.pop_front() {
+            if backward {
+                self.register.splice(&old);
+            } else {
+                old.splice(&self.register);
+                self.register = old;
+            }
+        }
+        self.kills.push_front(self.register.clone());
+        self.kills.truncate(60);
+        self.killing = true;
+    }
+    pub(super) fn change_word(&mut self, op: char) {
+        self.save();
+        let d = &mut self.draft;
+        d.skip_spaces();
+        let start = d.pos;
+        d.word(true);
+        if d.has_block(start..d.pos) {
+            return;
+        }
+        let word = &d.text[start..d.pos];
+        let new = match op {
+            'l' => word.to_lowercase(),
+            'u' => word.to_uppercase(),
+            _ => {
+                let mut chars = word.chars();
+                chars.next().map_or_else(String::new, |c| {
+                    c.to_uppercase().to_string() + &chars.as_str().to_lowercase()
+                })
+            }
+        };
+        d.replace(start, d.pos, &new);
+    }
+    pub(super) fn transpose(&mut self) {
+        let d = &mut self.draft;
+        let (start, end) = d.line();
+        if d.pos == start {
+            return;
+        }
+        let right = if d.pos == end { end } else { d.right() };
+        let old = d.pos;
+        d.pos = right;
+        let mid = d.left();
+        d.pos = mid;
+        let left = d.left();
+        d.pos = old;
+        if left < start || mid == start {
+            return;
+        }
+        let a = d.slice(left..mid);
+        let b = d.slice(mid..right);
+        self.save();
+        self.draft.replace(left, right, "");
+        self.draft.splice(&b);
+        self.draft.splice(&a);
+    }
     pub(super) fn vertical(&mut self, down: bool) -> bool {
         let d = &mut self.draft;
         let (start, end) = d.line();
@@ -57,7 +119,15 @@ impl Editor {
         self.register = self.draft.slice(range.clone());
         self.linewise = line;
         if let Some(key) = self.register_key.take() {
-            self.named.insert(key, (self.register.clone(), line));
+            if key.is_ascii_uppercase()
+                && let Some((prev, _)) = self.named.get_mut(&key.to_ascii_lowercase())
+            {
+                prev.splice(&self.register);
+                self.register = prev.clone();
+            } else {
+                self.named
+                    .insert(key.to_ascii_lowercase(), (self.register.clone(), line));
+            }
         }
         self.anchor = None;
         if op != 'y' {
@@ -72,7 +142,7 @@ impl Editor {
     }
     pub(super) fn paste_register(&mut self, after: bool) {
         if let Some(key) = self.register_key.take() {
-            let Some((value, linewise)) = self.named.get(&key) else {
+            let Some((value, linewise)) = self.named.get(&key.to_ascii_lowercase()) else {
                 return;
             };
             self.register = value.clone();
@@ -114,8 +184,31 @@ impl Editor {
     }
     pub(super) fn reset_vi_prefix(&mut self) {
         self.prefix = None;
+        self.operator_count = 0;
         self.register_key = None;
         self.count = 0;
+    }
+    fn goto_line(&mut self, n: usize) {
+        let d = &mut self.draft;
+        let dest = if n == 1 {
+            0
+        } else {
+            d.text
+                .match_indices('\n')
+                .nth(n - 2)
+                .or_else(|| d.text.rmatch_indices('\n').next())
+                .map_or(0, |(i, _)| i + 1)
+        };
+        if let Some(op) = self.operator.take() {
+            let (start, end) = d.line();
+            let stop = d.text[dest..]
+                .find('\n')
+                .map_or(d.text.len(), |i| dest + i + 1);
+            let range = start.min(dest)..stop.max((end + 1).min(d.text.len()));
+            self.cut(range, op, true);
+        } else {
+            d.pos = dest;
+        }
     }
     pub(super) fn normal_key(&mut self, code: Key) {
         let c = match code {
@@ -128,19 +221,86 @@ impl Editor {
             Key::End => '$',
             _ => return,
         };
+        if self.prefix.is_none()
+            && matches!(c, ';' | ',')
+            && let Some((motion, target)) = self.last_find
+        {
+            self.prefix = Some(if c == ';' {
+                motion
+            } else {
+                match motion {
+                    'f' => 'F',
+                    'F' => 'f',
+                    't' => 'T',
+                    _ => 't',
+                }
+            });
+            self.normal_key(Key::Char(target));
+            self.last_find = Some((motion, target));
+            return;
+        }
         if let Some(prefix) = self.prefix.take() {
             match prefix {
-                '"' if c.is_ascii_lowercase() => {
+                'i' | 'a' => {
+                    if let Some(op) = self.operator.take()
+                        && let Some(range) = self.draft.object(c, prefix == 'a')
+                    {
+                        self.cut(range, op, false);
+                    }
+                }
+                'f' | 'F' | 't' | 'T' => {
+                    self.last_find = Some((prefix, c));
+                    let d = &mut self.draft;
+                    let (start, end) = d.line();
+                    let at = d.pos;
+                    let forward = prefix.is_lowercase();
+                    let mut n = (self.count.max(1) * self.operator_count.max(1)).min(999);
+                    while if forward { d.pos < end } else { d.pos > start } {
+                        d.pos = if forward { d.right() } else { d.left() };
+                        if d.pos < end && d.text[d.pos..].starts_with(c) {
+                            n -= 1;
+                            if n == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    if n != 0 {
+                        d.pos = at;
+                    } else if prefix == 't' {
+                        d.pos = d.left();
+                    } else if prefix == 'T' {
+                        d.pos = d.right();
+                    }
+                    if let Some(op) = self.operator.take()
+                        && n == 0
+                    {
+                        let range = if forward {
+                            at..d.right().min(end)
+                        } else {
+                            d.pos..at
+                        };
+                        d.pos = at;
+                        self.cut(range, op, false);
+                    }
+                }
+                '"' if c.is_ascii_alphabetic() => {
                     self.register_key = Some(c);
                     return;
                 }
                 'g' if c == 'g' => {
-                    self.draft.pos = 0;
+                    self.goto_line(self.count.max(1));
                 }
                 'r' if self.draft.pos < self.draft.line().1 && !c.is_control() => {
                     self.save();
                     let at = self.draft.pos;
-                    self.draft.replace(at, self.draft.right(), &c.to_string());
+                    let end = self.draft.line().1;
+                    let mut count = 0;
+                    while count < self.count.max(1) && self.draft.pos < end {
+                        self.draft.pos = self.draft.right();
+                        count += 1;
+                    }
+                    self.draft
+                        .replace(at, self.draft.pos, &c.to_string().repeat(count));
                     self.draft.pos = at;
                 }
                 _ => {}
@@ -152,17 +312,19 @@ impl Editor {
             self.count = (self.count * 10 + (c as u8 - b'0') as usize).min(999);
             return;
         }
-        if matches!(c, '"' | 'g' | 'r') && self.operator.is_none() {
+        if matches!(c, 'f' | 'F' | 't' | 'T') || self.operator.is_some() && matches!(c, 'i' | 'a') {
+            self.prefix = Some(c);
+            return;
+        }
+        if c == 'g' || matches!(c, '"' | 'r') && self.operator.is_none() {
             self.prefix = Some(c);
             return;
         }
         let op = self.operator.take();
-        if let Some((op, inner)) = op {
-            if c == 'i' && !inner {
-                self.operator = Some((op, true));
-                return;
-            }
-            let n = std::mem::take(&mut self.count).max(1);
+        if let Some(op) = op {
+            let n = (std::mem::take(&mut self.count).max(1)
+                * std::mem::take(&mut self.operator_count).max(1))
+            .min(999);
             let d = &mut self.draft;
             let (start, end) = d.line();
             let old = d.pos;
@@ -174,17 +336,16 @@ impl Editor {
                         .map_or(d.text.len(), |(i, _)| start + i + 1);
                     start..stop
                 }
-                'w' if inner => d.inner_word(),
-                'w' | 'e' => {
+                'w' | 'e' | 'W' | 'E' => {
                     for i in 0..n {
                         d.word(true);
-                        if i + 1 < n || c == 'w' && op != 'c' {
+                        if i + 1 < n || matches!(c, 'w' | 'W') && op != 'c' {
                             d.skip_spaces();
                         }
                     }
                     old..d.pos
                 }
-                'b' => {
+                'b' | 'B' => {
                     for _ in 0..n {
                         d.word(false);
                     }
@@ -202,12 +363,31 @@ impl Editor {
                     }
                     d.pos..old
                 }
+                'j' => {
+                    start
+                        ..d.text[start..]
+                            .match_indices('\n')
+                            .nth(n)
+                            .map_or(d.text.len(), |(i, _)| start + i + 1)
+                }
+                'k' => {
+                    d.text[..start.saturating_sub(1)]
+                        .rmatch_indices('\n')
+                        .nth(n - 1)
+                        .map_or(0, |(i, _)| i + 1)..(end + 1).min(d.text.len())
+                }
+                'G' => start..d.text.len(),
+                '^' => {
+                    let first =
+                        start + d.text[start..end].len() - d.text[start..end].trim_start().len();
+                    first.min(old)..first.max(old)
+                }
                 '$' => old..end,
                 '0' => start..old,
                 _ => return,
             };
             d.pos = old;
-            self.cut(range, op, c == op);
+            self.cut(range, op, c == op || matches!(c, 'j' | 'k' | 'G'));
             return;
         }
         if let Some(r) = self.range()
@@ -217,7 +397,13 @@ impl Editor {
             return;
         }
         if matches!(c, 'd' | 'c' | 'y') {
-            self.operator = Some((c, false));
+            self.operator_count = std::mem::take(&mut self.count);
+            self.operator = Some(c);
+            return;
+        }
+        if c == 'G' && self.count > 0 {
+            let n = std::mem::take(&mut self.count);
+            self.goto_line(n);
             return;
         }
         let n = std::mem::take(&mut self.count).max(1);
@@ -270,16 +456,59 @@ impl Editor {
             '0' => d.pos = start,
             '$' => d.pos = end,
             'G' => d.pos = d.text.len(),
-            'w' => {
+            'w' | 'W' => {
                 if !d.text[d.pos..].starts_with(char::is_whitespace) {
                     d.word(true);
                 }
                 d.skip_spaces();
             }
-            'b' => d.word(false),
-            'e' => {
+            'b' | 'B' => d.word(false),
+            'e' | 'E' => {
                 d.word(true);
                 d.pos = d.left();
+            }
+            'X' => {
+                let old = d.pos;
+                for _ in 0..n {
+                    d.pos = d.left().max(start);
+                }
+                let r = d.pos..old;
+                d.pos = old;
+                self.cut(r, 'd', false);
+            }
+            'Y' | 'S' => {
+                let r = start..(end + 1).min(d.text.len());
+                self.cut(r, if c == 'Y' { 'y' } else { 'c' }, true);
+            }
+            'J' if end < d.text.len() => {
+                let mut p = end + 1;
+                while p < d.text.len() && d.text[p..].starts_with([' ', '\t']) {
+                    p = d.next_at(p);
+                }
+                self.save();
+                self.draft.replace(end, p, " ");
+                self.draft.pos = end;
+            }
+            '~' if d.pos < end => {
+                self.save();
+                let d = &mut self.draft;
+                for _ in 0..n {
+                    if d.pos >= end.min(d.text.len()) {
+                        break;
+                    }
+                    let right = d.right();
+                    if !d.has_block(d.pos..right) {
+                        let old = &d.text[d.pos..right];
+                        let new = if old.starts_with(char::is_uppercase) {
+                            old.to_lowercase()
+                        } else {
+                            old.to_uppercase()
+                        };
+                        d.replace(d.pos, right, &new);
+                    } else {
+                        d.pos = right;
+                    }
+                }
             }
             'x' | 's' => {
                 let old = d.pos;
@@ -324,16 +553,56 @@ impl Draft {
                 .map_or(self.text.len(), |i| self.pos + i),
         )
     }
+    fn object(&mut self, kind: char, around: bool) -> Option<Range<usize>> {
+        if matches!(kind, 'w' | 'W') {
+            let old = self.pos;
+            let mut r = self.inner_word(kind == 'W');
+            if around {
+                self.skip_spaces();
+                r.end = self.pos;
+            }
+            self.pos = old;
+            return Some(r);
+        }
+        let (open, close) = match kind {
+            '(' | ')' | 'b' => ('(', ')'),
+            '[' | ']' => ('[', ']'),
+            '{' | '}' | 'B' => ('{', '}'),
+            '<' | '>' => ('<', '>'),
+            '\'' | '"' | '`' => (kind, kind),
+            _ => return None,
+        };
+        let (start, end) = self.line();
+        let mut stack = vec![];
+        let mut p = start;
+        while p < end {
+            let next = self.next_at(p);
+            let token = &self.text[p..next];
+            if token.len() == 1 && !self.text[start..p].ends_with('\\') {
+                if token.starts_with(close)
+                    && let Some(left) = stack.pop()
+                {
+                    if left <= self.pos && self.pos <= p {
+                        return Some(if around { left..next } else { left + 1..p });
+                    }
+                } else if token.starts_with(open) {
+                    stack.push(p);
+                }
+            }
+            p = next;
+        }
+        None
+    }
     fn skip_spaces(&mut self) {
         while self.text[self.pos..].starts_with(char::is_whitespace) {
             self.pos = self.right();
         }
     }
-    fn inner_word(&mut self) -> Range<usize> {
+    fn inner_word(&mut self, big: bool) -> Range<usize> {
         let class = |s: &str| {
             if s.trim().is_empty() {
                 0
-            } else if s.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+            } else if big || s.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
                 1
             } else {
                 2
@@ -362,6 +631,21 @@ impl Draft {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn text_objects_and_find_handle_unicode() {
+        let mut e = Editor {
+            normal: true,
+            draft: "中(前[内容]后)".to_string().into(),
+            ..Default::default()
+        };
+        for c in "ggf内di[da[".chars() {
+            e.normal_key(Key::Char(c));
+        }
+        assert_eq!(e.draft.text, "中(前后)");
+        e.draft.set("中👋");
+        e.transpose();
+        assert_eq!(e.draft.text, "👋中");
+    }
     #[test]
     fn operators_and_visual_selection_move_whole_pastes() {
         let mut e = Editor {
@@ -411,4 +695,20 @@ mod tests {
         assert_eq!(&e.draft.text[..e.draft.pos], "你好aa");
         assert!(!e.vertical(false));
     }
+}
+#[test]
+fn counted_operators_repeat_find_and_join_lines() {
+    let mut e = Editor {
+        normal: true,
+        draft: Draft::from("a b c d keep\nxxxfoxfox\nend".to_string()),
+        ..Default::default()
+    };
+    for c in "gg2d2w2ggff;rQJ".chars() {
+        e.normal_key(Key::Char(c));
+    }
+    assert_eq!(e.draft.text, "keep\nxxxfoxQox end");
+    for c in "dgg".chars() {
+        e.normal_key(Key::Char(c));
+    }
+    assert_eq!(e.draft.text, "");
 }

@@ -12,6 +12,7 @@ pub struct Metadata {
     pub image_max_bytes: Option<usize>,
     input: Option<f64>,
     cached: Option<f64>,
+    write: Option<f64>,
     output: Option<f64>,
 }
 impl Metadata {
@@ -35,6 +36,13 @@ impl Metadata {
             ]
             .iter()
             .find_map(|key| row[*key].as_array())
+            .or_else(|| {
+                row["reasoning_options"]
+                    .as_array()?
+                    .iter()
+                    .find(|option| option["type"] == "effort")?["values"]
+                    .as_array()
+            })
             .and_then(|levels| {
                 let found: Vec<_> = crate::config::EFFORTS
                     .iter()
@@ -60,9 +68,13 @@ impl Metadata {
             .into_iter()
             .find_map(|v| v.as_u64().filter(|n| *n > 0)),
             input: price("input", "prompt"),
+            write: price("cache_write", "input_cache_write"),
             cached: price("cache_read", "input_cache_read"),
             output: price("output", "completion"),
         }
+    }
+    pub(super) fn cache_rates(&self) -> Option<(f64, f64)> {
+        Some((self.cached?, self.write.or(self.input)?))
     }
     pub fn cost(&self, usage: &Value) -> Option<f64> {
         let input = usage["input_tokens"].as_u64()?;
@@ -70,7 +82,11 @@ impl Metadata {
             .as_u64()
             .unwrap_or_default();
         let output = usage["output_tokens"].as_u64()?;
-        let cost = input.checked_sub(cached)? as f64 * self.input?
+        let written = usage["input_tokens_details"]["cache_write_tokens"]
+            .as_u64()
+            .unwrap_or_default();
+        let cost = input.checked_sub(cached)?.checked_sub(written)? as f64 * self.input?
+            + written as f64 * self.write.or(self.input)?
             + cached as f64 * self.cached.or(self.input)?
             + output as f64 * self.output?;
         (cost.is_finite() && cost >= 0.).then_some(cost)
@@ -85,11 +101,17 @@ fn path() -> Result<PathBuf> {
     Ok(crate::session::home()?.join("models.json"))
 }
 pub fn cached(endpoint: &reqwest::Url) -> Option<BTreeMap<String, Metadata>> {
+    read_cache(endpoint, false)
+}
+pub fn available(endpoint: &reqwest::Url) -> Option<BTreeMap<String, Metadata>> {
+    read_cache(endpoint, true)
+}
+fn read_cache(endpoint: &reqwest::Url, stale: bool) -> Option<BTreeMap<String, Metadata>> {
     let file = path().ok()?;
     let meta = file.symlink_metadata().ok()?;
     if !meta.is_file()
         || meta.len() > 8_000_000
-        || meta.modified().ok()?.elapsed().ok()?.as_secs() > 86400
+        || !stale && meta.modified().ok()?.elapsed().ok()?.as_secs() > 86400
     {
         return None;
     }
@@ -97,9 +119,25 @@ pub fn cached(endpoint: &reqwest::Url) -> Option<BTreeMap<String, Metadata>> {
     (cache.endpoint == endpoint.as_str()).then_some(cache.models)
 }
 pub fn lookup(endpoint: &reqwest::Url, name: &str) -> Metadata {
-    cached(endpoint)
+    // Selected public windows and provider effort lists from FreeHand model-metadata.json (models.dev).
+    static DATA: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("capabilities.json")).unwrap_or_default()
+    });
+    let mut row = available(endpoint)
         .and_then(|mut models| models.remove(name))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let slug = name.rsplit('/').next().unwrap_or(name);
+    row.window = row
+        .window
+        .or_else(|| DATA["windows"][name].as_u64())
+        .or_else(|| DATA["windows"][slug].as_u64());
+    if row.efforts.is_none()
+        && let Some(host) = endpoint.host_str()
+        && let Some(list) = DATA["efforts"][host][name].as_str()
+    {
+        row.efforts = Some(list.split_whitespace().map(str::to_owned).collect());
+    }
+    row
 }
 pub fn store(cfg: &Config, value: Value) -> Result<Vec<String>> {
     let mut models = BTreeMap::new();
@@ -124,6 +162,12 @@ pub fn store(cfg: &Config, value: Value) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn known_model_window_without_service_data() {
+        let data: Value = serde_json::from_str(include_str!("capabilities.json")).unwrap();
+        assert_eq!(data["windows"]["gpt-4o"], 128000);
+        assert!(data["efforts"]["api.openai.com"].is_object());
+    }
     #[test]
     fn explicit_units_and_cached_price() {
         let metadata = Metadata::parse(

@@ -1,26 +1,72 @@
 use crate::style::{clean, single};
+struct Call {
+    cmd: String,
+    output: String,
+    description: String,
+    file: Option<std::path::PathBuf>,
+}
 #[derive(Default)]
 pub(super) struct Group {
     pub at: usize,
-    calls: Vec<(String, String, String)>,
+    pub running: bool,
+    calls: Vec<Call>,
 }
 impl Group {
-    pub fn push(&mut self, command: &str, output: &str, description: &str) {
-        self.calls
-            .push((clean(command), clean(output), single(description)));
+    pub fn push(
+        &mut self,
+        command: &str,
+        output: &str,
+        description: &str,
+        file: Option<std::path::PathBuf>,
+    ) {
+        if self.running {
+            self.calls.pop();
+            self.running = false;
+        }
+        self.calls.push(Call {
+            cmd: clean(command),
+            output: clean(output),
+            description: single(description),
+            file,
+        });
     }
     pub fn render(&self, expanded: bool) -> String {
         let mut counts = [0; 4];
         let mut failed = 0;
+        let mut stopped = 0;
         let mut details = String::new();
-        for (cmd, output, description) in &self.calls {
+        for (
+            idx,
+            Call {
+                cmd,
+                output,
+                description,
+                file,
+            },
+        ) in self.calls.iter().enumerate()
+        {
+            let full = file
+                .as_ref()
+                .filter(|_| expanded)
+                .and_then(|path| crate::bash::capture(path.parent()?, path.file_name()?.to_str()?))
+                .map(|text| clean(&text));
+            let output = full.as_ref().unwrap_or(output);
             let (kind, n) = classify(cmd);
             counts[kind] += n;
+            if self.running && idx + 1 == self.calls.len() {
+                details += &format!("\n │  Running Bash · $ {}", cmd.replace('\n', "\n │    "));
+                continue;
+            }
+            let interrupted =
+                output.starts_with("[interrupted;") || output.starts_with("[stopped;");
+            if interrupted {
+                stopped += 1;
+            }
             let ok = output
                 .lines()
                 .last()
                 .is_some_and(|s| s.starts_with("[exit 0,"));
-            failed += usize::from(!ok);
+            failed += usize::from(!ok && !interrupted);
             if expanded || !ok && failed <= 3 {
                 if !description.is_empty() {
                     details += &format!("\n │  {description}");
@@ -55,12 +101,22 @@ impl Group {
         if let Some(first) = summary.get_mut(..1) {
             first.make_ascii_uppercase();
         }
-        if let [(.., desc)] = self.calls.as_slice()
+        if let [
+            Call {
+                description: desc, ..
+            },
+        ] = self.calls.as_slice()
             && !desc.is_empty()
             && !expanded
             && failed == 0
         {
             summary += &format!(" · {desc}");
+        }
+        if stopped > 0 {
+            summary += &format!(" · {stopped} stopped");
+        }
+        if self.running {
+            summary += " · Running";
         }
         if failed > 0 {
             summary += &format!(" · {failed} failed");
@@ -98,12 +154,24 @@ fn classify(cmd: &str) -> (usize, usize) {
 mod tests {
     use super::*;
     #[test]
+    fn running_is_replaced_by_stopped_in_the_same_group() {
+        let mut g = Group::default();
+        g.push("echo x", "", "", None);
+        g.running = true;
+        assert!(g.render(false).contains("Running Bash"));
+        g.push("echo x", "[interrupted; result unknown]", "", None);
+        let s = g.render(true);
+        assert!(
+            s.contains("1 stopped") && !s.contains("failed") && s.matches("$ echo x").count() == 1
+        );
+    }
+    #[test]
     fn group() {
         let mut g = Group::default();
         for c in ["cat a b", "rg pattern", "ls"] {
-            g.push(c, "body\n[exit 0, 0.1s]", "");
+            g.push(c, "body\n[exit 0, 0.1s]", "", None);
         }
-        g.push("false", "oops\n[exit 1, 0.0s]", "");
+        g.push("false", "oops\n[exit 1, 0.0s]", "", None);
         let s = g.render(false);
         assert!(s.contains("Read 2 files, searched for 1 pattern, listed 1 directory"));
         assert!(s.contains("1 failed") && s.contains("oops") && !s.contains("body"));

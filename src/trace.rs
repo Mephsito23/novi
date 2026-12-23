@@ -13,13 +13,21 @@ fn path(id: &str) -> Result<PathBuf> {
     );
     Ok(crate::session::home()?.join(format!("trace-{id}.jsonl")))
 }
-fn sanitize(v: &mut Value, key: Option<&str>) {
+pub(crate) fn sanitize(v: &mut Value, key: Option<&str>) {
     match v {
         Value::Object(obj) => {
             for (k, v) in obj {
                 if matches!(
                     k.as_str(),
-                    "encrypted_content" | "image_url" | "data" | "authorization" | "api_key"
+                    "encrypted_content"
+                        | "reasoning_content"
+                        | "reasoning_details"
+                        | "signature"
+                        | "thinking"
+                        | "image_url"
+                        | "data"
+                        | "authorization"
+                        | "api_key"
                 ) {
                     *v = json!("[redacted]");
                 } else {

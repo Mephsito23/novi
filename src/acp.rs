@@ -64,15 +64,16 @@ impl Server {
                 "client MCP servers unsupported"
             );
             let load = method == "session/load";
-            let cfg = Config::load()?;
             let project = Project::load(false)?;
             let mut session = if load {
                 Session::open(p["sessionId"].as_str().context("missing sessionId")?)?
             } else {
-                Session::new()?
+                Session::reserve(false)?
             };
+            let cfg = Config::for_session(&session, None).await?;
             if !load {
-                session.append(vec![])?;
+                session.info.remember(&cfg);
+                session.initialize()?;
             }
             let id = session.info.id.clone();
             let agent = Agent::new(
@@ -138,6 +139,7 @@ impl Server {
                 bail!(err)
             }
             None => {
+                agent.finish_turn("interrupted").await?;
                 agent.session.recover()?;
                 Ok(json!({"stopReason":"cancelled"}))
             }

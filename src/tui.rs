@@ -4,22 +4,27 @@ mod appearance;
 mod busy;
 pub use busy::during;
 mod editing;
+#[cfg(unix)]
+mod events;
 mod meter;
 mod picker;
-#[cfg(target_os = "macos")]
 pub use picker::secret;
-pub use picker::{model_picker, pick};
+pub use picker::{ask, fixed_pick, model_picker, pick};
 mod replay;
 mod screen;
 pub use replay::replay;
 mod select;
+mod summary;
+use summary::show_summary;
 mod tools;
 use crate::style::{Tone::*, Ui, clean, fit, single, size};
 use crate::ui::Footer;
 use anyhow::{Context, Result, ensure};
 use crossterm::event::{self, Event, KeyCode as Key, KeyEventKind, KeyModifiers as Mod};
+#[cfg(windows)]
 use futures_util::StreamExt;
 use screen::Screen;
+pub(crate) use screen::wrap;
 use std::{cell::RefCell, time::Instant};
 use std::{
     io::{self, Write},
@@ -67,15 +72,26 @@ const COMMANDS: &[(&str, &str)] = &[
 pub fn builtin(cmd: &str) -> bool {
     COMMANDS.iter().any(|(c, _)| cmd == *c)
 }
-pub fn image_budget(name: &str) -> Result<()> {
+pub fn reset_image_budget(name: Option<&str>) -> Result<()> {
     if active() {
-        let limit = crate::config::image_limit(Some(name))?;
+        let limit = crate::config::image_limit(name)?;
         with(|v| v.image_limit = limit);
     }
     Ok(())
 }
 pub fn project(p: &crate::project::Project) {
-    with(|v| v.commands = p.commands.clone());
+    with(|v| v.project = p.clone());
+}
+pub fn project_context() -> Option<String> {
+    with(|v| v.project.context.clone())
+}
+pub fn first_message(text: String) -> Result<Draft> {
+    let mut draft = Draft::from(clean(&text));
+    if let Some(Err(err)) = with(|v| draft.prepare_images(&v.project, v.image_limit)) {
+        refill(draft);
+        return Err(err);
+    }
+    Ok(draft)
 }
 pub fn refill(draft: Draft) {
     with(|v| v.editor.draft = draft);
@@ -98,7 +114,7 @@ pub fn distance(cmd: &str, name: &str) -> usize {
 }
 pub fn suggest(cmd: &str) -> String {
     let mut names: Vec<_> = COMMANDS.iter().map(|r| r.0.to_owned()).collect();
-    with(|v| names.extend(v.commands.keys().cloned()));
+    with(|v| names.extend(v.project.commands.keys().cloned()));
     if let Some((1..=2, name)) = names.iter().map(|name| (distance(cmd, name), name)).min() {
         format!(" Did you mean {name}?")
     } else {
@@ -212,7 +228,7 @@ pub fn phase(label: &'static str) -> bool {
             v.summary.clear();
             v.title.clear();
             v.partial.clear();
-            v.summary_seen = false;
+            v.summaries.clear();
         }
         if label != "Running Bash" {
             v.action.clear();
@@ -229,6 +245,15 @@ pub fn streamed(delta: &str) {
         v.chars += delta.chars().count();
     });
 }
+pub(super) fn discard_attempt() {
+    with(|v| {
+        v.chars = v.chars.saturating_sub(v.partial.chars().count());
+        v.partial.clear();
+        v.summary.clear();
+        v.summaries.clear();
+        v.screen.finish_preview(false);
+    });
+}
 pub fn committed() {
     with(|v| v.partial.clear());
 }
@@ -239,7 +264,7 @@ pub async fn thinking(arg: &str) -> Result<()> {
     let current = with(|v| v.thinking).context("requires TUI")?;
     let choice;
     let arg = if arg.is_empty() {
-        choice = pick(
+        choice = fixed_pick(
             "Reasoning summaries",
             "Saved for future sessions",
             vec![
@@ -273,39 +298,53 @@ pub fn summary(delta: &str, done: bool) {
             return;
         }
         v.summary.push_str(delta);
-        if let Some(first) = v.summary.trim_start().lines().next() {
-            v.title = fit(&single(first.trim_matches('*')), 60);
-        }
-        if done && !v.summary.is_empty() {
-            v.summary_seen = true;
-            if v.thinking == "full" {
-                for s in clean(&v.summary).lines() {
-                    v.screen.append(&v.ui.paint(Dim, &format!(" │  {s}\n")));
-                }
+        if !v.summary.is_empty() {
+            if v.title.is_empty() {
+                v.title = summary::live(&v.summary);
             }
-            v.summary.clear();
+            if done {
+                v.title.clear();
+                let text = std::mem::take(&mut v.summary);
+                if v.thinking == "full" {
+                    v.screen.summary_preview += &summary::render(v.ui, &text);
+                    v.screen.dirty = true;
+                }
+                v.summaries.push(text);
+            }
         }
     });
 }
 pub fn final_summary(items: &[serde_json::Value]) {
-    if with(|v| v.summary_seen).unwrap_or(true) {
-        return;
-    }
-    for item in items {
-        if item["type"] == "reasoning"
-            && let Some(parts) = item["summary"].as_array()
-        {
-            for part in parts {
-                if let Some(s) = part["text"].as_str() {
-                    with(|v| {
-                        v.summary.clear();
-                        v.phase = "Thinking";
-                    });
-                    summary(s, true);
+    with(|v| {
+        let preview = std::mem::take(&mut v.screen.summary_preview);
+        if !preview.is_empty() && v.thinking == "full" {
+            v.screen.append(&preview);
+        }
+        if v.thinking == "off" {
+            return;
+        }
+        let mut parts: Vec<_> = items
+            .iter()
+            .filter(|i| i["type"] == "reasoning")
+            .flat_map(|i| i["summary"].as_array().into_iter().flatten())
+            .filter_map(|p| p["text"].as_str())
+            .map(str::to_owned)
+            .collect();
+        if parts.is_empty() && !v.summary.is_empty() {
+            parts.push(std::mem::take(&mut v.summary));
+        }
+        if v.summaries.is_empty() {
+            for text in parts {
+                if v.thinking == "full" {
+                    show_summary(&mut v.screen, v.ui, &text);
                 }
+                v.summaries.push(text);
             }
         }
-    }
+    });
+}
+pub fn take_summaries() -> Vec<String> {
+    with(|v| std::mem::take(&mut v.summaries)).unwrap_or_default()
 }
 pub fn usage(footer: Footer) {
     with(|v| v.footer = footer);
@@ -323,7 +362,13 @@ pub fn reply(text: &str) {
     with(|v| v.screen.reply(text.to_owned()));
 }
 pub fn tool(command: &str, output: &str, description: &str) {
-    with(|v| v.screen.tool(command, output, description));
+    with(|v| v.screen.tool(command, output, description, None));
+}
+pub fn login_url(url: String, hint: &str) {
+    with(|v| {
+        v.login_hint = Some(format!("{hint} · Ctrl+Y copy link · Esc cancel\n{url}"));
+        v.login_url = Some(url);
+    });
 }
 pub fn login_hint(hint: String) {
     with(|v| v.login_hint = Some(hint));
@@ -331,27 +376,52 @@ pub fn login_hint(hint: String) {
 pub fn action(text: &str) {
     with(|v| v.action = single(text));
 }
-pub fn expanded() -> bool {
-    with(|v| v.screen.expanded).unwrap_or(false)
+pub fn start_tool() {
+    with(|v| v.screen.start_tool(&v.action));
 }
-pub fn live_tool(text: &str) {
-    if busy::preview(text) {
+pub fn live_tool(text: &str, replace_last: bool, clear: bool) {
+    if busy::preview(text, replace_last, clear) {
         return;
     }
     with(|v| {
-        v.screen.live_tool = clean(text);
+        let live = &mut v.screen.live_tool;
+        if clear {
+            live.clear();
+        }
+        if replace_last {
+            live.truncate(live.rfind('\n').map_or(0, |i| i + 1));
+        }
+        live.push_str(&clean(text));
         v.screen.dirty = true;
+    });
+}
+pub fn retry(note: String) {
+    with(|v| {
+        v.phase = "Retrying";
+        v.title = single(&note);
     });
 }
 pub fn take_theme() -> Option<Ui> {
     with(|v| v.changed_theme.take()).flatten()
 }
+pub fn pending_session(info: &crate::session::Info) {
+    with(|v| {
+        v.info = Some(info.clone());
+        v.status = serde_json::json!({"session":info.id,"model_calls":0,"tool_calls":0,"context_edits":info.context_edits,"input_tokens":0,"output_tokens":0,"cost_usd":0.});
+    });
+}
 pub fn session_status(info: &crate::session::Info, cfg: &crate::config::Config) {
     with(|v| {
         v.image_limit = cfg.image_limit;
         v.info = Some(info.clone());
-        v.credential = cfg.credential.clone();
-        v.status = serde_json::json!({"model_calls":info.turns,"tool_calls":info.tool_calls,"context_edits":info.context_edits,"model":cfg.model,"provider":cfg.provider.name(),"effort":cfg.reasoning_effort,
+        v.credential = format!(
+            "{} · credential {}",
+            cfg.endpoint.origin().ascii_serialization(),
+            cfg.credential
+        );
+        v.server = cfg.endpoint.host_str().unwrap_or_default().to_string();
+        v.chatgpt = cfg.chatgpt;
+        v.status = serde_json::json!({"model_calls":info.calls(),"tool_calls":info.tool_calls,"context_edits":info.context_edits,"model":cfg.model,"provider":cfg.provider.name(),"effort":cfg.reasoning_effort,
         "last_context_tokens":info.last_context_tokens,"session":info.id,"input_tokens":info.input_tokens,"output_tokens":info.output_tokens,"cost_usd":info.cost_usd})
     });
 }
@@ -366,6 +436,7 @@ pub fn context_change(before: u64, after: u64, window: u64, doing: &'static str,
     }
 }
 pub fn clear() {
+    refresh_footer();
     with(|v| {
         v.slam = None;
         v.info = None;
@@ -374,43 +445,64 @@ pub fn clear() {
     with(|v| v.status = serde_json::json!({}));
     with(|v| v.screen.clear());
 }
-pub fn steer() -> Option<String> {
+pub fn steer() -> Option<(usize, String)> {
     with(|v| {
         let draft = v.queue.get(v.steering)?;
-        if draft.images().next().is_some() {
+        if draft.draft.images().next().is_some() {
             return None;
         }
         v.steering += 1;
-        Some(crate::cli::literal_task(draft.expanded().trim()).to_owned())
+        Some((v.steering - 1, draft.message.clone()))
     })
     .flatten()
 }
-pub fn lock_steered(n: usize) {
-    with(|v| v.steering = n);
-}
-pub fn consume_steered(n: usize) {
+pub fn consume_steered(indices: &[usize]) {
     with(|v| {
-        v.queue.drain(..n.min(v.queue.len()));
+        // Locked positions cannot be withdrawn. A rejected entry may precede an accepted one.
+        for &index in indices.iter().rev() {
+            if index < v.queue.len() {
+                v.queue.remove(index);
+            }
+        }
         v.steering = 0;
     });
 }
-pub fn queued() -> Vec<Draft> {
+pub struct Queued {
+    pub draft: Draft,
+    pub message: String,
+}
+pub fn queued() -> Vec<Queued> {
     with(|v| std::mem::take(&mut v.queue)).unwrap_or_default()
 }
 
-async fn refresh_status(status: Option<crate::extensions::Script>) {
-    let Some(script) = status else {
-        return std::future::pending().await;
-    };
-    let refresh = script.refresh();
+static REFRESH: tokio::sync::Notify = tokio::sync::Notify::const_new();
+pub fn refresh_footer() {
+    REFRESH.notify_one();
+}
+async fn refresh_status() {
     loop {
+        let script = crate::config::status_line().ok().flatten();
+        let refresh = script
+            .as_ref()
+            .map_or(Duration::from_secs(2), |s| s.refresh());
         let payload = VIEW.with(|v| {
             let v = v.borrow();
             let mut data = v.status.clone();
             data["cwd"] = serde_json::json!(std::env::current_dir().ok());
             data["busy"] = v.cancel.is_some().into();
-            data["status"] = if v.cancel.is_some() { v.phase } else { "idle" }.into();
-            data["elapsed_s"] = serde_json::json!(v.started.elapsed().as_secs_f64());
+            data["phase"] = v.phase.into();
+            data["status"] = v
+                .info
+                .as_ref()
+                .and_then(|i| i.status.as_deref())
+                .unwrap_or("idle")
+                .into();
+            data["elapsed_s"] = serde_json::json!(v.info.as_ref().map(|i| {
+                (chrono::Utc::now() - i.created_at)
+                    .num_milliseconds()
+                    .max(0) as f64
+                    / 1000.
+            }));
             if data["model"].is_null() {
                 data["model"] = v.footer.model.clone().into();
             }
@@ -418,23 +510,33 @@ async fn refresh_status(status: Option<crate::extensions::Script>) {
             data["context_window"] = v.footer.window.into();
             data
         });
-        let text = script.run(&payload).await.unwrap_or_default();
+        let text = match &script {
+            Some(script) => script.run(&payload).await.unwrap_or_default(),
+            None => String::new(),
+        };
         with(|v| {
             v.custom_status = text;
             v.screen.dirty = true;
         });
-        tokio::time::sleep(refresh).await;
+        let deadline = tokio::time::Instant::now() + refresh;
+        loop {
+            tokio::select! {
+                _=REFRESH.notified()=>break,
+                _=tokio::time::sleep_until(deadline)=>break,
+                _=tokio::time::sleep(Duration::from_secs(2))=>if crate::config::status_line().ok().flatten()!=script{break;}
+            }
+        }
     }
 }
 pub async fn run(ui: Ui, label: &str, app: impl Future<Output = Result<()>>) -> Result<()> {
-    let status = crate::config::status_line()?;
     let mut view = View::new(ui, label)?;
     view.set_thinking(&crate::config::thinking()?)?;
     VIEW.scope(RefCell::new(view), async {
-        let mut events = event::EventStream::new();
+        #[cfg(windows)] let mut events = event::EventStream::new();
+        #[cfg(unix)] let mut events=events::Events::new()?;
         let mut tick = tokio::time::interval(Duration::from_millis(17));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let status_task = refresh_status(status);
+        let status_task = refresh_status();
         tokio::pin!(app, status_task);
         type Editing = std::pin::Pin<Box<dyn Future<Output = Result<()>>>>;
         let mut external: Option<Editing> = None;
@@ -457,7 +559,8 @@ pub async fn run(ui: Ui, label: &str, app: impl Future<Output = Result<()>>) -> 
                 // this when polled, after the app, not in a select! precondition.
                 event = async {
                     if VIEW.with(|v|v.borrow().screen.suspended) {std::future::pending::<()>().await;}
-                    events.next().await
+                    #[cfg(unix)] {events.next().await.transpose()}
+                    #[cfg(windows)] {events.next().await}
                 } => {
                     let Some(event) = event else {return Ok(())};
                     let event = event?;
@@ -512,6 +615,9 @@ pub async fn read(
         if let Some(rows) = sessions {
             v.sessions = Some(rows.to_vec());
         } else {
+            if v.footer.model != footer.model {
+                refresh_footer();
+            }
             v.footer = footer;
         }
         v.waiting = Some(tx);
@@ -574,7 +680,11 @@ async fn run_editor(path: &std::path::Path, text: Option<&str>) -> Result<()> {
         .arg(target)
         .kill_on_drop(true)
         .stdout(crate::platform::editor_stdout()?);
-    VIEW.with(|v| v.borrow_mut().screen.leave())?;
+    VIEW.with(|v| {
+        let mut v = v.borrow_mut();
+        v.background.pause()?;
+        v.screen.leave()
+    })?;
     let status = command.status().await;
     VIEW.with(|v| v.borrow_mut().screen.enter())?;
     let status =
@@ -643,6 +753,7 @@ pub async fn work(local: bool, f: impl Future<Output = Result<()>>) -> Result<()
         v.started = Instant::now();
         v.phase_time = v.started;
         v.phase = "Thinking";
+        refresh_footer();
         v.chars = 0;
         v.screen.bottom();
         v.draw()
@@ -653,7 +764,13 @@ pub async fn work(local: bool, f: impl Future<Output = Result<()>>) -> Result<()
         _ = rx => {
             with(|v| {
                 v.stopped = std::mem::take(&mut v.partial);
-                if v.phase=="Running Bash"{v.screen.append(" ├─ Bash stopped · check for partial changes\n");}
+                let running=v.screen.running();
+                v.phase="Stopping";
+                // Show the transition before dropping the future kills its process group.
+                let _=v.draw();
+                if running {
+                    v.screen.tool(&v.action,"[stopped; result unknown · check for partial changes]","",None);
+                }
             });
             Err(anyhow::anyhow!("Interrupted · check any changes before retrying"))
         },
@@ -662,16 +779,27 @@ pub async fn work(local: bool, f: impl Future<Output = Result<()>>) -> Result<()
     let notify = with(|v| v.started.elapsed().as_secs() >= 30 && !v.local && v.cancel.is_some())
         .unwrap_or(false);
     if notify {
-        notify_done(result.is_ok()).await;
+        let message = match result.as_ref().err().map(crate::agent::failure_status) {
+            None => "Turn finished".to_owned(),
+            Some("error") => "Turn ended: failed".to_owned(),
+            Some(status) => format!("Turn ended: {status}"),
+        };
+        notify_done(&message).await;
     }
     with(|v| {
+        refresh_footer();
+        v.phase = "idle";
+        v.action.clear();
         v.screen.live_tool.clear();
         v.screen.dirty = true;
         v.steering = 0;
         v.cancel = None;
         v.login_hint = None;
+        v.login_url = None;
         v.question = None;
-        v.picker = None;
+        if v.picker.as_ref().is_some_and(|p| p.tx.is_some()) {
+            v.picker = None;
+        }
         v.side = None;
         v.side_stop = None;
         v.side_tail.clear();
@@ -679,11 +807,10 @@ pub async fn work(local: bool, f: impl Future<Output = Result<()>>) -> Result<()
     result
 }
 
-async fn notify_done(ok: bool) {
+async fn notify_done(message: &str) {
     match crate::config::notify().as_deref() {
         Ok("off") | Err(_) => return,
         Ok("system") if cfg!(target_os = "macos") => {
-            let message = if ok { "Task complete" } else { "Task failed" };
             let mut cmd = tokio::process::Command::new("/usr/bin/osascript");
             cmd.arg("-e")
                 .arg(format!(
@@ -708,16 +835,17 @@ pub fn failed(ui: Ui, err: &anyhow::Error) {
     with(|v| {
         if !v.queue.is_empty() {
             v.editor.anchor = None;
-            let mut unsent = std::mem::take(&mut v.queue);
-            unsent.push(std::mem::take(&mut v.editor.draft));
-            for d in unsent {
-                v.editor.draft.append(d);
+            let editing = std::mem::take(&mut v.editor.draft);
+            for item in v.queue.drain(..) {
+                v.editor.draft.append(item.draft);
+            }
+            if !editing.text.is_empty() {
+                v.editor.draft.append(editing);
             }
             v.screen
                 .append(&ui.paint(Warn, "    Not sent · back in the input\n"));
         }
         v.screen.find_text(None);
-        v.editor.search = None;
     });
 }
 
@@ -732,7 +860,12 @@ struct Editor {
     chord: bool,
     vim: bool,
     normal: bool,
-    operator: Option<(char, bool)>,
+    operator: Option<char>,
+    operator_count: usize,
+    last_find: Option<(char, char)>,
+    kills: std::collections::VecDeque<Draft>,
+    yank: Option<(usize, usize)>,
+    killing: bool,
     anchor: Option<(usize, bool)>,
     register: Draft,
     named: std::collections::BTreeMap<char, (Draft, bool)>,
@@ -747,7 +880,6 @@ struct Editor {
     selected: usize,
     hidden: bool,
     help: bool,
-    search: Option<String>,
 }
 impl Editor {
     fn reset_menu(&mut self) {
@@ -757,12 +889,22 @@ impl Editor {
     }
     fn take(&mut self) -> Draft {
         let draft = std::mem::take(&mut self.draft);
-        if !draft.text.trim().is_empty() && !draft.text.trim_start().starts_with('!') {
+        if !draft.text.trim().is_empty()
+            && !draft.text.trim_start().starts_with("!!")
+            && !draft.shared_shell
+        {
             let s = draft.history_text();
+            if let Err(err) = crate::session::remember_input(&s) {
+                let _ = writeln!(
+                    io::stderr(),
+                    "novi: input history: {}",
+                    single(&err.to_string())
+                );
+            }
             if !s.trim().is_empty()
                 && s.len() <= 65536
-                && !s.trim_start().starts_with('!')
-                && !s.starts_with("/login ")
+                && !s.trim_start().starts_with("!!")
+                && !s.trim_start().starts_with("/login")
             {
                 self.history.retain(|x| x != &s);
                 self.history.push(s);
@@ -779,10 +921,27 @@ impl Editor {
         self.normal = false;
         self.anchor = None;
         self.operator = None;
+        self.last_find = None;
+        self.killing = false;
+        self.yank = None;
         self.reset_vi_prefix();
         self.column = None;
         self.reset_menu();
         draft
+    }
+    fn complete(&mut self, value: &str) {
+        let start = self.token().0;
+        let d = &mut self.draft;
+        let mut end = d.pos;
+        if d.text[start..].starts_with('/') {
+            end += d.text[end..]
+                .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+                .unwrap_or(d.text.len() - end);
+        }
+        d.replace(start, end, value);
+        if !value.ends_with('/') && !d.text[d.pos..].starts_with(char::is_whitespace) {
+            d.insert(" ");
+        }
     }
     fn token(&self) -> (usize, &str) {
         let before = &self.draft.text[..self.draft.pos];
@@ -818,17 +977,12 @@ impl Editor {
 }
 
 fn shimmer(ui: Ui, text: &str, elapsed: Duration) -> String {
-    let center = (elapsed.as_millis() / 75 % (text.chars().count() + 10) as u128) as usize;
-    let mut out = String::new();
-    for (i, g) in text.graphemes(true).enumerate() {
-        let tone = match (i + 5).abs_diff(center) {
-            0..=1 => Accent,
-            2..=4 => Code,
-            _ => Dim,
-        };
-        out += &ui.paint(tone, g);
-    }
-    out
+    let span = text.graphemes(true).count() as f64 + 8.;
+    let center = (elapsed.as_secs_f64() / (span / 9.).max(3.)).fract() * span - 4.;
+    text.graphemes(true)
+        .enumerate()
+        .map(|(i, g)| ui.tint(g, (1. - (i as f64 - center).abs() / 5.).max(0.).powf(1.2)))
+        .collect()
 }
 struct View {
     slam: Option<meter::Slam>,
@@ -837,7 +991,7 @@ struct View {
     custom_status: String,
     image_limit: usize,
     picker: Option<picker::Picker>,
-    commands: std::collections::BTreeMap<String, crate::project::Command>,
+    project: crate::project::Project,
     screen: Screen,
     ui: Ui,
     editor: Editor,
@@ -848,23 +1002,26 @@ struct View {
     cancel: Option<oneshot::Sender<()>>,
     question: Option<(String, oneshot::Sender<bool>)>,
     answer: String,
-    queue: Vec<Draft>,
+    queue: Vec<Queued>,
     steering: usize,
     local: bool,
     info: Option<crate::session::Info>,
     credential: String,
+    server: String,
+    chatgpt: bool,
     changed_theme: Option<Ui>,
     side: Option<tokio::sync::mpsc::Sender<String>>,
     side_stop: Option<oneshot::Sender<()>>,
-    side_tail: Vec<String>,
+    side_tail: String,
     thinking: &'static str,
     summary: String,
     title: String,
-    summary_seen: bool,
+    summaries: Vec<String>,
     partial: String,
     stopped: String,
     action: String,
     login_hint: Option<String>,
+    login_url: Option<String>,
     phase: &'static str,
     phase_time: Instant,
     started: Instant,
@@ -890,7 +1047,7 @@ impl View {
             custom_status: String::new(),
             image_limit: crate::config::image_limit(None)?,
             picker: None,
-            commands: Default::default(),
+            project: Default::default(),
             screen,
             ui,
             editor: {
@@ -914,18 +1071,21 @@ impl View {
             local: false,
             info: None,
             credential: String::new(),
+            server: String::new(),
+            chatgpt: false,
             changed_theme: None,
             side: None,
             side_stop: None,
-            side_tail: vec![],
+            side_tail: String::new(),
             thinking: "titles",
             summary: String::new(),
             title: String::new(),
-            summary_seen: false,
+            summaries: vec![],
             partial: String::new(),
             stopped: String::new(),
             action: String::new(),
             login_hint: None,
+            login_url: None,
             phase: "",
             phase_time: Instant::now(),
             started: Instant::now(),
@@ -953,9 +1113,14 @@ impl View {
             "off" => "off",
             _ => anyhow::bail!("usage: /thinking titles|full|off"),
         };
+        if self.thinking != "full" && !self.screen.summary_preview.is_empty() {
+            self.screen.summary_preview.clear();
+            self.screen.dirty = true;
+        }
         if self.thinking == "off" {
             self.title.clear();
             self.summary.clear();
+            self.summaries.clear();
         }
         Ok(self.thinking)
     }
@@ -980,18 +1145,17 @@ impl View {
                 .enumerate()
                 .filter(|(i, s)| match number {
                     Some(n) => *i + 1 == n,
-                    None => s.id.starts_with(draft) || s.title.to_lowercase().contains(&query),
+                    None => {
+                        s.label().to_lowercase().contains(&query)
+                            || s.picker_label(i + 1, usize::MAX)
+                                .to_lowercase()
+                                .contains(&query)
+                            || s.cwd.as_ref().is_some_and(|p| {
+                                p.to_string_lossy().to_lowercase().contains(&query)
+                            })
+                    }
                 })
                 .map(|(i, s)| (s.id.clone(), s.picker_label(i + 1, size().0)))
-                .collect()
-        } else if let Some(query) = &self.editor.search {
-            let query = query.to_lowercase();
-            self.editor
-                .history
-                .iter()
-                .rev()
-                .filter(|s| s.to_lowercase().contains(&query))
-                .map(|s| (s.clone(), single(s)))
                 .collect()
         } else if self.editor.hidden {
             Vec::new()
@@ -1000,31 +1164,36 @@ impl View {
             self.editor.files.matches(&q)
         } else if self.editor.token().1.starts_with('/')
             && !draft.starts_with("//")
-            && self.editor.draft.pos == draft.len()
             && !draft.starts_with('!')
-            && crate::project::in_prose(draft)
+            && crate::project::in_prose(&draft[..self.editor.draft.pos])
         {
             let (at, q) = self.editor.token();
+            let q = q.to_ascii_lowercase();
+            let q = q.as_str();
+            let used = crate::project::inline_names(&draft[..at]);
             let mut items = vec![];
             for (name, desc) in COMMANDS.iter().copied().filter(|_| at == 0).chain(
-                self.commands
+                self.project
+                    .commands
                     .iter()
                     .filter(|(_, c)| at == 0 || c.skill)
                     .map(|(n, c)| (n.as_str(), c.about.as_str())),
             ) {
-                if at > 0
-                    && draft[..at].split_whitespace().any(|w| {
-                        w.trim_end_matches([',', '，', '。'])
-                            .eq_ignore_ascii_case(name)
-                    })
-                {
+                if at > 0 && used.iter().any(|w| w == name) {
                     continue;
                 }
-                if name.starts_with(q)
-                    || q.len() > 1 && name[1..].contains(&q[1..].to_ascii_lowercase())
-                {
-                    items.push((name.to_owned(), format!("{name:<12} {desc}")));
+                if name.starts_with(q) || q.len() > 1 && name[1..].contains(&q[1..]) {
+                    items.push((name.to_owned(), desc.to_owned()));
                 }
+            }
+            let width = items
+                .iter()
+                .map(|(name, _)| name.width())
+                .max()
+                .unwrap_or_default()
+                .min(size().0 / 2);
+            for (name, desc) in &mut items {
+                *desc = format!("{name:width$}  {desc}");
             }
             items.sort_by_key(|(name, _)| (name != q, !name.starts_with(q)));
             items
@@ -1062,29 +1231,30 @@ impl View {
             let _ = tx.send(());
         }
     }
+    fn local_busy(&self) -> bool {
+        self.local && self.cancel.is_some()
+    }
     fn submit(&mut self) {
-        let text = &self.editor.draft.text;
-        let local_path = text.starts_with('/') && input::image_path(text.trim()).is_some();
-        if self.sessions.is_none()
-            && (self.cancel.is_none() || !self.local && !text.starts_with('/'))
-            && !text.starts_with('!')
-            && (local_path
-                || !text.starts_with('/')
-                || text
-                    .split_whitespace()
-                    .next()
-                    .is_some_and(|s| self.commands.contains_key(s)))
-            && text.contains('.')
-        {
+        if self.sessions.is_none() && !self.local_busy() {
+            if self.editor.draft.text.contains('/')
+                && let Err(e) = self.project.refresh()
+            {
+                self.flash(&single(&format!("{e:#}")));
+                return;
+            }
             let mut draft = self.editor.draft.clone();
-            if let Err(err) = draft.attach_paths(self.image_limit) {
-                self.flash(&single(&format!("{err:#}")));
+            if let Err(e) = draft.prepare_images(&self.project, self.image_limit) {
+                self.flash(&single(&format!("{e:#}")));
                 return;
             }
             self.editor.draft = draft;
         }
         if self.editor.draft.images().count()
-            + self.queue.iter().map(|d| d.images().count()).sum::<usize>()
+            + self
+                .queue
+                .iter()
+                .map(|d| d.draft.images().count())
+                .sum::<usize>()
             > 8
         {
             self.flash("8 images per message");
@@ -1129,12 +1299,15 @@ impl View {
                 }
                 return;
             }
-            if task.starts_with('/') && !task.starts_with("//") {
-                self.flash("Run this command after the turn · Esc stops the model");
-                return;
-            }
             if !task.is_empty() {
-                self.queue.push(self.editor.take());
+                match self.project.message(&self.editor.draft) {
+                    Ok(Some(message)) => self.queue.push(Queued {
+                        draft: self.editor.take(),
+                        message,
+                    }),
+                    Ok(None) => self.flash("Run this command after the turn · Esc stops the model"),
+                    Err(err) => self.flash(&single(&err.to_string())),
+                }
             }
         } else {
             let line = if self.sessions.is_some() {
@@ -1148,6 +1321,8 @@ impl View {
     }
     fn event(&mut self, event: Event) {
         let page = size().1.saturating_sub(8).max(1);
+        let consecutive_kill = std::mem::take(&mut self.editor.killing);
+        let last_yank = self.editor.yank.take();
         if self.picker.is_some()
             && self.question.is_none()
             && matches!(event, Event::Paste(_) | Event::Key(_))
@@ -1160,7 +1335,19 @@ impl View {
             if let Some(answer) = self.picker.as_mut().and_then(|p| p.event(&event))
                 && let Some(p) = self.picker.take()
             {
-                let _ = p.tx.send(answer);
+                if let Some(tx) = p.tx {
+                    let _ = tx.send(answer);
+                } else if let Some(text) = answer {
+                    let e = &mut self.editor;
+                    e.save();
+                    if !e.draft.text.is_empty() && e.draft.text != text {
+                        e.replaced = Some(std::mem::take(&mut e.draft));
+                    }
+                    e.draft.set(&text);
+                    e.anchor = None;
+                    e.reset_menu();
+                    e.hidden = true;
+                }
             }
             return;
         }
@@ -1172,8 +1359,6 @@ impl View {
                     if let Some(query) = &mut self.screen.find {
                         query.push_str(&single(&pasted));
                         self.screen.query_changed();
-                    } else if let Some(query) = &mut self.editor.search {
-                        query.push_str(&single(&pasted));
                     } else {
                         self.editor.save();
                         let mut copy = self.editor.draft.clone();
@@ -1226,10 +1411,7 @@ impl View {
             self.repeat = None;
         }
         let mut key = key;
-        if ctrl
-            && matches!(key.code, Key::Char('p' | 'n'))
-            && (self.screen.find.is_some() || !self.choices().is_empty())
-        {
+        if ctrl && matches!(key.code, Key::Char('p' | 'n')) && self.question.is_none() {
             key.code = if key.code == Key::Char('p') {
                 Key::Up
             } else {
@@ -1238,8 +1420,28 @@ impl View {
             key.modifiers = Mod::NONE;
         }
         let busy = self.cancel.is_some();
+        if self.question.is_none()
+            && self.sessions.is_none()
+            && key.code == Key::Char('/')
+            && !ctrl
+            && let Err(err) = self.project.refresh()
+        {
+            self.flash(&single(&err.to_string()));
+        }
         if key.modifiers.contains(Mod::ALT) && matches!(key.code, Key::Char('p' | 'P')) && busy {
             self.flash("Alt+P switches the model after this turn");
+            return;
+        }
+        if ctrl
+            && key.code == Key::Char('y')
+            && let Some(link) = &self.login_url
+        {
+            let copied = copy(link.clone()).is_ok();
+            self.flash(if copied {
+                "Sign-in link copied"
+            } else {
+                "Copy failed · open the link above"
+            });
             return;
         }
         if ctrl && key.code == Key::Char('l') {
@@ -1248,7 +1450,7 @@ impl View {
         }
         #[cfg(unix)]
         if ctrl && key.code == Key::Char('z') && self.question.is_none() {
-            if self.screen.leave().is_ok() {
+            if self.background.pause().is_ok() && self.screen.leave().is_ok() {
                 let _ = nix::sys::signal::raise(nix::sys::signal::Signal::SIGTSTP);
                 let _ = self.screen.enter();
             }
@@ -1259,7 +1461,6 @@ impl View {
                 Key::Esc => self.screen.find_text(None),
                 Key::Char('c') if ctrl => self.screen.find_text(None),
                 Key::Char('f') if ctrl => {
-                    self.screen.navigating = true;
                     self.screen.find_step(true);
                 }
                 Key::Char('n') if self.screen.navigating => self.screen.find_step(true),
@@ -1273,10 +1474,7 @@ impl View {
                     query.push(c);
                     self.screen.query_changed();
                 }
-                Key::Enter | Key::Up => {
-                    self.screen.navigating = true;
-                    self.screen.find_step(true)
-                }
+                Key::Enter | Key::Up => self.screen.find_step(true),
                 Key::Down => self.screen.find_step(false),
                 _ => {}
             }
@@ -1354,7 +1552,7 @@ impl View {
         }
         let alt = key.modifiers.contains(Mod::ALT);
         let chord = std::mem::take(&mut self.editor.chord);
-        if self.sessions.is_none() && self.editor.search.is_none() {
+        if self.sessions.is_none() {
             if alt && matches!(key.code, Key::Char('p' | 'P')) && !busy && self.parked.is_none() {
                 self.parked = Some(std::mem::take(&mut self.editor));
                 self.editor.draft.set("/model");
@@ -1444,12 +1642,46 @@ impl View {
                 e.restore(alt || e.normal && key.code == Key::Char('r'));
                 return;
             }
+            if alt && key.code == Key::Char('y') {
+                if let Some((start, index)) = last_yank
+                    && !e.kills.is_empty()
+                    && start <= e.draft.pos
+                {
+                    let next = (index + 1) % e.kills.len();
+                    e.draft.replace(start, e.draft.pos, "");
+                    e.draft.splice(&e.kills[next]);
+                    e.yank = Some((start, next));
+                }
+                return;
+            }
+            if alt && let Key::Char(c @ ('u' | 'l' | 'c')) = key.code {
+                e.change_word(c);
+                return;
+            }
             if ctrl && key.code == Key::Char('y') {
                 if e.redo.is_empty() {
+                    let start = e.draft.pos;
+                    if e.kills.front().is_some_and(|d| d.text == e.register.text) && !e.normal {
+                        e.yank = Some((start, 0));
+                    }
                     e.paste_register(false);
                 } else {
                     e.restore(true);
                 }
+                return;
+            }
+            if ctrl && key.code == Key::Char('k') {
+                let d = &e.draft;
+                let end = d.line().1;
+                e.kill(
+                    d.pos..if end == d.pos { d.right() } else { end },
+                    consecutive_kill,
+                    false,
+                );
+                return;
+            }
+            if ctrl && key.code == Key::Char('t') {
+                e.transpose();
                 return;
             }
             if ctrl || alt {
@@ -1466,14 +1698,13 @@ impl View {
                     key.code,
                     Key::Backspace | Key::Delete | Key::Char('d' | 'w')
                 );
-                if delete {
-                    e.save();
-                }
+
                 let prev = e.draft.pos;
                 e.draft.word(forward);
                 let at = e.draft.pos;
                 if delete {
-                    e.draft.replace(prev.min(at), prev.max(at), "");
+                    e.draft.pos = prev;
+                    e.kill(prev.min(at)..prev.max(at), consecutive_kill, !forward);
                 }
                 e.reset_menu();
                 return;
@@ -1517,7 +1748,9 @@ impl View {
                     }
                     if key.code == Key::Char('r') {
                         self.rename_id = Some(id.clone());
-                        self.editor.draft.set("");
+                        if let Some(s) = self.sessions.iter().flatten().find(|s| s.id == *id) {
+                            self.editor.draft.set(&single(&s.title));
+                        }
                         return;
                     }
                 }
@@ -1530,8 +1763,7 @@ impl View {
         if matches!(
             key.code,
             Key::Backspace | Key::Delete | Key::Tab | Key::Enter | Key::Char(_)
-        ) && e.search.is_none()
-        {
+        ) {
             e.save();
         }
         if e.help && matches!(key.code, Key::Up | Key::Down) {
@@ -1541,7 +1773,7 @@ impl View {
                 (e.help_page + 1).min(
                     appearance::shortcuts(size().0)
                         .len()
-                        .div_ceil(size().1.saturating_sub(6).clamp(1, 12))
+                        .div_ceil(size().1.saturating_sub(6).max(1))
                         - 1,
                 )
             };
@@ -1556,8 +1788,7 @@ impl View {
             }
             return;
         }
-        if key.code == Key::Esc && (e.search.is_some() || e.help) {
-            e.search = None;
+        if key.code == Key::Esc && e.help {
             e.reset_menu();
             return;
         }
@@ -1605,49 +1836,23 @@ impl View {
                 }
                 return;
             }
-            Key::Up
-                if busy
-                    && e.draft.text.is_empty()
-                    && self.queue.len() > self.steering
-                    && e.search.is_none() =>
-            {
+            Key::Up if busy && e.draft.text.is_empty() && self.queue.len() > self.steering => {
                 if let Some(s) = self.queue.pop() {
-                    e.draft = s;
+                    e.draft = s.draft;
                 }
             }
             Key::Up | Key::Down if menu => {
                 let n = choices.len();
                 e.selected = if key.code == Key::Up {
-                    (e.selected + n - 1) % n
+                    e.selected.saturating_sub(1)
                 } else {
-                    (e.selected + 1) % n
+                    (e.selected + 1).min(n - 1)
                 };
                 return;
             }
             Key::Char('r') if ctrl && self.sessions.is_none() => {
-                e.search = Some(String::new());
-            }
-            _ if e.search.is_some() => {
-                if let Some(query) = &mut e.search {
-                    match key.code {
-                        Key::Enter => {
-                            if let Some((s, _)) = choices.get(e.selected) {
-                                let old = e.draft.clone();
-                                e.save();
-                                e.draft.set(s);
-                                if !old.text.is_empty() && old.text != *s {
-                                    e.replaced = Some(old);
-                                }
-                            }
-                            e.search = None;
-                        }
-                        Key::Backspace => {
-                            query.pop();
-                        }
-                        Key::Char(c) if !ctrl && !c.is_control() => query.push(c),
-                        _ => {}
-                    }
-                }
+                self.picker = Some(picker::Picker::history(&e.history));
+                return;
             }
             Key::Enter if self.sessions.is_some() => {
                 if let Some((id, _)) = choices.get(e.selected) {
@@ -1658,21 +1863,14 @@ impl View {
             Key::Tab | Key::Enter
                 if menu
                     && self.sessions.is_none()
-                    && (e.token().1.starts_with('@') || e.token().0 > 0) =>
+                    && (key.code == Key::Tab
+                        || e.token().1.starts_with('@')
+                        || e.token().0 > 0
+                        || e.draft.pos < e.draft.text.len()) =>
             {
                 if let Some((value, _)) = choices.get(e.selected) {
-                    let start = e.token().0;
-                    e.draft.replace(start, e.draft.pos, value);
-                    if !value.ends_with('/') {
-                        e.draft.insert(" ");
-                    }
+                    e.complete(value);
                 }
-            }
-            Key::Tab if menu && self.sessions.is_none() => {
-                if let Some((v, _)) = choices.get(e.selected) {
-                    e.draft.set(v);
-                }
-                e.draft.insert(" ");
             }
             Key::Char('?') if e.draft.text.is_empty() && self.sessions.is_none() => {
                 e.help = !e.help;
@@ -1690,10 +1888,10 @@ impl View {
                 e.draft.replace(e.draft.pos - 1, e.draft.pos, "\n");
             }
             Key::Enter => {
-                if let Some((cmd, _)) = choices.get(e.selected)
-                    && *cmd != e.draft.text
-                {
-                    e.draft.set(cmd);
+                if let Some((cmd, _)) = choices.get(e.selected) {
+                    if *cmd != e.draft.text {
+                        e.draft.set(cmd);
+                    }
                     if cmd == "/rename" {
                         e.draft.insert(" ");
                         return;
@@ -1744,9 +1942,14 @@ impl View {
             Key::Right => e.draft.pos = e.draft.right(),
             Key::Home => e.draft.pos = 0,
             Key::End => e.draft.pos = e.draft.text.len(),
-            Key::Char('a') if ctrl => e.draft.pos = 0,
-            Key::Char('e') if ctrl => e.draft.pos = e.draft.text.len(),
-            Key::Char('u') if ctrl => e.draft.set(""),
+            Key::Char('a') if ctrl => e.draft.pos = e.draft.line().0,
+            Key::Char('e') if ctrl => e.draft.pos = e.draft.line().1,
+            Key::Char('u') if ctrl => {
+                e.register = e.draft.clone();
+                e.linewise = false;
+                e.draft.set("");
+            }
+            Key::Char('b') if ctrl => e.draft.pos = e.draft.left(),
             Key::Char('j') if ctrl => e.draft.insert("\n"),
             Key::Backspace => {
                 let left = e.draft.left();
@@ -1772,8 +1975,15 @@ impl View {
         let (w, height) = size();
         let width = w.max(5);
         let ui = self.ui;
-        let busy = self.cancel.is_some();
-        let rule = ui.paint(Rule, &"─".repeat(width));
+        let busy = self.cancel.is_some() || self.phase == "Stopping";
+        let rule = ui.paint(
+            if self.editor.draft.text.starts_with('!') && self.question.is_none() {
+                Shell
+            } else {
+                Rule
+            },
+            &"─".repeat(width),
+        );
         if let Some((question, _)) = &self.question {
             let reply = fit(&format!(" › {}", self.answer), width - 1);
             let x = reply.width();
@@ -1810,17 +2020,22 @@ impl View {
             if height > 10 {
                 lines.push(ui.paint(Rule, " ┆"));
             }
-            let elapsed = self.started.elapsed().as_secs();
-            let pulse = ["◜", "◠", "◝", "◞", "◡", "◟"]
-                [(self.started.elapsed().as_millis() / 125 % 6) as usize];
-            let label = if self.phase == "Thinking" && !self.title.is_empty() {
+            let elapsed = crate::ui::duration(self.started.elapsed());
+            let pulse = ui.tint(
+                "●",
+                0.5 + 0.5
+                    * (self.started.elapsed().as_secs_f64() * std::f64::consts::TAU / 2.6).sin(),
+            );
+            let wait;
+            let label = if matches!(self.phase, "Thinking" | "Retrying") && !self.title.is_empty() {
                 &self.title
             } else if self.phase == "Thinking" && self.phase_time.elapsed().as_secs() >= 5 {
-                "Waiting for the model"
+                wait = format!("Waiting for {}", self.server);
+                &wait
             } else {
                 self.phase
             };
-            let mut status = format!("{label}…  {elapsed}s");
+            let mut status = format!("{label}…  {elapsed}");
 
             if self.phase == "Compacting context" {
                 let n = (self.phase_time.elapsed().as_millis() / 90 % 12) as usize;
@@ -1833,35 +2048,28 @@ impl View {
             status.push_str(" · esc to interrupt");
             lines.push(format!(
                 " {} {}",
-                ui.paint(
-                    if elapsed.is_multiple_of(2) {
-                        Accent
-                    } else {
-                        Shell
-                    },
-                    pulse
-                ),
-                if self.phase == "Thinking" {
+                pulse,
+                if matches!(self.phase, "Thinking" | "Writing" | "Compacting context") {
                     shimmer(ui, &fit(&status, width - 4), self.phase_time.elapsed())
                 } else {
                     ui.paint(Dim, &fit(&status, width - 4))
                 }
             ));
             if self.phase == "Running Bash" && height > 8 {
-                let clock = format!(" · {}s", self.phase_time.elapsed().as_secs());
+                let clock = format!(" · {}", crate::ui::duration(self.phase_time.elapsed()));
                 let label = fit(&self.action, width.saturating_sub(6 + clock.width()));
                 lines.push(ui.paint(Shell, &fit(&format!(" │  $ {label}{clock}"), width)));
             }
             if self.side_stop.is_some() {
                 lines.push(ui.paint(Shell, "  Local shell running · Esc stops shell"));
-                for row in self.side_tail.iter().rev() {
+                for row in self.side_tail.lines() {
                     lines.push(ui.paint(Dim, &fit(row, width)));
                 }
             }
             if let Some(hint) = &self.login_hint {
-                lines.extend(screen::wrap(hint, width));
+                lines.extend(hint.lines().flat_map(|s| screen::wrap(s, width)));
             }
-            let limit = height.saturating_sub(9).min(3);
+            let limit = height.saturating_sub(lines.len() + 8) / 2;
             let skip = self.queue.len().saturating_sub(limit);
             for (i, msg) in self.queue.iter().enumerate().skip(skip) {
                 let suffix = if i < self.steering {
@@ -1872,7 +2080,7 @@ impl View {
                     " · next step"
                 };
                 let entry = fit(
-                    &single(&msg.text),
+                    &single(&msg.draft.text),
                     width.saturating_sub(suffix.width() + 4).max(6),
                 );
                 lines.push(ui.paint(Accent, &fit(&format!(" ↳ {entry}{suffix}"), width)));
@@ -1901,14 +2109,9 @@ impl View {
             .min(height.saturating_sub(lines.len() + 5).clamp(1, 12));
         let first = (row + 1).saturating_sub(n);
         lines.push(rule.clone());
-        let mut y = lines.len() + row - first;
-        let mut x = col + 3;
-        if let Some(query) = &e.search {
-            let search = fit(&format!(" ⌕ {query}"), width - 1);
-            x = search.width();
-            y = lines.len();
-            lines.push(search);
-        } else {
+        let y = lines.len() + row - first;
+        let x = col + 3;
+        {
             let mut offset = 0;
             let mut layout = rows.iter().map(|row| {
                 let start = offset;
@@ -1976,7 +2179,7 @@ impl View {
             ));
         }
         if e.help {
-            let slots = height.saturating_sub(lines.len() + 3).clamp(1, 12);
+            let slots = height.saturating_sub(lines.len() + 3).max(1);
             let shortcuts = appearance::shortcuts(width);
             let pages = shortcuts.len().div_ceil(slots);
             let page = e.help_page.min(pages - 1);
@@ -2005,15 +2208,13 @@ impl View {
         let hint = if let Some((s, _)) = self.flash.as_ref() {
             Some(s.as_str())
         } else if self.rename_id.is_some() {
-            Some("Enter rename · Esc cancel")
+            Some("New session title · Enter rename · Esc cancel")
         } else if self.sessions.is_some() {
             Some(if choices.is_empty() {
                 "No matching sessions · Ctrl+A all · Esc cancel"
             } else {
                 "Enter resume · Ctrl+R rename · Ctrl+D trash · Ctrl+A all · Esc cancel"
             })
-        } else if e.search.is_some() {
-            Some("Search history · Enter edit · Esc cancel")
         } else if e.draft.text.starts_with('!') {
             Some(if e.draft.text.starts_with("!!") {
                 "!! shell · private · output stays in this terminal"
@@ -2057,6 +2258,18 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn completion_preserves_arguments_and_suffix() {
+        let mut e = Editor::default();
+        e.draft.set("/modxx other");
+        e.draft.pos = 4;
+        e.complete("/model");
+        assert_eq!(e.draft.text, "/model other");
+        e.draft.set("help /ski 中文");
+        e.draft.pos = 9;
+        e.complete("/skill");
+        assert_eq!(e.draft.text, "help /skill 中文");
+    }
     #[test]
     fn cursor_wraps_and_moves_by_grapheme() {
         let mut draft = Draft::default();

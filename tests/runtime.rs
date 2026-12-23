@@ -510,6 +510,12 @@ fn mcp_initializes_then_calls_once() {
 async fn http_retry_is_bounded_and_does_not_replay_tools() {
     use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
     let home = tempdir().unwrap();
+    fs::create_dir(home.path().join(".novi")).unwrap();
+    fs::write(
+        home.path().join(".novi/config.json"),
+        r#"{"request_max_retries":2}"#,
+    )
+    .unwrap();
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_novi"))
         .args(["--yes", "run"])
@@ -639,4 +645,416 @@ async fn transcript_local_paths_cannot_authorize_upload_in_headless_mode() {
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("image paths require terminal confirmation")
     );
+}
+
+#[tokio::test]
+async fn per_model_options_cannot_replace_tools_or_change_a_different_model() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    write_config(
+        dir,
+        json!({"model_options":{"test-model":{"max_output_tokens":1234,"reasoning_effort":"high","request_extra":{"temperature":0.4}}}}),
+    );
+    let (out, req) = run(dir, &["hi"], vec![complete(vec![text("ok")])]).await;
+    assert!(out.status.success());
+    assert_eq!(req[0]["reasoning"]["effort"], "high");
+    assert_eq!(req[0]["temperature"], 0.4);
+    assert_eq!(req[0]["max_output_tokens"], 1234);
+    let (_, req) = run(
+        dir,
+        &["--model", "unrelated", "hi"],
+        vec![complete(vec![text("ok")])],
+    )
+    .await;
+    for key in ["temperature", "max_output_tokens", "reasoning"] {
+        assert!(req[0].get(key).is_none(), "{key}");
+    }
+    fs::write(
+        dir.join(".novi/config.json"),
+        r#"{"model_options":{"test-model":{"request_extra":{"tools":[]}}}}"#,
+    )
+    .unwrap();
+    let (out, _) = run(dir, &["hi"], vec![]).await;
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("unsupported request_extra field")
+    );
+}
+
+#[tokio::test]
+async fn retry_after_exceeding_wait_budget_does_not_repeat_request() {
+    use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
+    let home = tempdir().unwrap();
+    let d = home.path();
+    fs::create_dir(d.join(".novi")).unwrap();
+    fs::write(d.join(".novi/config.json"), r#"{"retry_budget_s":0.5}"#).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_novi"))
+        .arg("task")
+        .env_clear()
+        .env("HOME", d)
+        .env(
+            "OPENAI_BASE_URL",
+            format!("http://{}/v1", listener.local_addr().unwrap()),
+        )
+        .current_dir(d)
+        .kill_on_drop(true)
+        .output();
+    let server = async {
+        let (mut s, _) = listener.accept().await.unwrap();
+        common::read_request(&mut s, None).await;
+        s.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+        drop(s);
+        listener.accept().await.unwrap();
+        panic!("request replayed");
+    };
+    let out = tokio::select! {out=child=>out.unwrap(),_=server=>unreachable!(),_=tokio::time::sleep(std::time::Duration::from_secs(5))=>panic!("waited past retry budget")};
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("retry_budget_s"));
+}
+
+#[tokio::test]
+async fn inline_skill_boundaries_and_unfinished_examples() {
+    let tmp = tempdir().unwrap();
+    let d = tmp.path();
+    for name in ["alpha", "example"] {
+        let path = d.join(".novi/skills").join(name);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("SKILL.md"), format!("BODY-{name}")).unwrap();
+    }
+    let prompt = "use /ALPHA? /alpha) /example.rs /example/file\n````rust\n```\n /example\n````\n``x ` /example ` y`` and `unfinished\n /example";
+    let (_, r) = run(d, &[prompt], vec![complete(vec![text("ok")])]).await;
+    let msg = r[0]["input"][0]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(msg.matches("BODY-alpha").count(), 1);
+    assert!(!msg.contains("BODY-example"));
+}
+#[tokio::test]
+async fn hook_refusal_explains_why_without_running_or_leaking() {
+    let tmp = tempdir().unwrap();
+    let d = tmp.path();
+    write_config(
+        d,
+        json!({"hooks":{"pre_bash":["echo secondary; echo 'policy denied' >&2; echo 'TOKEN=private-value' >&2; exit 9"]}}),
+    );
+    let (_, r) = run(
+        d,
+        &["--yes", "test"],
+        vec![
+            complete(vec![call("t", "touch forbidden")]),
+            complete(vec![text("ok")]),
+        ],
+    )
+    .await;
+    let s = r[1]["input"].to_string();
+    assert!(!d.join("forbidden").exists());
+    assert!(
+        s.contains("policy denied") && !s.contains("private-value") && !s.contains("secondary")
+    );
+}
+
+#[tokio::test]
+async fn skills_can_be_referenced_without_injecting_partial_bodies() {
+    let tmp = tempdir().unwrap();
+    let d = tmp.path();
+    let file = d.join(".novi/skills/demo/SKILL.md");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    for (mode, n) in [("reference", 5), ("inline", 41000)] {
+        fs::write(&file, format!("private-prefix{}", "x".repeat(n))).unwrap();
+        fs::write(
+            d.join(".novi/config.json"),
+            json!({"skill_mode":mode}).to_string(),
+        )
+        .unwrap();
+        let (out, req) = run(d, &["/demo check"], vec![complete(vec![text("ok")])]).await;
+        assert!(out.status.success());
+        let msg = &req[0]["input"][0]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            msg.contains("SKILL.md") && msg.contains("read") && !msg.contains("private-prefix")
+        );
+    }
+}
+
+#[tokio::test]
+async fn hook_payloads_report_actual_process_and_turn_outcomes() {
+    let tmp = tempdir().unwrap();
+    let d = tmp.path();
+    write_config(
+        d,
+        json!({"hooks":{"on_session_start":"cat > start","pre_bash":"cat > pre","post_bash":{"command":"cat > post"},"post_turn":"cat > end"}}),
+    );
+    let (out, _) = run(
+        d,
+        &["--yes", "test"],
+        vec![
+            complete(vec![call("t", "exit 13")]),
+            complete(vec![text("ok")]),
+        ],
+    )
+    .await;
+    assert!(out.status.success(), "{out:?}");
+    let read = |name| serde_json::from_slice::<Value>(&fs::read(d.join(name)).unwrap()).unwrap();
+    let id = read("start")["session"].clone();
+    assert!(id.is_string());
+    for name in ["start", "pre", "post", "end"] {
+        let v = read(name);
+        assert_eq!(v["session"], id);
+        assert_eq!(v["cwd"], json!(d.canonicalize().unwrap()));
+    }
+    assert_eq!(read("post")["exit_code"], 13);
+    assert!(read("post")["duration_s"].is_number());
+    assert_eq!(read("end")["status"], "done");
+    assert!(read("end")["elapsed_s"].is_number());
+}
+
+#[tokio::test]
+async fn local_hook_checks_original_command_even_if_it_contains_a_sensitive_label() {
+    let tmp = tempdir().unwrap();
+    let d = tmp.path();
+    write_config(
+        d,
+        json!({"hooks":{"pre_bash":"s=$(cat); case $s in *'touch blocked'*) echo blocked-by-rule >&2; exit 1;; esac"}}),
+    );
+    let (_, requests) = run(
+        d,
+        &["--yes", "task"],
+        vec![
+            complete(vec![call("a", "TOKEN=dummy touch blocked")]),
+            complete(vec![text("ok")]),
+        ],
+    )
+    .await;
+    assert!(!d.join("blocked").exists());
+    assert!(requests[1]["input"].to_string().contains("blocked-by-rule"));
+}
+
+#[tokio::test]
+async fn account_status_and_login_never_send_tasks_to_the_model() {
+    let dir = tempdir().unwrap();
+    for action in ["status", "login", "logout"] {
+        let (out, _) = run(dir.path(), &[action], vec![]).await;
+        if action == "status" {
+            assert!(out.status.success() && out.stderr.is_empty());
+            let status = String::from_utf8(out.stdout).unwrap();
+            assert!(status.contains("OPENAI_API_KEY") && !status.contains("unit-secret"));
+        } else {
+            assert!(!out.status.success() && out.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("terminal"));
+        }
+    }
+    assert!(!dir.path().join(".novi/sessions").exists());
+}
+
+#[tokio::test]
+async fn named_gateway_refuses_address_overrides_and_explicit_empty_keys() {
+    let dir = tempdir().unwrap();
+    write_config(
+        dir.path(),
+        json!({"service":{"name":"gateway","alias":"test","model":"demo","key_env":"TEST_GATEWAY_KEY","custom":{"api_base":"http://127.0.0.1:1/v1","provider":"openai-responses"}}}),
+    );
+    for empty in [false, true] {
+        let (out, _) = run_with(dir.path(), &["task"], vec![], |cmd| {
+            if empty {
+                cmd.env_remove("OPENAI_BASE_URL")
+                    .env("TEST_GATEWAY_KEY", "");
+            } else {
+                cmd.env("TEST_GATEWAY_KEY", "private-test-key");
+            }
+        })
+        .await;
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && out.stdout.is_empty() && !err.contains("private-test-key")
+        );
+        assert!(
+            err.contains(if empty {
+                "empty TEST_GATEWAY_KEY"
+            } else {
+                "unset OPENAI_BASE_URL"
+            }),
+            "{err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn skills_command_lists_only_trusted_metadata_without_model_requests() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    let repo = dir.join("project");
+    for (root, name) in [(dir, "user-skill"), (&repo, "local-skill")] {
+        let path = root.join(".novi/skills").join(name);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(
+            path.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: example\n---\nprivate body"),
+        )
+        .unwrap();
+    }
+    for (args, trusted) in [
+        (vec!["skills"], false),
+        (vec!["--trust-project", "skills"], true),
+    ] {
+        let (out, _) = run_with(dir, &args, vec![], |cmd| {
+            cmd.current_dir(&repo);
+        })
+        .await;
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            stdout.contains("user-skill")
+                && stdout.contains("SKILL.md")
+                && !stdout.contains("private body")
+        );
+        assert_eq!(stdout.contains("local-skill"), trusted);
+    }
+    assert!(!dir.join(".novi/sessions").exists());
+}
+
+#[tokio::test]
+async fn print_dash_reads_standard_input_as_task() {
+    let home = tempdir().unwrap();
+    let file = home.path().join("input");
+    fs::write(&file, "hello\nworld\n").unwrap();
+    let (out, req) = run_with(
+        home.path(),
+        &["-p", "-"],
+        vec![complete(vec![text("ok")])],
+        |cmd| {
+            cmd.stdin(fs::File::open(&file).unwrap());
+        },
+    )
+    .await;
+    assert_eq!(out.stdout, b"ok\n");
+    assert_eq!(req[0]["input"][0]["content"][0]["text"], "hello\nworld");
+    let (out, _) = run(home.path(), &["-p", "-"], vec![]).await;
+    assert!(!out.status.success() && out.stdout.is_empty());
+}
+
+#[tokio::test]
+async fn gateway_deployment_and_parallel_setting_are_wire_only() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    let (out,req)=run_with(dir,&["test"],vec![complete(vec![text("ok")])],|cmd| {
+        let url=cmd.as_std().get_envs().find(|(k,_)| *k=="OPENAI_BASE_URL").unwrap().1.unwrap().to_str().unwrap();
+        write_config(dir,json!({"model":"gw-gpt-6-astra","parallel_tool_calls":false,"gateway":{"api_base":url,"api_key_env":"TEST_GATEWAY_KEY","accounts":{"gw-":"team-a"}}}));
+        cmd.env_remove("OPENAI_BASE_URL").env_remove("NOVI_MODEL").env("TEST_GATEWAY_KEY","fake");
+    }).await;
+    assert!(out.status.success());
+    assert_eq!(req[0]["model"], "gw/gpt-6-astra@team-a");
+    assert_eq!(req[0]["parallel_tool_calls"], false);
+    let saved: Value = serde_json::from_slice(
+        &fs::read(transcript_path(dir).with_file_name("session.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(saved["model"], "gw-gpt-6-astra");
+}
+
+#[tokio::test]
+async fn gateway_route_changes_require_confirmation_before_history_is_sent() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    let file = dir.join(".novi/config.json");
+    let configure = |cmd: &mut tokio::process::Command| {
+        let url = cmd
+            .as_std()
+            .get_envs()
+            .find(|(k, _)| *k == "OPENAI_BASE_URL")
+            .unwrap()
+            .1
+            .unwrap()
+            .to_str()
+            .unwrap();
+        if !file.exists() {
+            write_config(
+                dir,
+                json!({"gateway":{"api_base":url,"api_key_env":"TEST_GATEWAY_KEY","auto_route":true,"anthropic_api_base":format!("{url}/claude")}}),
+            );
+        }
+        cmd.env_remove("OPENAI_BASE_URL")
+            .env("TEST_GATEWAY_KEY", "mock");
+    };
+    let (out, _) = run_with(dir, &["hello"], vec![complete(vec![text("ok")])], configure).await;
+    assert!(out.status.success());
+    let original: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    for (key, value) in [
+        ("anthropic_api_base", json!("http://127.0.0.1:1")),
+        ("accounts", json!({"test-":"other"})),
+    ] {
+        let mut cfg = original.clone();
+        cfg["gateway"][key] = value;
+        fs::write(&file, cfg.to_string()).unwrap();
+        let (out, _) = run_with(dir, &["-c", "continue"], vec![], configure).await;
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("session connection changed")
+        );
+    }
+}
+
+#[tokio::test]
+async fn custom_cli_address_does_not_inherit_a_key_or_persist_overrides() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    write_config(
+        dir,
+        json!({"gateway":{"api_base":"http://127.0.0.1:1/v1","api_key_env":"TEST_GATEWAY_KEY"}}),
+    );
+    let file = dir.join(".novi/config.json");
+    let before = fs::read(&file).unwrap();
+    let (out, _) = run_with(
+        dir,
+        &["--api-base", "https://other.invalid/v1", "task"],
+        vec![],
+        |cmd| {
+            cmd.env("TEST_GATEWAY_KEY", "gateway-secret")
+                .env("NOVI_MAX_TURNS", "1");
+        },
+    )
+    .await;
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("--api-key-env")
+    );
+    assert_eq!(fs::read(&file).unwrap(), before);
+    assert!(!dir.join(".novi/sessions").exists());
+}
+
+#[tokio::test]
+async fn print_parses_options_after_the_prompt_and_honours_separator() {
+    let dir=tempdir().unwrap();
+    for (args,want) in [
+        (vec!["-p","hello","--model","other","--json"],"hello"),
+        (vec!["--json","--model","other","-p","--","hello","--model","literal"],"hello --model literal"),
+    ] {
+        let (out,req)=run(dir.path(),&args,vec![complete(vec![text("ok")])]).await;
+        assert_eq!(req[0]["input"][0]["content"][0]["text"],want);
+        assert_eq!(req[0]["model"],"other");
+        assert!(out.status.success());
+        assert_eq!(serde_json::from_slice::<Value>(out.stdout.split(|&c|c==b'\n').next().unwrap()).unwrap()["type"],"session");
+    }
+}
+#[tokio::test]
+async fn print_stdin_with_trailing_json_reads_the_pipe() {
+    let dir=tempdir().unwrap();
+    let file=dir.path().join("input");fs::write(&file,"from stdin").unwrap();
+    let (out,req)=run_with(dir.path(),&["-p","-","--json"],vec![complete(vec![text("ok")])],|cmd|{cmd.stdin(fs::File::open(&file).unwrap());}).await;
+    assert_eq!(req[0]["input"][0]["content"][0]["text"],"from stdin");
+    assert!(String::from_utf8(out.stdout).unwrap().contains("\"type\":\"result\""));
+}
+#[tokio::test]
+async fn print_treats_subcommand_names_as_tasks() {
+    let dir=tempdir().unwrap();
+    for args in [&["-p","skills"][..],&["--print","--json","status"],&["-p","login","--json"]] {
+        let (out,req)=run(dir.path(),args,vec![complete(vec![text("ok")])]).await;
+        assert!(out.status.success());
+        assert_eq!(req[0]["input"][0]["content"][0]["text"],args.iter().find(|a|!a.starts_with('-')).unwrap().to_string());
+    }
+}
+#[tokio::test]
+async fn responses_defaults_and_explicit_options_are_distinct() {
+    for (cfg,model,effort) in [(json!({}),"gpt-6.1-sol",json!("high")),(json!({"model":"custom","reasoning_effort":"low"}),"custom",json!("low")),(json!({"model":"custom","model_options":{"custom":{"reasoning_effort":"default"}}}),"custom",Value::Null)] {
+        let dir=tempdir().unwrap();
+        write_config(dir.path(),cfg);
+        let (out,req)=run_with(dir.path(),&["-p","hello"],vec![complete(vec![text("ok")])],|c|{c.env_remove("NOVI_MODEL");}).await;
+        assert!(out.status.success());assert_eq!(req[0]["model"],model);assert_eq!(req[0]["reasoning"]["effort"],effort);
+    }
 }

@@ -6,21 +6,22 @@ use tokio::{
     process::Command,
 };
 
-async fn protocol(anth: bool, cut: bool) {
+async fn protocol(anth: bool, cut: bool, reject_reasoning: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     fs::create_dir(dir.join(".novi")).unwrap();
     let provider = if anth { "anthropic" } else { "openai-chat" };
     fs::write(
         dir.join(".novi/config.json"),
-        json!({"provider":provider}).to_string(),
+        json!({"provider":provider,"trace_requests":true}).to_string(),
     )
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = if anth { "ANTHROPIC" } else { "OPENAI" };
     let route = if anth { "messages" } else { "chat/completions" };
+    let model = if anth { "mock" } else { "deepseek-v4-pro" };
     let child = Command::new(env!("CARGO_BIN_EXE_novi"))
-        .args(["--yes", "--model", "mock", "-p", "--json", "run"])
+        .args(["--yes", "--model", model, "-p", "--json", "run"])
         .env_clear()
         .current_dir(dir)
         .env("HOME", dir)
@@ -33,7 +34,13 @@ async fn protocol(anth: bool, cut: bool) {
         .kill_on_drop(true)
         .output();
     let server = async {
-        for i in 0..if cut { 1 } else { 2 } {
+        for i in 0..if cut {
+            1
+        } else if reject_reasoning {
+            3
+        } else {
+            2
+        } {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = BufReader::new(socket);
             let mut head = String::new();
@@ -55,22 +62,27 @@ async fn protocol(anth: bool, cut: bool) {
             let mut buf = vec![0; len];
             socket.read_exact(&mut buf).await.unwrap();
             let req: Value = serde_json::from_slice(&buf).unwrap();
-            assert_eq!(req["model"], "mock");
+            assert_eq!(req["model"], model);
             assert!(!req["messages"].is_null());
             let (mime, body) = if i == 0 {
                 let events = if anth {
                     vec![
                         json!({"type":"message_start","message":{"usage":{"input_tokens":20,"cache_read_input_tokens":10}}}),
-                        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"one","name":"bash"}}),
-                        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"echo pass"}}),
-                        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" > marker\"}"}}),
+                        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+                        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"turn-only"}}),
+                        json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"signed-private"}}),
                         json!({"type":"content_block_stop","index":0}),
+                        json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"one","name":"bash"}}),
+                        json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"echo pass"}}),
+                        json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":" >> marker\"}"}}),
+                        json!({"type":"content_block_stop","index":1}),
                         json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
                     ]
                 } else {
                     vec![
+                        json!({"choices":[{"delta":{"reasoning_content":"turn-only"}}]}),
                         json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"one","function":{"name":"bash","arguments":"{\"command\":\"echo pass"}}]}}]}),
-                        json!({"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":[{"index":0,"function":{"arguments":" > marker\"}"}}]}}]}),
+                        json!({"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":[{"index":0,"function":{"arguments":" >> marker\"}"}}]}}]}),
                         json!({"choices":[],"usage":{"prompt_tokens":30}}),
                     ]
                 };
@@ -85,6 +97,23 @@ async fn protocol(anth: bool, cut: bool) {
                 ("text/event-stream", stream)
             } else {
                 assert!(req["messages"].to_string().contains("exit 0"));
+                assert_eq!(req["messages"].to_string().contains("turn-only"), i == 1);
+                if anth {
+                    assert_eq!(
+                        req["messages"].to_string().contains("signed-private"),
+                        i == 1
+                    );
+                }
+                if reject_reasoning && i == 1 {
+                    let msg = if anth {
+                        "Invalid signature in thinking block"
+                    } else {
+                        "Invalid reasoning_content"
+                    };
+                    let body = json!({"error":{"message":msg}}).to_string();
+                    socket.get_mut().write_all(format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+                    continue;
+                }
                 assert!(req["messages"].to_string().contains(if anth {
                     "tool_use_id"
                 } else {
@@ -108,11 +137,44 @@ async fn protocol(anth: bool, cut: bool) {
     let out = out.unwrap();
     assert_eq!(out.status.success(), !cut, "{out:?}");
     assert_eq!(dir.join("marker").exists(), !cut);
+    if !cut {
+        assert_eq!(fs::read_to_string(dir.join("marker")).unwrap(), "pass\n");
+    }
+    let session = fs::read_dir(dir.join(".novi/sessions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let trace = dir.join(".novi").join(format!(
+        "trace-{}.jsonl",
+        session.file_name().unwrap().to_string_lossy()
+    ));
+    for file in [
+        trace,
+        session.join("transcript.json"),
+        session.join("history.jsonl"),
+    ] {
+        let saved = fs::read_to_string(file).unwrap();
+        assert!(!saved.contains("turn-only") && !saved.contains("signed-private"));
+    }
     let events: Vec<Value> = String::from_utf8(out.stdout)
         .unwrap()
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
+    assert!(
+        !events
+            .iter()
+            .any(|v| v.to_string().contains("signed-private"))
+    );
+    let summaries: Vec<_> = events.iter().filter(|v| v["type"] == "reasoning").collect();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0]["delta"], "turn-only");
+    assert_eq!(
+        events.iter().filter(|e| e["type"] == "tool_start").count(),
+        usize::from(!cut)
+    );
     let result = events.last().unwrap();
     assert_eq!(result["type"], "result");
     if cut {
@@ -123,14 +185,20 @@ async fn protocol(anth: bool, cut: bool) {
     }
 }
 #[tokio::test]
+async fn rejected_chat_and_anthropic_continuations_keep_completed_tools() {
+    for anth in [false, true] {
+        protocol(anth, false, true).await;
+    }
+}
+#[tokio::test]
 async fn chat_completions() {
-    protocol(false, false).await;
-    protocol(false, true).await;
+    protocol(false, false, false).await;
+    protocol(false, true, false).await;
 }
 #[tokio::test]
 async fn anthropic_messages() {
-    protocol(true, false).await;
-    protocol(true, true).await;
+    protocol(true, false, false).await;
+    protocol(true, true, false).await;
 }
 
 #[tokio::test]
@@ -157,4 +225,389 @@ async fn acp_rejects_other_cwd_routes_updates_and_cancels() {
  }
  drop(input);assert!(child.wait().await.unwrap().success());
  }).await.unwrap();
+}
+
+#[tokio::test]
+async fn mcp_http_keeps_session_and_auth_and_stops_at_matching_sse_event() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::create_dir(dir.join(".novi")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    fs::write(dir.join(".novi/config.json"),json!({"mcp_servers":{"demo":{"url":url,"headers":{"Authorization":"Bearer ${TEST_TOKEN}"}}}}).to_string()).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_novi"))
+        .env_clear()
+        .env("HOME", dir)
+        .env("TEST_TOKEN", "test-secret")
+        .current_dir(dir)
+        .args(["mcp", "call", "demo", "echo", "{}"])
+        .kill_on_drop(true)
+        .output();
+    let server = async {
+        for (i, method) in ["initialize", "notifications/initialized", "tools/call"]
+            .into_iter()
+            .enumerate()
+        {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert!(stream.read_line(&mut head).await.unwrap() > 0);
+            }
+            assert!(
+                head.starts_with("POST /mcp ")
+                    && head.contains("authorization: Bearer test-secret")
+            );
+            if i > 0 {
+                assert!(
+                    head.contains("mcp-session-id: abc")
+                        && head.contains("mcp-protocol-version: 2025-06-18")
+                );
+            }
+            let len = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut bytes = vec![0; len];
+            stream.read_exact(&mut bytes).await.unwrap();
+            let request: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(request["method"], method);
+            let response = match i {
+                0 => {
+                    "200 OK\r\nMcp-Session-Id: abc\r\nContent-Type: application/json\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\"}}"
+                }
+                1 => "202 Accepted\r\n\r\n",
+                _ => {
+                    "200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"text\":\"ok test-secret\"}}\r\n\r\n"
+                }
+            };
+            stream
+                .write_all(format!("HTTP/1.1 {response}").as_bytes())
+                .await
+                .unwrap();
+            if i == 2 {
+                let mut buf = [0];
+                assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
+            }
+        }
+    };
+    let (out, _) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(child, server)
+    })
+    .await
+    .unwrap();
+    let out = out.unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["text"],
+        "ok [redacted]"
+    );
+}
+
+#[tokio::test]
+async fn mcp_redirect_does_not_forward_headers_or_replay() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::create_dir(dir.join(".novi")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    fs::write(dir.join(".novi/config.json"),json!({"mcp_servers":{"demo":{"url":url,"headers":{"Authorization":"Bearer ${TEST_TOKEN}"}}}}).to_string()).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_novi"))
+        .env_clear()
+        .env("HOME", dir)
+        .env("TEST_TOKEN", "test-secret")
+        .current_dir(dir)
+        .args(["mcp", "tools", "demo"])
+        .kill_on_drop(true)
+        .output();
+    let server = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 4096];
+        let n = socket.read(&mut buf).await.unwrap();
+        assert!(n > 0);
+        socket.write_all(format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {url}/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        drop(socket);
+        listener.accept().await.unwrap();
+        panic!("unexpected retry");
+    };
+    tokio::select! {out=child=>{let out=out.unwrap();let err=String::from_utf8(out.stderr).unwrap();assert!(!out.status.success() && out.stdout.is_empty() && err.contains("307")&&!err.contains("test-secret"),"{err}");},_=server=>unreachable!(),_=tokio::time::sleep(Duration::from_secs(5))=>panic!("test timed out")}
+}
+
+#[tokio::test]
+async fn anthropic_keepalive_reuses_prefix_and_never_generates_output() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    fs::create_dir(root.join(".novi")).unwrap();
+    fs::write(root.join(".novi/config.json"),json!({"provider":"anthropic","model":"mock","cache_keepalive_s":0.001,"cache_keepalive_max":1}).to_string()).unwrap();
+    fs::write(root.join(".novi/models.json"),json!({"endpoint":format!("{base}/messages"),"models":{"mock":{"cached":0.000001,"input":0.00001,"write":0.00002,"output":0.00003}}}).to_string()).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_novi"))
+        .env_clear()
+        .env("HOME", root)
+        .env("ANTHROPIC_API_KEY", "mock-test")
+        .env("ANTHROPIC_BASE_URL", &base)
+        .current_dir(root)
+        .args(["--yes", "-p", "run"])
+        .kill_on_drop(true)
+        .output();
+    let server = async {
+        let mut original = Value::Null;
+        for i in 0..3 {
+            let mut sock = BufReader::new(listener.accept().await.unwrap().0);
+            let mut h = String::new();
+            while !h.ends_with("\r\n\r\n") {
+                assert!(sock.read_line(&mut h).await.unwrap() > 0);
+            }
+            let len = h
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut data = vec![0; len];
+            sock.read_exact(&mut data).await.unwrap();
+            let req: Value = serde_json::from_slice(&data).unwrap();
+            assert_eq!(req["cache_control"]["type"], "ephemeral");
+            let body=match i {
+                0=>{original=req; json!({"stop_reason":"tool_use","content":[{"type":"tool_use","name":"bash","id":"call","input":{"command":"while [ ! -e release ]; do :; done; echo finished","timeout_s":5}}],"usage":{"input_tokens":1,"cache_creation_input_tokens":100,"output_tokens":1}})},
+                1=>{assert_eq!(req["max_tokens"],0);assert!(req.get("stream").is_none());assert_eq!(req["messages"],original["messages"]);json!({"usage":{"cache_read_input_tokens":100,"output_tokens":0}})},
+                _=>{assert!(req["messages"].to_string().contains("finished"));json!({"stop_reason":"end_turn","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":1,"output_tokens":1}})}
+            }.to_string();
+            sock.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            if i == 1 {
+                fs::write(root.join("release"), "").unwrap();
+            }
+        }
+    };
+    let out = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(child, server).0.unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(out.stdout, b"done\n", "{out:?}");
+}
+
+#[tokio::test]
+async fn text_stream_restarts_before_stop_and_keeps_confirmed_text_at_eof() {
+    for anth in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = if anth { "anthropic" } else { "openai-chat" };
+        let base = if anth {
+            "ANTHROPIC_BASE_URL"
+        } else {
+            "OPENAI_BASE_URL"
+        };
+        fs::create_dir(root.join(".novi")).unwrap();
+        fs::write(
+            root.join(".novi/config.json"),
+            json!({"provider":provider,"model":"mock","stream_max_retries":1}).to_string(),
+        )
+        .unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_novi"))
+            .env_clear()
+            .env("HOME", root)
+            .env(
+                base,
+                format!("http://{}/v1", listener.local_addr().unwrap()),
+            )
+            .current_dir(root)
+            .arg("task")
+            .kill_on_drop(true)
+            .output();
+        let serve = async {
+            let mut original = Value::Null;
+            for (index, answer) in ["unconfirmed", "complete"].into_iter().enumerate() {
+                let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+                let mut header = String::new();
+                while !header.ends_with("\r\n\r\n") {
+                    assert_ne!(socket.read_line(&mut header).await.unwrap(), 0);
+                }
+                let len = header
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let mut bytes = vec![0; len];
+                socket.read_exact(&mut bytes).await.unwrap();
+                let req: Value = serde_json::from_slice(&bytes).unwrap();
+                if index == 0 {
+                    original = req;
+                } else {
+                    assert_eq!(req, original);
+                }
+                let mut events = if anth {
+                    vec![
+                        json!({"type":"message_start","message":{"usage":{"input_tokens":1}}}),
+                        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":answer}}),
+                        json!({"type":"content_block_stop","index":0}),
+                    ]
+                } else {
+                    vec![json!({"choices":[{"delta":{"content":answer}}]})]
+                };
+                if index == 1 {
+                    events.push(if anth {json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}})}else{json!({"choices":[{"delta":{},"finish_reason":"stop"}]})});
+                }
+                let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+                socket.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            }
+        };
+        let out = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(child, serve).0.unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"complete\n");
+    }
+}
+
+#[tokio::test]
+async fn cli_connection_overrides_are_request_scoped() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let child = Command::new(env!("CARGO_BIN_EXE_novi"))
+        .env_clear()
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("OPENAI_BASE_URL", "http://127.0.0.1:1/v1")
+        .env("OPENAI_API_KEY", "must-not-forward")
+        .env("PRIVATE_KEY", "test-credential")
+        .args([
+            "--provider",
+            "openai-responses",
+            "--api-base",
+            &base,
+            "--api-key-env",
+            "PRIVATE_KEY",
+            "--model",
+            "demo",
+            "--effort",
+            "low",
+            "-p",
+            "hello",
+        ])
+        .kill_on_drop(true)
+        .output();
+    tokio::pin!(child);
+    let (mut sock, _) = tokio::select! {r=&mut child=>panic!("early exit: {r:?}"),r=listener.accept()=>r.unwrap(),_=tokio::time::sleep(Duration::from_secs(5))=>panic!("no request")};
+    let mut sock = BufReader::new(&mut sock);
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        assert!(sock.read_line(&mut head).await.unwrap() > 0);
+    }
+    assert!(
+        head.starts_with("POST /v1/responses ")
+            && head.contains("authorization: Bearer test-credential")
+            && !head.contains("must-not-forward")
+    );
+    let size = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length: "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut buf = vec![0; size];
+    sock.read_exact(&mut buf).await.unwrap();
+    let req: Value = serde_json::from_slice(&buf).unwrap();
+    assert_eq!(req["reasoning"]["effort"], "low");
+    let result=json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}]}).to_string();
+    sock.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{result}", result.len()).as_bytes()).await.unwrap();
+    let out = child.await.unwrap();
+    assert_eq!(out.stdout, b"answer\n");
+    assert!(!dir.join(".novi/config.json").exists());
+}
+
+// A single loopback endpoint across processes lets two credential sources
+// advertise different metadata without using a real account or key store.
+async fn probe(root:&std::path::Path,listener:&TcpListener,args:&[&str],replies:Vec<(u16,Value)>)->(std::process::Output,Vec<Value>){
+    let child=Command::new(env!("CARGO_BIN_EXE_novi")).args(args).current_dir(root).env_clear().env("HOME",root).env("SOURCE_A","token-a").env("SOURCE_B","token-b").stdin(Stdio::null()).kill_on_drop(true).output();
+    let mut requests=vec![];
+    let serve=async {
+        loop {
+            let mut socket=BufReader::new(listener.accept().await.unwrap().0);
+            let mut headers=String::new();
+            while !headers.ends_with("\r\n\r\n") { assert!(socket.read_line(&mut headers).await.unwrap()>0); }
+            let entry=if headers.starts_with("GET /v1/models "){json!("list")} else {
+                assert!(headers.starts_with("POST /v1/"));
+                let len=headers.lines().find_map(|s|s.strip_prefix("content-length: ")).unwrap().parse().unwrap();
+                let mut buf=vec![0;len];socket.read_exact(&mut buf).await.unwrap();serde_json::from_slice(&buf).unwrap()
+            };
+            let (status,body)=&replies[requests.len()];requests.push(entry);
+            let (mime,body)=if let Some(s)=body.as_str(){("text/event-stream",s.to_string())}else{("application/json",body.to_string())};
+            socket.get_mut().write_all(format!("HTTP/1.1 {status} Mock\r\nConnection: close\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+        }
+    };
+    let out=tokio::select!{out=child=>out.unwrap(),_=serve=>unreachable!(),_=tokio::time::sleep(Duration::from_secs(8))=>panic!("probe stalled")};
+    (out,requests)
+}
+fn probe_cfg(root:&std::path::Path,listener:&TcpListener,source:&str,provider:&str,model:&str){
+    fs::create_dir_all(root.join(".novi")).unwrap();
+    let base=format!("http://{}/v1",listener.local_addr().unwrap());
+    fs::write(root.join(".novi/config.json"),json!({"provider":provider,"model":model,"gateway":{"api_base":base,"api_key_env":source},"model_options":{(model):{"max_output_tokens":777}}}).to_string()).unwrap();
+}
+fn probe_answer()->Value {json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":10,"output_tokens":2}})}
+#[tokio::test]
+async fn catalogs_are_isolated_and_retained_per_credential_source() {
+    let home=tempfile::tempdir().unwrap();let d=home.path();let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+    for (key,price,effort) in [("SOURCE_A",1.,"low"),("SOURCE_B",2.,"medium")] {
+        probe_cfg(d,&listener,key,"openai-responses","demo");
+        let (out,_)=probe(d,&listener,&["models"],vec![(200,json!({"data":[{"id":"demo","reasoning_efforts":[effort],"pricing":{"prompt":price,"completion":price}}]}))]).await;
+        assert!(out.status.success(),"{out:?}");
+    }
+    for (key,price,effort) in [("SOURCE_A",12.,"low"),("SOURCE_B",24.,"medium")] {
+        probe_cfg(d,&listener,key,"openai-responses","demo");
+        let (out,req)=probe(d,&listener,&["--json","-p","test"],vec![(200,probe_answer())]).await;
+        let result:Value=serde_json::from_str(String::from_utf8_lossy(&out.stdout).lines().last().unwrap()).unwrap();
+        assert_eq!(result["usage"]["cost_usd"],price);assert_eq!(req[0]["reasoning"]["effort"],effort);
+    }
+}
+#[tokio::test]
+async fn chat_token_cap_uses_model_family() {
+    let home=tempfile::tempdir().unwrap();let d=home.path();let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+    for (model,modern) in [("vendor/mistral-small",false),("o3-mini",true),("vendor/gpt-6.1-sol",true),("deepseek-chat",false)] {
+        probe_cfg(d,&listener,"SOURCE_A","openai-chat",model);
+        let (out,req)=probe(d,&listener,&["-p","test"],vec![(200,json!({"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}))]).await;
+        assert!(out.status.success());
+        assert_eq!(req[0][if modern{"max_completion_tokens"}else{"max_tokens"}],777);
+        assert!(req[0][if modern{"max_tokens"}else{"max_completion_tokens"}].is_null());
+    }
+}
+#[tokio::test]
+async fn chat_retries_only_an_explicit_stream_options_rejection_once() {
+    let home=tempfile::tempdir().unwrap();let d=home.path();let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+    probe_cfg(d,&listener,"SOURCE_A","openai-chat","test");
+    let reject=json!({"error":{"message":"unsupported parameter","param":"stream_options.include_usage"}});
+    let answer=json!({"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]});
+    let (out,mut req)=probe(d,&listener,&["-p","test"],vec![(400,reject.clone()),(200,answer)]).await;
+    assert!(out.status.success(),"{out:?}");assert_eq!(req.len(),2);
+    assert_eq!(req[0].as_object_mut().unwrap().remove("stream_options").unwrap()["include_usage"],true);assert_eq!(req[0],req[1]);
+    let (out,req)=probe(d,&listener,&["-p","test"],vec![(400,reject.clone()),(400,reject)]).await;
+    assert!(!out.status.success());assert_eq!(req.len(),2);
+    let (out,req)=probe(d,&listener,&["-p","test"],vec![(400,json!({"error":{"message":"unknown model"}}))]).await;
+    assert!(!out.status.success());assert_eq!(req.len(),1);
+}
+#[tokio::test]
+async fn check_validates_a_tool_round_trip_without_running_model_commands() {
+    let home=tempfile::tempdir().unwrap();let d=home.path();let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+    probe_cfg(d,&listener,"SOURCE_A","openai-responses","test");
+    let list=json!({"data":[{"id":"test"}]});
+    let frame=|r:Value|json!(format!("data: {}\n\n",json!({"type":"response.completed","response":r})));
+    let tool=|cmd:&str|json!({"status":"completed","output":[{"type":"function_call","name":"bash","call_id":"check-call","arguments":json!({"command":cmd}).to_string()}]});
+    let (out,req)=probe(d,&listener,&["check"],vec![(200,list.clone()),(200,frame(tool("printf novi-check"))),(200,frame(probe_answer()))]).await;
+    assert_eq!(req.len(),3,"{out:?}");assert!(out.status.success(),"{out:?}");
+    assert!(!req[1].to_string().contains(d.to_str().unwrap()));
+    assert!(req[2]["input"].as_array().unwrap().iter().any(|v|v["type"]=="function_call_output" && v["call_id"]=="check-call"));
+    let (out,req)=probe(d,&listener,&["check"],vec![(200,list.clone()),(200,frame(tool("touch forbidden")))]).await;
+    assert!(!out.status.success()&&!d.join("forbidden").exists());assert_eq!(req.len(),2);
+    let (out,req)=probe(d,&listener,&["check","--list-only"],vec![(200,list)]).await;
+    assert!(out.status.success());assert_eq!(req,[json!("list")]);assert!(!d.join(".novi/sessions").exists());
 }

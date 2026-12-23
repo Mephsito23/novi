@@ -35,6 +35,7 @@ pub enum Tone {
     Shell,
     Code,
     Bold,
+    User,
 }
 
 thread_local! {static BACKGROUND:std::cell::Cell<Option<bool>>=const{std::cell::Cell::new(None)};}
@@ -68,26 +69,58 @@ impl Ui {
         }
     }
 
+    pub fn tint(self, text: &str, t: f64) -> String {
+        if !self.live {
+            return text.into();
+        }
+        let (start, end) = if self.light() {
+            ([104., 113., 129.], [79., 39., 163.])
+        } else {
+            ([131., 142., 157.], [218., 198., 255.])
+        };
+        let channel =
+            |i: usize| ((1. - t.clamp(0., 1.)) * start[i] + t.clamp(0., 1.) * end[i]).round() as u8;
+        format!(
+            "\x1b[38;2;{};{};{}m{text}\x1b[0m",
+            channel(0),
+            channel(1),
+            channel(2)
+        )
+    }
     pub fn paint(self, tone: Tone, text: &str) -> String {
         if !self.live || text.is_empty() {
             return text.into();
         }
-        use Tone::*;
-        let (dark, light) = match tone {
-            Accent => ("1;38;5;141", "1;38;5;62"),
-            Dim => ("38;5;247", "38;5;241"),
-            Rule => ("38;5;240", "38;5;250"),
-            Success => ("38;5;78", "38;5;28"),
-            Error => ("38;5;203", "38;5;160"),
-            Warn => ("38;5;215", "38;5;130"),
-            Shell => ("38;5;205", "38;5;162"),
-            Code => ("38;5;111", "38;5;25"),
-            Bold => ("1", "1"),
-        };
-        format!(
-            "\x1b[{}m{text}\x1b[0m",
-            if self.light() { light } else { dark }
-        )
+        format!("{}{text}\x1b[0m", color(tone, self.light()))
+    }
+}
+fn color(tone: Tone, is_light: bool) -> String {
+    use Tone::*;
+    let (dark, light) = match tone {
+        Accent => ("1;38;5;141", "1;38;5;62"),
+        Dim => ("38;5;247", "38;5;241"),
+        Rule => ("38;5;240", "38;5;250"),
+        Success => ("38;5;78", "38;5;28"),
+        Error => ("38;5;203", "38;5;160"),
+        Warn => ("38;5;215", "38;5;130"),
+        Shell => ("38;5;205", "38;5;162"),
+        Code => ("38;5;111", "38;5;25"),
+        Bold => ("1", "1"),
+        User => ("1;48;5;236", "1;48;5;254"),
+    };
+    format!("\x1b[{}m", if is_light { light } else { dark })
+}
+// Recolour only the SGR sequences emitted by Ui::paint. Replies are reparsed separately.
+pub fn recolor(line: &mut String, light: bool) {
+    use Tone::*;
+    if !line.contains('\x1b') {
+        return;
+    }
+    for t in [Accent, Dim, Rule, Success, Error, Warn, Shell, Code, User] {
+        let before = color(t, !light);
+        if line.contains(&before) {
+            *line = line.replace(&before, &color(t, light));
+        }
     }
 }
 

@@ -5,9 +5,14 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
+
+pub fn unknown_result(id: &str) -> Value {
+    json!({"type":"function_call_output","call_id":id,"output":"[interrupted; result unknown. Check effects before retrying.]"})
+}
 
 pub fn message(role: &str, text: &str) -> Value {
     json!({"type":"message", "role":role, "content":[{"type":"input_text", "text":text}]})
@@ -62,8 +67,8 @@ impl Transcript {
         {
             let saved = parse(&old).context("invalid last_good.json")?;
             transcript.edit = Some((
-                Size::measure(&saved.items),
-                Size::measure(&transcript.history.items),
+                Size::measure(&saved.items, old.len()),
+                Size::measure(&transcript.history.items, bytes.len()),
             ));
             transcript.fallback = Some(saved);
         }
@@ -96,7 +101,7 @@ impl Transcript {
 
     // A transcript edit is data, never authorization to open a local file.
     // Resolve once, confirm the canonical target, then persist an inline snapshot.
-    pub async fn attach_local_images(&mut self, limit: usize) -> Result<()> {
+    pub async fn attach_local_images(&mut self, limit: usize) -> Result<Option<String>> {
         let mut targets = vec![];
         for (i, item) in self.history.items.iter().enumerate() {
             let Some(parts) = item["content"].as_array() else {
@@ -129,7 +134,7 @@ impl Transcript {
             }
         }
         if targets.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let mut images = vec![];
         for (i, j, path) in targets {
@@ -145,13 +150,85 @@ impl Transcript {
             images.push((i, j, crate::tui::project_image(&path, limit)?));
         }
         self.check_unchanged()?;
+        let details = images
+            .iter()
+            .map(|(_, _, url)| crate::attachments::describe(url))
+            .collect::<Vec<_>>();
         for (i, j, url) in images {
             self.history.items[i]["content"][j] = json!({"type":"input_image","image_url":url});
         }
-        self.save()
+        self.save()?;
+        Ok(Some(format!(
+            "Viewed {} image{} · {}",
+            details.len(),
+            if details.len() == 1 { "" } else { "s" },
+            details.join(", ")
+        )))
+    }
+
+    // Never interpret arguments or rerun historical calls. Only an unambiguous
+    // call_id can be repaired; the immutable journal still has the original data.
+    pub fn repair_tool_pairs(&mut self) -> Result<Option<(usize, usize)>> {
+        let mut calls = HashSet::new();
+        let mut results = HashSet::new();
+        for item in self.items() {
+            let ids = match item["type"].as_str() {
+                Some("function_call") => &mut calls,
+                Some("function_call_output") => &mut results,
+                _ => continue,
+            };
+            let id = item["call_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .context("cannot repair a tool entry without a call_id")?;
+            ensure!(
+                ids.insert(id.to_owned()),
+                "ambiguous tool history: duplicate call_id; use /context"
+            );
+        }
+        let missing = calls.difference(&results).count();
+        let orphan = results.difference(&calls).count();
+        if missing + orphan == 0 {
+            return Ok(None);
+        }
+        self.check_unchanged()?;
+        let mut pending = Vec::new();
+        let mut fixed = Vec::with_capacity(self.history.items.len() + missing);
+        for item in std::mem::take(&mut self.history.items) {
+            let id = item["call_id"].as_str().unwrap_or_default();
+            match item["type"].as_str() {
+                Some("function_call") => {
+                    if !results.contains(id) {
+                        pending.push(unknown_result(id));
+                    }
+                }
+                Some("function_call_output") => {
+                    if !calls.contains(id) {
+                        continue;
+                    }
+                }
+                _ => fixed.append(&mut pending),
+            }
+            fixed.push(item);
+        }
+        fixed.append(&mut pending);
+        self.history.items = fixed;
+        self.save()?;
+        Ok(Some((missing, orphan)))
+    }
+
+    pub fn strip_rejected_reasoning(&mut self) -> Result<bool> {
+        if !self.items().iter().any(|i| i["type"] == "reasoning") {
+            return Ok(false);
+        }
+        self.check_unchanged()?;
+        self.drop_reasoning();
+        self.save()?;
+        Ok(true)
     }
 
     pub fn strip_rejected_images(&mut self) -> Result<bool> {
+        self.check_unchanged()?;
         let mut stripped = false;
         for item in &mut self.history.items {
             if let Some(parts) = item["content"].as_array_mut() {
@@ -164,7 +241,6 @@ impl Transcript {
             }
         }
         if stripped {
-            self.check_unchanged()?;
             self.save()?;
         }
         Ok(stripped)
@@ -188,7 +264,7 @@ impl Transcript {
             let bytes = read(&self.path())?.context("missing transcript.json")?;
             if bytes != self.saved {
                 match parse(&bytes) {
-                    Ok(edited) => self.apply_edit(edited),
+                    Ok(edited) => self.apply_edit(edited, bytes.len()),
                     Err(_) => {
                         let path = self.backup_invalid(&bytes)?;
                         crate::tui::line!("invalid transcript edit saved to {}", path.display());
@@ -204,14 +280,22 @@ impl Transcript {
         self.save()
     }
 
-    fn apply_edit(&mut self, edited: History) {
+    fn apply_edit(&mut self, edited: History, bytes: usize) {
         // Measure the replaced history before appending any new tool results.
         self.edit = Some((
-            Size::measure(&self.history.items),
-            Size::measure(&edited.items),
+            Size::measure(&self.history.items, self.saved.len()),
+            Size::measure(&edited.items, bytes),
         ));
         let old = std::mem::replace(&mut self.history, edited);
         self.fallback.get_or_insert(old);
+    }
+
+    pub fn viewed_images(&self, old: usize, new: usize) -> Option<Vec<Value>> {
+        // Exclude the new tool batch appended to both histories after the edit.
+        crate::context::viewed_images(
+            self.fallback.as_ref()?.items.get(..old)?,
+            self.history.items.get(..new)?,
+        )
     }
 
     pub fn take_edit(&mut self) -> Option<(Size, Size)> {
@@ -247,7 +331,7 @@ impl Transcript {
                 )));
             }
         };
-        self.apply_edit(edited);
+        self.apply_edit(edited, bytes.len());
         self.saved = bytes;
         Ok(true)
     }
@@ -255,7 +339,7 @@ impl Transcript {
     pub fn check_unchanged(&self) -> Result<()> {
         ensure!(
             read(&self.path())?.as_deref() == Some(self.saved.as_slice()),
-            "transcript changed during compaction; kept the edit, resume to continue"
+            "transcript changed during request; kept the edit, resume to continue"
         );
         Ok(())
     }
@@ -284,6 +368,7 @@ impl Transcript {
     }
 
     pub fn revert(&mut self) -> Result<bool> {
+        self.check_unchanged()?;
         let Some(old) = self.fallback.take() else {
             return Ok(false);
         };

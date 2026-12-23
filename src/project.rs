@@ -16,11 +16,21 @@ pub struct Command {
     path: PathBuf,
     manual: bool,
 }
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SkillMode {
+    #[default]
+    Inline,
+    Reference,
+}
 #[derive(Default, Clone)]
 pub struct Project {
     pub root: PathBuf,
     pub trusted: bool,
     pub commands: BTreeMap<String, Command>,
+    bases: Vec<PathBuf>,
+    context_prefix: usize,
+    skill_mode: SkillMode,
     pub context: String,
 }
 fn read(path: &Path, limit: u64) -> Result<Option<String>> {
@@ -114,31 +124,81 @@ impl Project {
                 }
             }
         }
-        for base in &bases {
-            project.scan(&base.join("skills"), true)?;
+        project.bases = bases;
+        project.context_prefix = project.context.len();
+        project.refresh()?;
+        Ok(project)
+    }
+    // Only rescan the directories allowed at startup. Changes to project files
+    // cannot extend the trust boundary of an already open session.
+    pub fn refresh(&mut self) -> Result<()> {
+        let mut found = BTreeMap::new();
+        for base in &self.bases {
+            Self::scan(&mut found, &base.join("skills"), true)?;
         }
-        for base in &bases {
+        for base in &self.bases {
             if !base.ends_with(".agents") {
-                project.scan(&base.join("commands"), false)?;
+                Self::scan(&mut found, &base.join("commands"), false)?;
             }
         }
-        for (name, c) in &project.commands {
+        let (mode, servers) = crate::config::project_extensions()?;
+        self.skill_mode = mode;
+        self.commands = found;
+        self.context.truncate(self.context_prefix);
+        if !servers.is_empty() {
+            self.context += &format!(
+                "\nMCP servers: {servers:?}. Use novi mcp tools SERVER [TOOL] or novi mcp call SERVER TOOL '{{}}' via Bash."
+            );
+        }
+        for (name, c) in &self.commands {
             if c.skill && !c.manual {
-                project.context += &format!(
+                self.context += &format!(
                     "\nSkill {name}: {}. Read {} when needed.",
                     c.about,
                     c.path.display()
                 );
             }
         }
-        let servers = crate::config::servers()?;
-        if !servers.is_empty() {
-            project.context += &format!(
-                "\nMCP servers: {:?}. Use novi mcp tools SERVER [TOOL] or novi mcp call SERVER TOOL '{{}}' via Bash.",
-                servers.keys().collect::<Vec<_>>()
-            );
+        Ok(())
+    }
+    pub fn skill_list(&self) -> String {
+        let mut lines = String::new();
+        for (name, skill) in &self.commands {
+            if skill.skill {
+                lines += &format!(
+                    "/{name}  {}\n    {}\n",
+                    skill.about,
+                    single(&skill.path.to_string_lossy())
+                );
+            }
         }
-        Ok(project)
+        if lines.is_empty() {
+            lines += "No skills. Looked for SKILL.md in:\n";
+            for base in &self.bases {
+                lines += &format!("  {}\n", single(&base.join("skills").to_string_lossy()));
+            }
+        }
+        if !self.trusted {
+            lines += "Project skills excluded (untrusted directory).\n";
+        }
+        lines
+    }
+    pub fn message(&self, draft: &crate::tui::Draft) -> Result<Option<String>> {
+        let expanded = draft.expanded();
+        let task = expanded.trim();
+        if draft.text.starts_with('!') {
+            return Ok(None);
+        }
+        if task.starts_with('/') && !draft.text.starts_with('/') {
+            return Ok(Some(task.to_owned()));
+        }
+        if let Some(text) = self.expand(task)? {
+            return Ok(Some(text));
+        }
+        if draft.command().is_some() {
+            return Ok(None);
+        }
+        Ok(Some(crate::cli::literal_task(task).to_owned()))
     }
     fn instructions(&mut self, dir: &Path, kind: &str) -> Result<()> {
         for file in ["AGENTS.md", "CLAUDE.md"] {
@@ -154,7 +214,7 @@ impl Project {
         }
         Ok(())
     }
-    fn scan(&mut self, dir: &Path, skill: bool) -> Result<()> {
+    fn scan(commands: &mut BTreeMap<String, Command>, dir: &Path, skill: bool) -> Result<()> {
         if !dir.is_dir() || dir.canonicalize()? != dir {
             return Ok(());
         }
@@ -202,7 +262,7 @@ impl Project {
                 .chars()
                 .take(500)
                 .collect();
-            self.commands.insert(
+            commands.insert(
                 name,
                 Command {
                     about,
@@ -232,7 +292,7 @@ impl Project {
                 "Review unstaged, staged and untracked changes. Do not edit files. ",
                 "Prioritize correctness and missing tests. Give file:line and evidence for each finding.\n\n$ARGUMENTS"
             ).to_string()),
-            _ => match self.commands.get(name) {
+            _ => match self.commands.get(&name.to_ascii_lowercase()) {
                 Some(c) if !c.skill => {
                     let source=read(&c.path,40000)?.context("command unavailable")?;
                     Some(crate::bash::redact_output(split(&source).1))
@@ -249,33 +309,32 @@ impl Project {
             ensure!(!message.trim().is_empty(), "empty command");
             return Ok(Some(message.trim().into()));
         }
-        if text.starts_with('/') && !self.commands.contains_key(name) {
+        if text.starts_with('/') && !self.commands.contains_key(&name.to_ascii_lowercase()) {
             return Ok(None);
         }
         let mut notes = vec![];
-        let mut used = vec![];
-        let mut fence = false;
-        for line in text.lines() {
-            if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
-                fence = !fence;
-                continue;
-            }
-            if fence {
-                continue;
-            }
-            for word in line.split('`').step_by(2).flat_map(str::split_whitespace) {
-                let name = word.trim_end_matches([',', ';', '，', '。', '!', ':']);
-                if let Some(c) = self.commands.get(name)
-                    && c.skill
-                    && !used.contains(&name)
-                {
+        for name in inline_names(text) {
+            if let Some(c) = self.commands.get(&name)
+                && c.skill
+            {
+                let meta = c.path.symlink_metadata()?;
+                ensure!(
+                    meta.is_file() && c.path.canonicalize()? == c.path,
+                    "skill unavailable"
+                );
+                if matches!(self.skill_mode, SkillMode::Reference) || meta.len() > 40000 {
+                    notes.push(format!(
+                        "Use the `{}` skill: read {:?} first and follow it.",
+                        &name[1..],
+                        c.path
+                    ));
+                } else {
                     let body = read(&c.path, 40000)?.context("skill unavailable")?;
                     notes.push(format!(
                         "<skill path={:?}>\n{}\n</skill>",
                         c.path,
                         crate::bash::redact_output(split(&body).1)
                     ));
-                    used.push(name);
                 }
             }
         }
@@ -283,34 +342,73 @@ impl Project {
     }
 }
 
-// Used before interpreting a typed reference. Fences and unfinished inline
-// examples must not trigger file attachments or skill suggestions.
-pub fn in_prose(text: &str) -> bool {
-    let mut fence = None;
+// Completion and expansion share the same Markdown boundaries. An unfinished
+// code span hides following lines until a delimiter of exactly its length.
+fn prose(text: &str, mut visit: impl FnMut(&str, bool)) -> bool {
+    let mut fence: Option<&str> = None;
     let mut inline = 0;
     for line in text.split('\n') {
         let t = line.trim_start();
         if let Some(marker) = fence {
-            if t.starts_with(marker) && t.trim_start_matches(marker).trim().is_empty() {
+            if t.starts_with(marker) && t.trim_end().bytes().all(|b| b == marker.as_bytes()[0]) {
                 fence = None;
             }
             continue;
         }
-        if let Some(marker) = ["```", "~~~"].into_iter().find(|m| t.starts_with(m)) {
-            fence = Some(marker);
+        if t.starts_with("```") || t.starts_with("~~~") {
+            let len = t.bytes().take_while(|&c| c == t.as_bytes()[0]).count();
+            fence = Some(&t[..len]);
             inline = 0;
             continue;
         }
         let mut rest = line;
-        while let Some((_, tail)) = rest.split_once('`') {
+        while let Some(at) = rest.find('`') {
+            if inline == 0 {
+                visit(&rest[..at], rest.len() == line.len());
+            }
+            let tail = &rest[at..];
             rest = tail.trim_start_matches('`');
-            let n = 1 + tail.len() - rest.len();
+            let n = tail.len() - rest.len();
             if inline == 0 {
                 inline = n;
             } else if inline == n {
                 inline = 0;
             }
         }
+        if inline == 0 {
+            visit(rest, rest.len() == line.len());
+        }
     }
-    fence.is_none() && inline == 0
+    inline == 0 && fence.is_none()
+}
+pub fn in_prose(text: &str) -> bool {
+    prose(text, |_, _| {})
+}
+pub fn inline_names(text: &str) -> Vec<String> {
+    let mut names = vec![];
+    let mut seen = std::collections::HashSet::new();
+    prose(text, |part, line_start| {
+        for (at, _) in part.match_indices('/') {
+            if !(at == 0 && line_start || part[..at].ends_with(char::is_whitespace)) {
+                continue;
+            }
+            let tail = &part[at + 1..];
+            let len = tail
+                .bytes()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                .count();
+            if !valid(&tail[..len])
+                || tail[len..].starts_with(|c: char| {
+                    c.is_alphanumeric() || matches!(c, '.' | '/' | '_' | '-')
+                })
+            {
+                continue;
+            }
+            let name = part[at..at + 1 + len].to_ascii_lowercase();
+            if seen.insert(name.clone()) {
+                names.push(name);
+            }
+        }
+    });
+    names
 }

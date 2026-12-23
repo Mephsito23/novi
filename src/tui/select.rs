@@ -10,6 +10,7 @@ pub(super) struct Selection {
     click: Option<(Instant, Point)>,
     span: Option<(Point, Point)>,
     dragging: bool,
+    whole_word: bool,
 }
 fn word(line: &str, at: usize) -> (usize, usize) {
     let mut col = 0;
@@ -79,8 +80,12 @@ pub(super) fn mark_matches(line: &mut String, mut spans: Vec<(usize, usize, bool
     line.push_str(&text[end..]);
 }
 impl Selection {
-    pub fn mouse(&mut self, m: MouseEvent, lines: &[String], joins: &[bool]) -> Option<String> {
-        let at = (m.row as usize, m.column as usize);
+    pub fn dragging(&self) -> bool {
+        self.dragging
+    }
+    pub fn mouse(&mut self, m: MouseEvent, row: usize, line: &str) -> Option<(Point, Point)> {
+        let col = (m.column as usize).min(clean(line).width().saturating_sub(1));
+        let at = (row, col);
         match m.kind {
             Kind::Down(Left) => {
                 let double = self
@@ -88,8 +93,9 @@ impl Selection {
                     .is_some_and(|(t, p)| p == at && t.elapsed().as_millis() < 400);
                 self.click = Some((Instant::now(), at));
                 self.dragging = true;
+                self.whole_word = double;
                 if double {
-                    let (a, b) = word(&clean(lines.get(at.0)?), at.1);
+                    let (a, b) = word(&clean(line), at.1);
                     self.span = Some(((at.0, a), (at.0, b)));
                     self.click = None;
                 } else {
@@ -97,6 +103,7 @@ impl Selection {
                 }
             }
             Kind::Drag(Left) if self.dragging => {
+                self.whole_word = false;
                 if let Some((_, end)) = &mut self.span {
                     *end = at;
                 }
@@ -104,20 +111,27 @@ impl Selection {
             }
             Kind::Up(Left) if self.dragging => {
                 self.dragging = false;
-                let (a, b) = self.span.take()?;
+                let (a, mut b) = self.span.take()?;
+                if !self.whole_word {
+                    b = at;
+                }
                 if a == b && self.click.is_some() {
                     return None;
                 }
-                return Some(selected(lines, joins, a.min(b), a.max(b)));
+                return Some((a.min(b), a.max(b)));
             }
             _ => {}
         }
         None
     }
-    pub fn highlight(&self, lines: &mut [String]) {
+    pub fn highlight(&self, lines: &mut [String], first: usize) {
         if let Some((a, b)) = self.span {
             let (a, b) = (a.min(b), a.max(b));
-            for (row, line) in lines.iter_mut().enumerate().take(b.0 + 1).skip(a.0) {
+            for (row, line) in (first..)
+                .zip(lines)
+                .take_while(|p| p.0 <= b.0)
+                .skip_while(|p| p.0 < a.0)
+            {
                 mark(
                     line,
                     if row == a.0 { a.1 } else { 0 },
@@ -127,14 +141,15 @@ impl Selection {
         }
     }
 }
-fn selected(lines: &[String], joins: &[bool], a: Point, b: Point) -> String {
+pub(super) fn selected(lines: &[String], joins: &[Option<usize>], a: Point, b: Point) -> String {
     let mut out = String::new();
     for (row, line) in lines.iter().enumerate().take(b.0 + 1).skip(a.0) {
         let plain = clean(line);
         let mut left = if row == a.0 { a.1 } else { 0 };
         let right = if row == b.0 { b.1 } else { usize::MAX };
-        let joined = joins.get(row) == Some(&true);
-        if !joined {
+        if let Some(Some(skip)) = joins.get(row) {
+            left = left.max(*skip);
+        } else {
             if row > a.0 {
                 out.push('\n');
             }
@@ -145,7 +160,25 @@ fn selected(lines: &[String], joins: &[bool], a: Point, b: Point) -> String {
                 }
             }
         }
-        out += &plain[range(&plain, left, right)];
+        out += plain[range(&plain, left, right)].trim_end_matches('\r');
+        if !matches!(joins.get(row + 1), Some(Some(_))) {
+            out.truncate(out.trim_end().len());
+        }
+    }
+    if out.contains('\n') {
+        let margin = out
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.len() - l.trim_start_matches(' ').len())
+            .min()
+            .unwrap_or(0);
+        if margin > 0 {
+            return out
+                .split('\n')
+                .map(|l| l.get(margin..).unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
     }
     out
 }
@@ -153,12 +186,50 @@ fn selected(lines: &[String], joins: &[bool], a: Point, b: Point) -> String {
 mod tests {
     use super::*;
     #[test]
+    fn double_click_keeps_word_instead_of_cutting_at_release() {
+        let mut selection = Selection::default();
+        let lines = ["hello world".to_owned()];
+        let mut send = |kind| {
+            selection
+                .mouse(
+                    MouseEvent {
+                        kind,
+                        column: 2,
+                        row: 0,
+                        modifiers: crossterm::event::KeyModifiers::NONE,
+                    },
+                    0,
+                    &lines[0],
+                )
+                .map(|(a, b)| selected(&lines, &[None], a, b))
+        };
+        send(Kind::Down(Left));
+        assert!(send(Kind::Up(Left)).is_none());
+        send(Kind::Down(Left));
+        assert_eq!(send(Kind::Up(Left)).as_deref(), Some("hello"));
+    }
+    #[test]
+    fn copy_wrapped_lists_and_quotes_without_continuation_indents() {
+        let mut joins = vec![None; 20];
+        let rendered = crate::markdown::layout(
+            crate::style::Ui::new(Default::default()),
+            "> - one two three four five\n> next row",
+            16,
+            |i, width| joins[i] = Some(width),
+        );
+        let lines = rendered.lines().map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            selected(&lines, &joins, (0, 0), (lines.len() - 1, 99)),
+            "▌ • one two three four five\n▌ next row"
+        );
+    }
+    #[test]
     fn copies_cells() {
         assert_eq!(word(" see src/a.rs now", 6), (5, 12));
         assert_eq!(
             selected(
                 &[" ├─ 你好".into(), "啊".into(), " │  好".into()],
-                &[false, true, false],
+                &[None, Some(0), None],
                 (0, 5),
                 (2, 5)
             ),

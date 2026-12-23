@@ -309,7 +309,7 @@ async fn terminal_commands_switch_context_without_extra_model_calls() {
     let dir = home.path();
     let pty = nix::pty::openpty(None, None).unwrap();
     let mut master = fs::File::from(pty.master);
-    master.write_all(b"first\n/rename Original\n/context\n/sessions\n/new\nsecond\n/resume\n2\nthird\n/fork\n/clear\n/exit\n").unwrap();
+    master.write_all(b"first\n/rename Original\n/context\n/sessions\n/new\nsecond\n/resume\n1\nthird\n/fork\n/clear\n/exit\n").unwrap();
     let drain = std::thread::spawn(move || {
         let mut log = Vec::new();
         // A closed PTY reports EOF on macOS, EIO on Linux.
@@ -428,4 +428,287 @@ fn gc_requires_apply_and_never_follows_links_or_removes_active_history() {
         local(dir, &["update", "--rev", &"1".repeat(40)]),
         "interactive confirmation",
     );
+}
+
+#[tokio::test]
+async fn resume_uses_saved_model_and_effort_unless_explicitly_overridden() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path();
+    fs::create_dir(home.join(".novi")).unwrap();
+    let cfg = home.join(".novi/config.json");
+    fs::write(&cfg, r#"{"model":"one","reasoning_effort":"low"}"#).unwrap();
+    for (args, expected) in [
+        (vec!["hello"], "one"),
+        (vec!["-c", "again"], "one"),
+        (vec!["--model", "three", "-c", "override"], "three"),
+    ] {
+        let (out, req) = run_with(home, &args, vec![complete(vec![text("ok")])], |c| {
+            c.env_remove("NOVI_MODEL");
+        })
+        .await;
+        assert_eq!(ok(out), "ok\n");
+        assert_eq!(req[0]["model"], expected);
+        if expected == "one" {
+            assert_eq!(req[0]["reasoning"]["effort"], "low");
+        }
+        fs::write(&cfg, r#"{"model":"two","reasoning_effort":"high"}"#).unwrap();
+    }
+    assert!(!list(home)[0].to_string().contains("unit-secret"));
+}
+
+#[tokio::test]
+async fn html_renders_safe_markdown_and_collapsible_tools() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path();
+    ok(run(home, &["--yes","<script>"],vec![complete(vec![call("one", "echo 'tool <tag>'")]),complete(vec![text("**bold** <script>evil</script> [bad](javascript:evil) ![img](https://example.org/pixel)\n\n```rs\nx < y\n```")])]).await.0);
+    let html = ok(local(
+        home,
+        &[
+            "sessions",
+            "export",
+            list(home)[0]["id"].as_str().unwrap(),
+            "--html",
+        ],
+    ));
+    assert!(
+        html.contains("<strong>bold</strong>")
+            && html.contains("<details")
+            && html.contains("tool &lt;tag&gt;")
+    );
+    assert!(
+        !html.contains("<script>")
+            && !html.contains("href=\"javascript:")
+            && !html.contains("src=\"https:")
+    );
+}
+
+#[tokio::test]
+async fn binding_rejects_another_gateway_before_copying_or_sending_history() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    ok(
+        run(dir, &["private"], vec![complete(vec![text("original")])])
+            .await
+            .0,
+    );
+    let path = transcript_path(dir);
+    let before = fs::read(&path).unwrap();
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    other.set_nonblocking(true).unwrap();
+    let addr = other.local_addr().unwrap();
+    let (output, _) = run_with(dir, &["-p", "-c", "--fork", "continue"], vec![], |cmd| {
+        cmd.env("OPENAI_BASE_URL", format!("http://{addr}/v1"))
+            .env("NOVI_MODEL", "override");
+    })
+    .await;
+    assert_eq!(
+        other.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(output.stdout.is_empty());
+    fails(output, "session connection changed");
+    assert_eq!(list(dir).len(), 1);
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
+#[tokio::test]
+async fn binding_model_override_keeps_session_effort() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    fs::create_dir(dir.join(".novi")).unwrap();
+    let cfg = dir.join(".novi/config.json");
+    fs::write(&cfg, r#"{"reasoning_effort":"low"}"#).unwrap();
+    ok(run(dir, &["first"], vec![complete(vec![text("ok")])])
+        .await
+        .0);
+    fs::write(&cfg, r#"{"reasoning_effort":"high"}"#).unwrap();
+    let (out, req) = run_with(
+        dir,
+        &["-c", "--fork", "second"],
+        vec![complete(vec![text("done")])],
+        |cmd| {
+            cmd.env("NOVI_MODEL", "next");
+        },
+    )
+    .await;
+    ok(out);
+    assert_eq!(req[0]["model"], "next");
+    assert_eq!(req[0]["reasoning"]["effort"], "low");
+    let rows = list(dir);
+    assert_eq!(rows[0]["interactive"], false);
+    assert_eq!(
+        rows[0]["selection"]["binding"],
+        rows[1]["selection"]["binding"]
+    );
+    assert_eq!(rows[1]["selection"]["model"], "test-model");
+    assert!(!rows[0].to_string().contains("unit-secret"));
+}
+
+#[tokio::test]
+async fn binding_continue_without_history_starts_clean_but_fork_needs_source() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    assert!(!local(dir, &["-c", "--fork", "task"]).status.success());
+    let (out, req) = run(dir, &["-c", "first"], vec![complete(vec![text("ok")])]).await;
+    assert!(String::from_utf8_lossy(&out.stderr).contains("No earlier session"));
+    assert_eq!(ok(out), "ok\n");
+    assert_eq!(req[0]["input"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn same_endpoint_accepts_secret_rotation_but_not_another_credential_source() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    fs::create_dir(dir.join(".novi")).unwrap();
+    for (source, secret, allowed) in [
+        ("TEST_GATEWAY_KEY", "first-key", true),
+        ("TEST_GATEWAY_KEY", "next-key", true),
+        ("OTHER_GATEWAY_KEY", "next-key", false),
+    ] {
+        let args: &[&str] = if secret == "first-key" {
+            &["start"]
+        } else {
+            &["--yes", "-c", "again"]
+        };
+        let responses = if allowed {
+            vec![complete(vec![text("ok")])]
+        } else {
+            vec![]
+        };
+        let (out, _) = run_with(dir, args, responses, |cmd| {
+            let base = cmd
+                .as_std()
+                .get_envs()
+                .find(|(key, _)| *key == "OPENAI_BASE_URL")
+                .unwrap()
+                .1
+                .unwrap()
+                .to_str()
+                .unwrap();
+            let config = json!({"gateway":{"api_base":base,"api_key_env":source}});
+            fs::write(dir.join(".novi/config.json"), config.to_string()).unwrap();
+            cmd.env_remove("OPENAI_BASE_URL").env(source, secret);
+        })
+        .await;
+        if allowed {
+            assert_eq!(ok(out), "ok\n");
+        } else {
+            fails(out, "session connection changed");
+        }
+        let meta = list(dir)[0].to_string();
+        assert!(!meta.contains(secret) && !meta.contains("127.0.0.1"));
+    }
+    assert_eq!(list(dir)[0]["turns"], 2);
+}
+
+#[tokio::test]
+async fn unverified_connection_from_older_metadata_is_not_implicitly_replayed() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    ok(
+        run(dir, &["private"], vec![complete(vec![text("response")])])
+            .await
+            .0,
+    );
+    let path = transcript_path(dir).with_file_name("session.json");
+    let mut meta: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    meta["selection"].as_object_mut().unwrap().remove("binding");
+    meta.as_object_mut().unwrap().remove("interactive");
+    fs::write(&path, meta.to_string()).unwrap();
+    let (out, _) = run(dir, &["-p", "-c", "next"], vec![]).await;
+    fails(out, "session connection not recorded");
+    assert_eq!(fs::read_to_string(path).unwrap(), meta.to_string());
+}
+
+#[tokio::test]
+async fn effort_rejection_keeps_edited_context_and_does_not_resend_previous_history() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    ok(
+        run(dir, &["first"], vec![complete(vec![text("old answer")])])
+            .await
+            .0,
+    );
+    let path = transcript_path(dir);
+    fs::write(
+        &path,
+        r#"{"items":[{"role":"user","content":"my revision"}]}"#,
+    )
+    .unwrap();
+    let (out, req) = run(
+        dir,
+        &["-c", "next"],
+        vec![json!({"error":{"message":"Unsupported reasoning_effort for this model"}})],
+    )
+    .await;
+    fails(out, "reasoning_effort");
+    assert_eq!(req.len(), 1);
+    let saved = fs::read_to_string(path).unwrap();
+    assert!(
+        saved.contains("my revision") && saved.contains("next") && !saved.contains("old answer")
+    );
+}
+
+#[tokio::test]
+async fn html_reads_safe_command_archive_and_falls_back_to_journal() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    fs::write(
+        dir.join("data"),
+        format!(
+            "{}<only-in-archive>{}",
+            "a".repeat(23000),
+            "b".repeat(23000)
+        ),
+    )
+    .unwrap();
+    let (out, req) = run(
+        dir,
+        &["--yes", "test"],
+        vec![
+            complete(vec![call("tool", "cat data")]),
+            complete(vec![text("done")]),
+        ],
+    )
+    .await;
+    ok(out);
+    assert!(!req[1].to_string().contains("only-in-archive"));
+    let meta = list(dir);
+    let id = meta[0]["id"].as_str().unwrap();
+    let export = || ok(local(dir, &["sessions", "export", id, "--html"]));
+    let html = export();
+    assert!(html.contains("&lt;only-in-archive&gt;") && !html.contains("<only-in-archive>"));
+    let folder = dir.join(".novi/sessions").join(id);
+    let capture = fs::read_dir(folder)
+        .unwrap()
+        .flatten()
+        .find(|f| f.file_name().to_string_lossy().starts_with("output-"))
+        .unwrap()
+        .path();
+    let lines = (0..405)
+        .map(|i| format!("item-{i:03}\n"))
+        .collect::<String>();
+    fs::write(&capture, lines).unwrap();
+    let html = export();
+    assert!(
+        html.contains("item-199")
+            && !html.contains("item-202")
+            && html.contains("item-205")
+            && html.contains("5 lines")
+    );
+    fs::remove_file(&capture).unwrap();
+    assert!(export().contains("chars truncated"));
+    symlink(dir.join("data"), capture).unwrap();
+    assert!(!export().contains("only-in-archive"));
+}
+
+#[tokio::test]
+async fn retry_does_not_inflate_html_model_call_count() {
+    let home=tempdir().unwrap();
+    let (out,_)=run(home.path(), &["-p","--json","test"],vec![json!({"mock_http":429,"error":{"code":"rate_limit_error","message":"busy"}}),complete(vec![text("ok")])]).await;
+    let result:Value=serde_json::from_str(String::from_utf8_lossy(&out.stdout).lines().last().unwrap()).unwrap();
+    assert_eq!(result["usage"]["model_calls"],1);
+    let row=&list(home.path())[0];assert_eq!(row["turns"],2);
+    let html=ok(local(home.path(),&["sessions","export",row["id"].as_str().unwrap(),"--html"]));
+    assert!(html.contains("· 1 model calls ·"));
 }

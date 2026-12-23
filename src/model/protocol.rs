@@ -89,7 +89,25 @@ pub fn request(body: &Value, provider: Provider) -> Result<Value> {
     let mut req = json!({"model":body["model"],"stream":body["stream"],"messages":messages});
     if anth {
         req["system"] = body["instructions"].clone();
-        req["max_tokens"] = json!(body["max_output_tokens"].as_u64().unwrap_or(8192));
+        let levels = crate::config::claude_efforts(body["model"].as_str().unwrap_or_default());
+        if !levels.is_empty() {
+            let effort = body["reasoning"]["effort"].as_str().unwrap_or("high");
+            ensure!(
+                levels.contains(&effort),
+                "unsupported Anthropic reasoning effort"
+            );
+            if effort == "none" {
+                req["thinking"] = json!({"type":"disabled"});
+            } else {
+                req["thinking"] = json!({"type":"adaptive"});
+                if body["reasoning"]["summary"] == "auto" {
+                    req["thinking"]["display"] = json!("summarized");
+                }
+                req["output_config"] = json!({"effort":effort});
+            }
+        }
+        let default_limit = if levels.is_empty() { 64_000 } else { 128_000 };
+        req["max_tokens"] = json!(body["max_output_tokens"].as_u64().unwrap_or(default_limit));
     } else {
         if body["stream"] == true {
             req["stream_options"] = json!({"include_usage":true});
@@ -102,6 +120,13 @@ pub fn request(body: &Value, provider: Provider) -> Result<Value> {
         }
     }
     if let Some(t) = body["tools"].get(0) {
+        if body["parallel_tool_calls"] == false {
+            if anth {
+                req["tool_choice"] = json!({"type":"auto","disable_parallel_tool_use":true});
+            } else {
+                req["parallel_tool_calls"] = false.into();
+            }
+        }
         req["tools"] = if anth {
             json!([{"name":t["name"],"description":t["description"],"input_schema":t["parameters"]}])
         } else {
@@ -130,16 +155,30 @@ struct Tool {
 #[derive(Default)]
 pub(super) struct Parts {
     text: String,
+    summary: String,
+    blocks: BTreeMap<u64, Value>,
     calls: BTreeMap<u64, Tool>,
     stop: Option<String>,
     usage: Value,
 }
 impl Parts {
+    fn thinking(
+        &mut self,
+        s: &str,
+        stream: bool,
+        on_delta: &mut impl FnMut(Delta<'_>) -> Result<()>,
+    ) -> Result<()> {
+        self.summary += s;
+        if stream && !s.is_empty() {
+            on_delta(Delta::Reasoning(s))?;
+        }
+        Ok(())
+    }
     fn chat(
         &mut self,
         v: &Value,
         stream: bool,
-        on_text: &mut impl FnMut(&str) -> Result<()>,
+        on_delta: &mut impl FnMut(Delta<'_>) -> Result<()>,
     ) -> Result<()> {
         if v["usage"].is_object() {
             self.usage = v["usage"].clone();
@@ -151,9 +190,49 @@ impl Parts {
         ensure!(self.stop.is_none(), "unexpected chat delta after finish");
         let msg = &choice[if stream { "delta" } else { "message" }];
         ensure!(msg["refusal"].is_null(), "model refused");
-        if let Some(s) = msg["content"].as_str() {
+        if let Some(details) = msg["reasoning_details"].as_array() {
+            for (i, part) in details.iter().enumerate() {
+                let index = part["index"].as_u64().unwrap_or(i as u64);
+                let block = self.blocks.entry(index).or_insert_with(|| json!({}));
+                if let Some(fields) = part.as_object() {
+                    for (k, v) in fields {
+                        if matches!(k.as_str(), "text" | "summary" | "data" | "signature")
+                            && let Some(s) = v.as_str()
+                        {
+                            if let Value::String(content) = &mut block[k] {
+                                content.push_str(s)
+                            } else {
+                                block[k] = v.clone();
+                            }
+                        } else {
+                            block[k] = v.clone();
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(piece) = msg["reasoning_content"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| msg["reasoning"].as_str())
+        {
+            self.thinking(piece, stream, on_delta)?;
+        } else if let Some(details) = msg["reasoning_details"].as_array() {
+            for detail in details {
+                if let Some(piece) = detail["summary"]
+                    .as_str()
+                    .or_else(|| detail["text"].as_str())
+                {
+                    self.thinking(piece, stream, on_delta)?;
+                }
+            }
+        }
+        if let Some(s) = msg["content"].as_str().filter(|s| !s.is_empty()) {
+            if stream && !self.summary.is_empty() && self.text.is_empty() {
+                crate::tui::summary("", true);
+            }
             self.text += s;
-            on_text(s)?;
+            on_delta(Delta::Text(s))?;
         }
         if let Some(tools) = msg["tool_calls"].as_array() {
             for (i, t) in tools.iter().enumerate() {
@@ -176,9 +255,27 @@ impl Parts {
         self.stop = choice["finish_reason"].as_str().map(str::to_owned);
         Ok(())
     }
-    fn block(&mut self, i: u64, b: &Value, closed: bool) -> Result<()> {
+    fn block(
+        &mut self,
+        i: u64,
+        b: &Value,
+        closed: bool,
+        on_delta: &mut impl FnMut(Delta<'_>) -> Result<()>,
+    ) -> Result<()> {
+        if matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")) {
+            self.blocks.insert(i, b.clone());
+        }
+        if b["type"] == "thinking"
+            && let Some(s) = b["thinking"].as_str()
+        {
+            self.thinking(s, !closed, on_delta)?;
+        }
         if b["type"] == "text" {
-            self.text += b["text"].as_str().unwrap_or_default();
+            let text = b["text"].as_str().unwrap_or_default();
+            self.text += text;
+            if !closed && !text.is_empty() {
+                on_delta(Delta::Text(text))?;
+            }
         }
         if b["type"] == "tool_use" {
             ensure!(!self.calls.contains_key(&i), "duplicate content block");
@@ -203,26 +300,46 @@ impl Parts {
         provider: Provider,
         kind: &str,
         v: &Value,
-        on_text: &mut impl FnMut(&str) -> Result<()>,
+        on_delta: &mut impl FnMut(Delta<'_>) -> Result<()>,
     ) -> Result<Option<Response>> {
         if provider == Provider::Chat {
             if kind == "[DONE]" {
                 return self.finish(provider).map(Some);
             }
-            self.chat(v, true, on_text)?;
+            self.chat(v, true, on_delta)?;
             return Ok(None);
         }
         let index = || v["index"].as_u64().context("missing block index");
         match kind {
             "message_start" => self.usage = v["message"]["usage"].clone(),
-            "content_block_start" => self.block(index()?, &v["content_block"], false)?,
+            "content_block_start" => self.block(index()?, &v["content_block"], false, on_delta)?,
             "content_block_delta" => {
                 let d = &v["delta"];
                 match d["type"].as_str() {
+                    Some("thinking_delta" | "signature_delta") => {
+                        let key = if d["type"] == "thinking_delta" {
+                            "thinking"
+                        } else {
+                            "signature"
+                        };
+                        let piece = d[key].as_str().context("missing thinking fragment")?;
+                        if let Some(b) = self.blocks.get_mut(&index()?)
+                            && b["type"] == "thinking"
+                        {
+                            if let Value::String(content) = &mut b[key] {
+                                content.push_str(piece)
+                            } else {
+                                b[key] = piece.into();
+                            }
+                        }
+                        if key == "thinking" {
+                            self.thinking(piece, true, on_delta)?;
+                        }
+                    }
                     Some("text_delta") => {
                         let s = d["text"].as_str().context("invalid text delta")?;
                         self.text += s;
-                        on_text(s)?;
+                        on_delta(Delta::Text(s))?;
                     }
                     Some("input_json_delta") => {
                         let tool = self
@@ -238,6 +355,7 @@ impl Parts {
                 }
             }
             "content_block_stop" => {
+                crate::tui::summary("", true);
                 if let Some(c) = self.calls.get_mut(&index()?) {
                     c.closed = true;
                 }
@@ -269,12 +387,20 @@ impl Parts {
                 .iter()
                 .enumerate()
             {
-                parts.block(i as u64, b, true)?;
+                parts.block(i as u64, b, true, &mut |_| Ok(()))?;
             }
         }
         parts.finish(provider)
     }
-    fn finish(&mut self, provider: Provider) -> Result<Response> {
+    pub(super) fn text_finished(&self) -> bool {
+        self.calls.is_empty()
+            && !self.text.trim().is_empty()
+            && matches!(
+                self.stop.as_deref(),
+                Some("stop" | "stop_sequence" | "end_turn")
+            )
+    }
+    pub(super) fn finish(&mut self, provider: Provider) -> Result<Response> {
         let stop = self.stop.as_deref().context("missing finish reason")?;
         let incomplete = matches!(
             stop,
@@ -288,6 +414,11 @@ impl Parts {
             "unexpected finish reason: {stop}"
         );
         let mut output = vec![];
+        if !self.summary.is_empty() {
+            output.push(
+                json!({"type":"reasoning","summary":[{"type":"summary_text","text":self.summary}]}),
+            );
+        }
         if !self.text.is_empty() {
             output.push(json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":self.text}]}));
         }
@@ -309,13 +440,29 @@ impl Parts {
         let usage = if provider == Provider::Chat {
             json!({"input_tokens":u["prompt_tokens"],"output_tokens":u["completion_tokens"],"input_tokens_details":u["prompt_tokens_details"],"cost_usd":u["cost_usd"]})
         } else {
-            let n = |k: &str| u[k].as_u64().unwrap_or_default();
-            let cached = n("cache_read_input_tokens");
-            json!({"input_tokens":n("input_tokens").saturating_add(cached).saturating_add(n("cache_creation_input_tokens")),"input_tokens_details":{"cached_tokens":cached},"output_tokens":u["output_tokens"],"cost_usd":u["cost_usd"]})
+            anthropic_usage(u)
         };
+        // Only a completed batch may need the provider's signed thinking blocks
+        // or reasoning_content. Keep them outside the editable transcript.
+        let continuation = self
+            .calls
+            .values()
+            .next()
+            .filter(|_| tool_stop)
+            .map(|call| {
+                let blocks = std::mem::take(&mut self.blocks)
+                    .into_values()
+                    .collect::<Vec<_>>();
+                (
+                    call.id.clone(),
+                    json!({"blocks":blocks,"text":self.summary}),
+                )
+            });
         Ok(Response {
+            continuation,
+            cache: None,
             prior_usage: vec![],
-            steered: 0,
+            steered: vec![],
             status: if incomplete {
                 "incomplete"
             } else {
@@ -327,5 +474,241 @@ impl Parts {
             refusal: Value::Null,
             stop_reason: None,
         })
+    }
+}
+
+pub(super) fn continue_tools(body: &mut Value, host: &str, ongoing: &BTreeMap<String, Value>) {
+    let name = body["model"]
+        .as_str()
+        .unwrap_or_default()
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let interleaved = ["deepseek-", "kimi-k", "qwen3", "qwen4", "glm-", "minimax-"]
+        .iter()
+        .any(|p| name.starts_with(p))
+        || matches!(
+            host,
+            "api.deepseek.com"
+                | "api.moonshot.cn"
+                | "api.moonshot.ai"
+                | "open.bigmodel.cn"
+                | "api.z.ai"
+        );
+    let Some(messages) = body["messages"].as_array_mut() else {
+        return;
+    };
+    for msg in messages.iter_mut().filter(|m| m["role"] == "assistant") {
+        if let Some(id) = msg["tool_calls"][0]["id"].as_str() {
+            if host == "openrouter.ai" {
+                if let Some(row) = ongoing.get(id)
+                    && row["blocks"].as_array().is_some_and(|a| !a.is_empty())
+                {
+                    msg["reasoning_details"] = row["blocks"].clone();
+                }
+            } else if interleaved {
+                msg["reasoning_content"] = ongoing
+                    .get(id)
+                    .and_then(|r| r["text"].as_str())
+                    .unwrap_or_default()
+                    .into();
+            }
+        } else if let Some(parts) = msg["content"].as_array_mut()
+            && let Some(id) = parts
+                .iter()
+                .find(|p| p["type"] == "tool_use")
+                .and_then(|p| p["id"].as_str())
+            && let Some(blocks) = ongoing.get(id).and_then(|r| r["blocks"].as_array())
+        {
+            parts.splice(0..0, blocks.iter().cloned());
+        }
+    }
+}
+// FreeHand providers._chat_effort. A compatible gateway may still use generic fields.
+pub(super) fn chat_options(req: &mut Value, host: &str) {
+    let Some(e) = req["reasoning_effort"].as_str().map(str::to_owned) else {
+        return;
+    };
+    let model = req["model"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let slug = model.rsplit('/').next().unwrap_or_default();
+    let off = e == "none";
+    let toggle = if off { "disabled" } else { "enabled" };
+    let Some(fields) = req.as_object_mut() else {
+        return;
+    };
+    fields.remove("reasoning_effort");
+    let extra = if host == "openrouter.ai" {
+        json!({"reasoning":{"effort":e}})
+    } else if host == "api.mistral.ai"
+        && !slug.starts_with("deepseek-")
+        && !slug.starts_with("mistral-medium-")
+        && (!slug.starts_with("mistral-large-4") || off)
+    {
+        json!({})
+    } else if host == "api.deepseek.com"
+        || host != "api.mistral.ai"
+            && (slug.starts_with("deepseek-v4")
+                || slug.starts_with("deepseek-reasoner")
+                || slug.starts_with("deepseek-v3.2"))
+    {
+        if !off && (slug.starts_with("deepseek-v4") || slug.starts_with("deepseek-flash")) {
+            json!({"thinking":{"type":toggle},"reasoning_effort":e})
+        } else {
+            json!({"thinking":{"type":toggle}})
+        }
+    } else if host.ends_with(".aliyuncs.com") || host.ends_with(".qwencloud.com") {
+        if !off && (slug.starts_with("qwen3.8") || slug.starts_with("qwen4")) {
+            json!({"enable_thinking":true,"reasoning_effort":e})
+        } else {
+            json!({"enable_thinking":!off})
+        }
+    } else if slug.starts_with("kimi-k2.7") {
+        json!({"thinking":{"type":"enabled"}})
+    } else if slug.starts_with("kimi-k2.5") || slug.starts_with("kimi-k2.6") {
+        json!({"thinking":{"type":toggle}})
+    } else if slug.starts_with("glm-") {
+        let always = slug
+            .strip_prefix("glm-")
+            .and_then(|v| v.split('-').next())
+            .is_some_and(|v| {
+                let mut numbers = v.split('.').filter_map(|s| s.parse::<u32>().ok());
+                (
+                    numbers.next().unwrap_or_default(),
+                    numbers.next().unwrap_or_default(),
+                ) >= (5, 3)
+            });
+        if !off && (always || slug.starts_with("glm-5.2")) {
+            json!({"thinking":{"type":"enabled"},"reasoning_effort":e})
+        } else {
+            json!({"thinking":{"type":if always{"enabled"}else{toggle}}})
+        }
+    } else if slug.starts_with("minimax-m3") && !slug.starts_with("minimax-m3.1") {
+        json!({"thinking":{"type":if off{"disabled"}else{"adaptive"}}})
+    } else if slug.starts_with("minimax-m2")
+        || slug.starts_with("kimi-k2")
+        || off
+            && (host == "generativelanguage.googleapis.com"
+                || slug.starts_with("kimi-k3")
+                || slug.starts_with("minimax-")
+                || host == "api.groq.com" && slug.starts_with("gpt-oss"))
+    {
+        json!({})
+    } else {
+        json!({"reasoning_effort":e})
+    };
+    if let Value::Object(m) = extra {
+        fields.extend(m);
+    }
+}
+pub(super) fn anthropic_usage(u: &Value) -> Value {
+    let n = |k: &str| u[k].as_u64().unwrap_or_default();
+    let cached = n("cache_read_input_tokens");
+    let written = n("cache_creation_input_tokens");
+    json!({"input_tokens":n("input_tokens").saturating_add(cached).saturating_add(written),"input_tokens_details":{"cached_tokens":cached,"cache_write_tokens":written},"output_tokens":u["output_tokens"],"cost_usd":u["cost_usd"]})
+}
+
+#[cfg(test)]
+mod effort_tests {
+    use super::*;
+    #[test]
+    fn streamed_summaries_are_separate_from_text_and_tool_input() {
+        for provider in [Provider::Chat, Provider::Anthropic] {
+            let mut parts = Parts::default();
+            for word in ["check ", "files"] {
+                let event = if provider == Provider::Chat {
+                    json!({"choices":[{"delta":{"reasoning_content":word}}]})
+                } else {
+                    json!({"index":0,"delta":{"type":"thinking_delta","thinking":word}})
+                };
+                parts
+                    .event(provider, "content_block_delta", &event, &mut |d| {
+                        assert!(matches!(d, Delta::Reasoning(s) if s==word));
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            parts.stop = Some("stop".into());
+            let response = parts.finish(provider).unwrap();
+            assert_eq!(response.output[0]["summary"][0]["text"], "check files");
+            assert!(
+                response
+                    .digest(&mut HashSet::new())
+                    .unwrap()
+                    .items
+                    .is_empty()
+            );
+        }
+    }
+    #[test]
+    fn provider_specific_effort_and_tool_round_trip() {
+        let mut req = json!({"model":"deepseek-v4-pro","reasoning_effort":"high","messages":[{"role":"assistant","tool_calls":[{"id":"a"}]}]});
+        chat_options(&mut req, "api.deepseek.com");
+        assert_eq!(req["thinking"]["type"], "enabled");
+        let ongoing = BTreeMap::from([(
+            "a".into(),
+            json!({"text":"summary","blocks":[{"type":"thinking","signature":"sig"}]}),
+        )]);
+        continue_tools(&mut req, "api.deepseek.com", &ongoing);
+        assert_eq!(req["messages"][0]["reasoning_content"], "summary");
+        let mut q = json!({"model":"qwen3.8-max","reasoning_effort":"none"});
+        chat_options(&mut q, "dashscope.aliyuncs.com");
+        assert_eq!(q["enable_thinking"], false);
+        assert!(q.get("reasoning_effort").is_none());
+        let mut a =
+            json!({"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"a"}]}]});
+        continue_tools(&mut a, "api.anthropic.com", &ongoing);
+        assert_eq!(a["messages"][0]["content"][0]["signature"], "sig");
+    }
+    #[test]
+    fn claude_request_defaults_and_tool_policy() {
+        let make = |model: &str| {
+            request(&json!({"model":model,"input":[],"reasoning":{"summary":"auto"},"tools":[{"name":"bash"}],"parallel_tool_calls":false}),Provider::Anthropic).unwrap()
+        };
+        let req = make("claude-sonnet-4-6");
+        assert_eq!(
+            req["thinking"],
+            json!({"type":"adaptive","display":"summarized"})
+        );
+        assert_eq!(req["output_config"]["effort"], "high");
+        assert_eq!(req["max_tokens"], 128000);
+        assert_eq!(req["tool_choice"]["disable_parallel_tool_use"], true);
+        let explicit=request(&json!({"model":"claude-sonnet-4-6", "input":[], "max_output_tokens":1234, "reasoning":{"effort":"low"}}),Provider::Anthropic).unwrap();
+        assert_eq!(explicit["max_tokens"], 1234);
+        assert_eq!(explicit["output_config"]["effort"], "low");
+        assert!(explicit["thinking"].get("display").is_none());
+        let chat = request(
+            &json!({"input":[],"tools":[{"name":"bash"}],"parallel_tool_calls":false}),
+            Provider::Chat,
+        )
+        .unwrap();
+        assert_eq!(chat["parallel_tool_calls"], false);
+        let old = make("claude-3-5-sonnet");
+        assert_eq!(old["max_tokens"], 64000);
+        assert!(old.get("thinking").is_none());
+    }
+    #[test]
+    fn anthropic_effort_and_disabled_thinking() {
+        let make = |model: &str, effort: &str| {
+            request(
+                &json!({"input":[],"model":model,"reasoning":{"effort":effort,"summary":"auto"}}),
+                Provider::Anthropic,
+            )
+            .unwrap()
+        };
+        let active = make("claude-sonnet-4-6", "high");
+        assert_eq!(active["thinking"]["type"], "adaptive");
+        assert_eq!(active["output_config"]["effort"], "high");
+        let disabled = make("claude-sonnet-4-6", "none");
+        assert_eq!(disabled["thinking"]["type"], "disabled");
+        assert!(disabled.get("output_config").is_none());
+        assert!(
+            make("region/claude-haiku-4-5", "high")
+                .get("thinking")
+                .is_none()
+        );
     }
 }

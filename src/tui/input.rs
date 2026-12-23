@@ -20,6 +20,8 @@ struct Block {
 #[derive(Clone, Default)]
 pub struct Draft {
     pub text: String,
+    pub queued: bool,
+    pub shared_shell: bool,
     pub(super) pos: usize,
     blocks: Vec<Block>,
     next: [usize; 2],
@@ -34,6 +36,12 @@ impl From<String> for Draft {
     }
 }
 impl Draft {
+    pub fn shared(text: String) -> Self {
+        Self {
+            shared_shell: true,
+            ..Self::from(text)
+        }
+    }
     pub(super) fn set(&mut self, s: &str) {
         *self = s.to_owned().into();
     }
@@ -55,6 +63,7 @@ impl Draft {
         self.replace(self.pos, self.pos, s);
     }
     pub fn append(&mut self, mut other: Self) {
+        self.shared_shell = self.text.is_empty() && other.shared_shell;
         if !self.text.is_empty() {
             self.insert("\n\n");
         }
@@ -67,6 +76,20 @@ impl Draft {
         for i in 0..2 {
             self.next[i] = self.next[i].max(other.next[i]);
         }
+    }
+    // Only a bare command name at the start of typed text can dispatch a
+    // local action. Slashes in paths and text inside folded pastes are data.
+    pub fn command(&self) -> Option<&str> {
+        let first = self
+            .text
+            .strip_prefix('/')?
+            .split(char::is_whitespace)
+            .next()?;
+        (!first.is_empty()
+            && first
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+        .then(|| &self.text[..first.len() + 1])
     }
     pub fn expanded(&self) -> String {
         let mut text = self.text.clone();
@@ -117,6 +140,11 @@ impl Draft {
             } else {
                 text.replace_range(b.start..b.end, &b.data);
             }
+        }
+        // Recalling a folded paste or omitted clipboard image must not turn
+        // literal message content into an executable local command.
+        if text.starts_with(['!', '/']) && !self.text.starts_with(['!', '/']) {
+            text.insert(0, ' ');
         }
         text
     }
@@ -201,6 +229,22 @@ impl Draft {
             } else {
                 self.insert(&text);
             }
+        }
+        Ok(())
+    }
+    pub(super) fn prepare_images(
+        &mut self,
+        project: &crate::project::Project,
+        limit: usize,
+    ) -> Result<()> {
+        if !self.text.starts_with('!')
+            && self.text.contains('.')
+            && self.command().is_none_or(|n| {
+                matches!(n, "/init" | "/review")
+                    || project.commands.contains_key(&n.to_ascii_lowercase())
+            })
+        {
+            self.attach_paths(limit)?;
         }
         Ok(())
     }
@@ -331,6 +375,11 @@ impl Draft {
             return b.end;
         }
         pos + self.text[pos..].graphemes(true).next().map_or(0, str::len)
+    }
+    pub(super) fn has_block(&self, r: std::ops::Range<usize>) -> bool {
+        self.blocks
+            .iter()
+            .any(|b| b.start < r.end && b.end > r.start)
     }
     pub(super) fn slice(&self, r: std::ops::Range<usize>) -> Self {
         let mut part = Draft::from(self.text[r.clone()].to_owned());
@@ -534,12 +583,33 @@ fn encode(mut img: DynamicImage, jpeg: bool, limit: usize) -> Result<String> {
 pub(super) struct Index {
     paths: Vec<String>,
     loaded: Option<Instant>,
+    pending: Option<oneshot::Receiver<Vec<String>>>,
 }
 impl Index {
     pub fn matches(&mut self, q: &str) -> Vec<(String, String)> {
         if self.loaded.is_none_or(|t| t.elapsed().as_secs() > 15) {
-            self.paths = scan(Path::new("."));
+            let (mut tx, rx) = oneshot::channel();
+            self.pending = Some(rx);
             self.loaded = Some(Instant::now());
+            tokio::spawn(async move {
+                let files = tokio::select! {
+                    _=tx.closed()=>return,
+                    result=git_index(Path::new("."))=>result,
+                };
+                let files = match files {
+                    Some(paths) => paths,
+                    None => tokio::task::spawn_blocking(|| scan(Path::new(".")))
+                        .await
+                        .unwrap_or_default(),
+                };
+                let _ = tx.send(files);
+            });
+        }
+        if let Some(pending) = &mut self.pending
+            && let Ok(files) = pending.try_recv()
+        {
+            self.paths = files;
+            self.pending = None;
         }
         let q = q.to_lowercase();
         let mut matches: Vec<_> = self
@@ -577,6 +647,108 @@ impl Index {
             .collect()
     }
 }
+fn safe_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    !matches!(
+        n.as_str(),
+        ".git"
+            | ".novi"
+            | ".ssh"
+            | ".aws"
+            | ".gnupg"
+            | ".netrc"
+            | ".npmrc"
+            | "target"
+            | "dist"
+            | "build"
+            | "node_modules"
+            | "vendor"
+            | "id_rsa"
+            | "id_ed25519"
+            | "credentials.json"
+            | ".."
+            | "."
+    ) && !n.starts_with(".env")
+        && !n.ends_with(".pem")
+        && !n.ends_with(".key")
+        && !n.contains('\\')
+        && !n.chars().any(char::is_control)
+}
+async fn git_index(root: &Path) -> Option<Vec<String>> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    if !root
+        .canonicalize()
+        .ok()?
+        .ancestors()
+        .any(|p| p.join(".git").exists())
+    {
+        return None;
+    }
+    // Do not run a repository's fsmonitor command or inherit credentials.
+    let mut git = crate::bash::ProcessGroup::spawn(
+        tokio::process::Command::new("git")
+            .current_dir(root)
+            .args([
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "ls-files",
+                "-z",
+                "-co",
+                "--exclude-standard",
+            ])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH")?)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .ok()?;
+    let mut buf = vec![];
+    tokio::time::timeout(Duration::from_secs(5), async {
+        git.0
+            .stdout
+            .take()?
+            .take(4_000_001)
+            .read_to_end(&mut buf)
+            .await
+            .ok()?;
+        (buf.len() <= 4_000_000 && git.0.wait().await.ok()?.success()).then_some(())
+    })
+    .await
+    .ok()??;
+    let mut found = std::collections::BTreeSet::new();
+    for path in std::str::from_utf8(&buf)
+        .ok()?
+        .split_terminator('\0')
+        .take(30000)
+    {
+        if path.is_empty() || path.starts_with('/') || !path.split('/').all(safe_name) {
+            continue;
+        }
+        if !root
+            .join(path)
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
+        {
+            continue;
+        }
+        found.insert(path.to_owned());
+        for (i, _) in path.match_indices('/').take(48) {
+            found.insert(path[..=i].to_owned());
+        }
+        if found.len() >= 30000 {
+            break;
+        }
+    }
+    Some(found.into_iter().collect())
+}
 fn scan(root: &Path) -> Vec<String> {
     ignore::WalkBuilder::new(root)
         .require_git(false)
@@ -584,21 +756,7 @@ fn scan(root: &Path) -> Vec<String> {
         .git_global(false)
         .follow_links(false)
         .max_depth(Some(48))
-        .filter_entry(|e| {
-            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
-            !matches!(
-                n.as_str(),
-                "target"
-                    | "dist"
-                    | "build"
-                    | "node_modules"
-                    | "vendor"
-                    | "id_rsa"
-                    | "id_ed25519"
-                    | "credentials.json"
-            ) && !n.ends_with(".pem")
-                && !n.ends_with(".key")
-        })
+        .filter_entry(|e| e.depth() == 0 || safe_name(&e.file_name().to_string_lossy()))
         .build()
         .take(30000)
         .filter_map(|e| {
@@ -619,6 +777,17 @@ fn scan(root: &Path) -> Vec<String> {
 mod tests {
     use super::*;
     #[test]
+    fn folded_history_keeps_literal_command_prefixes() {
+        for prefix in ["!echo ", "/review "] {
+            let mut d = Draft::default();
+            let text = prefix.to_owned() + &"a".repeat(1501);
+            d.paste(text.clone(), 4000000).unwrap();
+            let recalled = Draft::from(d.history_text());
+            assert!(recalled.command().is_none() && !recalled.text.starts_with('!'));
+            assert_eq!(recalled.text.trim(), text);
+        }
+    }
+    #[test]
     fn folded_is_atomic() {
         let mut d = Draft::default();
         let s = "中\n".repeat(21);
@@ -630,6 +799,41 @@ mod tests {
         assert_eq!(d.expanded(), format!("abc{s}"));
         d.replace(3, d.right(), "");
         assert_eq!(d.expanded(), "abc");
+    }
+    #[tokio::test]
+    async fn git_completion_includes_tracked_ignored_paths_but_not_secrets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let git = |args: &[&str]| {
+            let result = std::process::Command::new("git")
+                .current_dir(root)
+                .env_clear()
+                .env("HOME", root)
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::create_dir(root.join("src")).unwrap();
+        for name in [
+            ".env",
+            ".env.local",
+            "src/tracked.ts",
+            "src/untracked.ts",
+            "secret.key",
+            "ignore.ts",
+        ] {
+            std::fs::write(root.join(name), "").unwrap();
+        }
+        git(&["add", "src/tracked.ts"]);
+        std::fs::write(root.join(".gitignore"), "ignore.ts\nsrc/tracked.ts\n").unwrap();
+        assert_eq!(
+            git_index(root).await.unwrap(),
+            [".gitignore", "src/", "src/tracked.ts", "src/untracked.ts"]
+        );
     }
     #[test]
     fn ignores_secrets_and_generated() {

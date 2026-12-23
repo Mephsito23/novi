@@ -1,33 +1,105 @@
 //! Only an explicit terminal command may write to the user's keychain. Never
 //! accept a secret in the prompt, shell command line or project config.
 pub mod chatgpt;
+pub mod services;
 use anyhow::{Result, ensure};
-#[cfg(target_os = "macos")]
-use security_framework::passwords;
-#[cfg(target_os = "macos")]
 const SERVICE: &str = "novi.api-key";
-
+fn entry(account: &str) -> Result<keyring::Entry> {
+    ensure!(
+        cfg!(any(
+            target_os = "macos",
+            windows,
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd"
+        )),
+        "system credential store unavailable"
+    );
+    Ok(keyring::Entry::new(SERVICE, account)?)
+}
 pub fn load(account: &str) -> Result<String> {
-    #[cfg(target_os = "macos")]
-    {
-        Ok(String::from_utf8(passwords::get_generic_password(
-            SERVICE, account,
-        )?)?)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = account;
-        anyhow::bail!("keychain requires macOS")
+    Ok(String::from_utf8(entry(account)?.get_secret()?)?)
+}
+pub(super) fn remove_key(id: &str) -> Result<()> {
+    match entry(id)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(e.into()),
     }
 }
-pub async fn change(arg: &str, login: bool) -> Result<()> {
-    use crate::tui;
-    ensure!(tui::active(), "requires an interactive TUI");
-    #[cfg(not(target_os = "macos"))]
-    if !matches!(arg, "" | "gateway" | "copilot") {
-        anyhow::bail!("use an environment API key or /login copilot on this platform");
+
+#[derive(Default, clap::Args)]
+pub struct Login {
+    /// chatgpt, openai, anthropic, gateway or a preset name
+    service: Option<String>,
+    /// Local connection or ChatGPT profile name
+    profile: Option<String>,
+    /// Credential variable name, never its value
+    #[arg(long)]
+    key_env: Option<String>,
+    /// ChatGPT loopback callback port
+    #[arg(long)]
+    port: Option<u16>,
+    /// Show the ChatGPT URL without opening it
+    #[arg(long)]
+    no_browser: bool,
+    /// Also copy the temporary login URL to the clipboard
+    #[arg(long)]
+    copy_link: bool,
+    /// Create a separate ChatGPT registration
+    #[arg(long)]
+    new_account: bool,
+}
+impl Login {
+    pub async fn logout(
+        service: Option<String>,
+        profile: Option<String>,
+        terminal: bool,
+    ) -> Result<()> {
+        Self {
+            service,
+            profile,
+            ..Self::default()
+        }
+        .run(false, terminal)
+        .await
     }
-    let choice;
+    pub async fn run(self, login: bool, terminal: bool) -> Result<()> {
+        use crate::style::Ui;
+        ensure!(terminal, "account changes require an interactive terminal");
+        let ui = Ui::new(crate::config::appearance()?.0);
+        ensure!(ui.live, "account changes require a full-screen terminal");
+        let name = self
+            .service
+            .as_deref()
+            .unwrap_or(if self.key_env.is_some() {
+                "gateway"
+            } else {
+                "chatgpt"
+            });
+        ensure!(
+            !name.chars().any(char::is_whitespace),
+            "invalid service name"
+        );
+        let arg = match &self.profile {
+            Some(profile) => {
+                services::validate_alias(profile)?;
+                format!("{name} {profile}")
+            }
+            None => name.to_string(),
+        };
+        crate::tui::run(ui, "Account", dispatch(&arg, login, &self)).await
+    }
+}
+
+pub async fn change(arg: &str, login: bool) -> Result<()> {
+    dispatch(arg, login, &Default::default()).await
+}
+
+async fn dispatch(arg: &str, login: bool, options: &Login) -> Result<()> {
+    use crate::{config, tui};
+    use anyhow::Context;
+    ensure!(tui::active(), "requires an interactive TUI");
+    let chosen;
     let arg = if arg.is_empty() {
         let mut rows = vec![
             ("chatgpt".into(), "ChatGPT plan · browser login".into()),
@@ -35,74 +107,129 @@ pub async fn change(arg: &str, login: bool) -> Result<()> {
             ("openai".into(), "OpenAI API key".into()),
             ("anthropic".into(), "Anthropic API key".into()),
         ];
-        #[cfg(not(target_os = "macos"))]
-        rows.retain(|(name, _)| name == "copilot");
-        if login {
-            rows.extend([("gateway".into(), "Local endpoint or API gateway".into())]);
+        let (current, profiles) = config::profiles()?;
+        for name in profiles {
+            let detail = if current.as_ref() == Some(&name) {
+                "active profile"
+            } else {
+                "saved profile"
+            };
+            rows.push((format!("chatgpt {name}"), detail.into()));
         }
-        choice = tui::pick(
+        let active = config::connection()?;
+        if login {
+            rows.push((
+                "other".into(),
+                "OpenRouter, Gemini, DeepSeek, Vertex AI, Azure…".into(),
+            ));
+            rows.push((
+                "gateway".into(),
+                "Set up a named endpoint or local server".into(),
+            ));
+            if active.is_some() {
+                rows.push((
+                    "base".into(),
+                    "Use base settings · keep saved connections".into(),
+                ));
+            }
+        } else if let Some(c) = active
+            && c.name != "chatgpt"
+        {
+            rows.insert(0, (c.account(), format!("active · {}", c.label())));
+        }
+        for (id, c) in config::connections()? {
+            if c.name != "chatgpt" {
+                rows.push((id, format!("saved · {} · {}", c.label(), c.model)));
+            }
+        }
+        chosen = tui::fixed_pick(
             if login { "Sign in" } else { "Sign out" },
             "Never enter a key in the conversation",
             rows,
             "",
         )
-        .await?;
-        let Some(name) = choice.as_deref() else {
-            return Ok(());
-        };
-        name
+        .await?
+        .context("cancelled")?;
+        &chosen
     } else {
         arg
     };
-    let key = match arg {
-        "openai" => "OPENAI_API_KEY",
-        "anthropic" => "ANTHROPIC_API_KEY",
-        "gateway" if login => {
-            tui::line!(
-                "  Set gateway.api_base and gateway.api_key_env in ~/.novi/config.json · use /new to reload"
-            );
-            return Ok(());
-        }
-        "chatgpt" => return chatgpt::change(login).await,
-        "copilot" => return crate::model::copilot::account(login).await,
-        _ => {
-            anyhow::bail!("choose chatgpt, copilot, openai or anthropic; do not type secrets here")
-        }
-    };
-
-    let from_env = std::env::var_os(key).is_some();
-    let action = if login && !from_env {
-        format!("Enter and save or replace {arg} API key")
-    } else if login {
-        format!("Save or replace {arg} API key from ${key}")
-    } else {
-        format!("Delete the saved {arg} API key")
-    };
-    ensure!(
-        crate::tui::confirm(format!("{action} in macOS Keychain? [y/N]")).await?,
-        "cancelled"
-    );
-    #[cfg(target_os = "macos")]
-    {
-        if login {
-            let value = if from_env {
-                std::env::var(key)?
-            } else {
-                let Some(value) = tui::secret(&format!("{arg} API key · macOS Keychain")).await?
-                else {
-                    return Ok(());
-                };
-                value
-            };
-            ensure!(!value.trim().is_empty(), "empty credential");
-            passwords::set_generic_password(SERVICE, arg, value.as_bytes())?;
-            crate::config::save_preference("keychain", true.into())?;
-        } else {
-            passwords::delete_generic_password(SERVICE, arg)?;
-        }
-        crate::tui::line!("Keychain updated · direct connections only · use /new to reload");
-        Ok(())
+    let (name, alias) = arg
+        .split_once(' ')
+        .map_or((arg, ""), |(n, a)| (n, a.trim()));
+    if !alias.is_empty() {
+        services::validate_alias(alias)?;
     }
-    #[cfg(not(target_os = "macos"))]
-    anyhow::bail!("keychain requires macOS")
+    if let Some(key) = &options.key_env {
+        config::validate_key_env(key)?;
+        ensure!(
+            login && !matches!(name, "chatgpt" | "base" | "copilot"),
+            "--key-env needs an API connection"
+        );
+    }
+    ensure!(
+        login && name == "chatgpt"
+            || !(options.no_browser
+                || options.new_account
+                || options.copy_link
+                || options.port.is_some()),
+        "browser options are for ChatGPT login only"
+    );
+    if name == "chatgpt" {
+        return chatgpt::change(login, (!alias.is_empty()).then_some(alias), options).await;
+    }
+    if name == "copilot" && alias.is_empty() {
+        return crate::model::copilot::account(login).await;
+    }
+    if login && name == "base" && alias.is_empty() {
+        ensure!(
+            tui::confirm(
+                "Use base settings for new sessions and keep saved connections? [y/N]".into()
+            )
+            .await?,
+            "cancelled"
+        );
+        config::switch_service(None, None, &[])?;
+        tui::line!("  Base settings selected");
+        return Ok(());
+    }
+    let found = if name.starts_with("service/") || name.starts_with("profile/") {
+        Some(config::find_connection(name)?.context("unknown connection")?)
+    } else if !alias.is_empty() {
+        config::find_connection(&format!("profile/{name}/{alias}"))?
+    } else {
+        let active = config::connection()?.filter(|c| c.name == name && c.alias.is_empty());
+        if active.is_some() {
+            active
+        } else {
+            config::find_connection(&format!("service/{name}/"))?
+        }
+    };
+    if let Some(c) = found
+        && options.key_env.is_none()
+    {
+        ensure!(c.name != "chatgpt", "use chatgpt PROFILE");
+        return if login {
+            services::select(c).await
+        } else {
+            services::disconnect(c).await
+        };
+    }
+    if !login {
+        ensure!(
+            matches!(name, "openai" | "anthropic") && alias.is_empty(),
+            "unknown connection · /logout lists saved connections"
+        );
+        ensure!(
+            tui::confirm(format!(
+                "Delete the saved {name} API key from the system credential store? [y/N]"
+            ))
+            .await?,
+            "cancelled"
+        );
+        remove_key(name)?;
+        tui::line!("  Local credential removed · environment unchanged");
+        return Ok(());
+    }
+    services::change(name, alias, options.key_env.as_deref()).await
 }
