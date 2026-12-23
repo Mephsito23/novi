@@ -2,7 +2,7 @@
 //! replace changed rows on each frame. Never replay cursor controls from data.
 use super::ToolDisplay;
 use crate::style::{
-    Tone::{Code, Dim, Rule, Shell},
+    Tone::{Code, Rule, Shell},
     Ui, clean, fit,
 };
 use crossterm::{
@@ -386,6 +386,10 @@ impl Screen {
             for line in &mut self.log {
                 crate::style::recolor(line, self.light);
             }
+            // Syntax colors come from the active highlighter theme, not Ui::paint.
+            for g in self.groups.iter().filter(|g| g.expanded) {
+                self.log[g.at] = g.render(ui, self.tool_width);
+            }
             crate::style::recolor(&mut self.partial, self.light);
             self.width = 0;
             self.redraw();
@@ -712,7 +716,6 @@ impl Screen {
         self.dirty = true;
     }
     pub fn toggle_output(&mut self) {
-        self.expanded = !self.expanded;
         if !self.earlier.is_empty() {
             let mut log = std::mem::take(&mut self.log);
             let messages = std::mem::take(&mut self.messages);
@@ -741,6 +744,8 @@ impl Screen {
             self.live_tool = live;
             self.partial = partial;
         }
+        // Expand once after replay, not once per call in a group.
+        self.expanded = !self.expanded;
         for g in &mut self.groups {
             g.expanded = self.expanded;
             self.log[g.at] = g.render(self.ui, self.tool_width);
@@ -863,8 +868,9 @@ impl Screen {
             let mut live = Vec::new();
             let partial_len = extra.len();
             let mut extra_joins = vec![None; partial_len];
+            let mut diff = super::tools::Diff::default();
             for line in output.lines() {
-                let text = indent.clone() + &self.ui.paint(Dim, line);
+                let text = indent.clone() + &self.ui.paint(diff.tone(line), line);
                 let (rows, guide) = LineKind::Tool(self.ui).line(&text).layout(width);
                 extra_joins.push(None);
                 extra.extend(rows);

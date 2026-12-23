@@ -1,6 +1,7 @@
 use super::ToolDisplay;
+use crate::markdown::{highlight, highlighter};
 use crate::style::{
-    Tone::{Dim, DimBold, Error, Rule},
+    Tone::{self, Code, Dim, DimBold, Error, Rule, Success},
     Ui, clean, fit, single,
 };
 
@@ -14,6 +15,87 @@ pub(super) fn command_preview(cmd: &str, width: usize) -> String {
         first.push_str(" …");
     }
     fit(&first, width)
+}
+
+// Only interpret +/- inside a unified hunk, not in file headers or ordinary logs.
+#[derive(Default)]
+pub(super) struct Diff {
+    old: usize,
+    new: usize,
+}
+impl Diff {
+    pub fn tone(&mut self, line: &str) -> Tone {
+        if let Some(header) = line.strip_prefix("@@ -")
+            && let Some((ranges, _)) = header.split_once(" @@")
+            && let Some((old, new)) = ranges.split_once(" +")
+        {
+            let count = |range: &str| {
+                let (start, n) = range.split_once(',').unwrap_or((range, "1"));
+                start.parse::<usize>().ok()?;
+                n.parse().ok()
+            };
+            if let (Some(old), Some(new)) = (count(old), count(new)) {
+                *self = Self { old, new };
+                return Code;
+            }
+        }
+        match line.as_bytes().first() {
+            Some(b'+') if self.new > 0 => {
+                self.new -= 1;
+                Success
+            }
+            Some(b'-') if self.old > 0 => {
+                self.old -= 1;
+                Error
+            }
+            Some(b' ') if self.old > 0 && self.new > 0 => {
+                self.old -= 1;
+                self.new -= 1;
+                Dim
+            }
+            Some(b'\\') => Dim,
+            _ => {
+                *self = Self::default();
+                Dim
+            }
+        }
+    }
+}
+
+fn numbered(line: &str) -> Option<(usize, &str)> {
+    let (number, body) = line.split_once(" | ")?;
+    Some((number.parse().ok()?, body))
+}
+
+fn render_source(ui: Ui, mut lines: std::str::Lines<'_>, indent: &str, out: &mut String) {
+    let mut syntax = None;
+    let mut lang = "";
+    let mut next = None;
+    while let Some(line) = lines.next() {
+        *out += indent;
+        if let Some((number, body)) = numbered(line) {
+            if next != Some(number) {
+                syntax = highlighter(ui, lang);
+            }
+            next = number.checked_add(1);
+            *out += &ui.paint(Dim, &line[..line.len() - body.len()]);
+            *out += &highlight(ui, &mut syntax, body);
+        } else if lines.clone().next().and_then(numbered).is_some() {
+            // read appends a line count; search and ast_search print just the path.
+            let path = line
+                .strip_suffix(" lines)")
+                .and_then(|s| s.rsplit_once(" ("))
+                .map_or(line, |(path, _)| path);
+            lang = std::path::Path::new(path)
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            next = None;
+            *out += &ui.paint(DimBold, line);
+        } else {
+            *out += &ui.paint(Dim, line);
+        }
+    }
 }
 
 struct Call {
@@ -51,6 +133,8 @@ impl Group {
     pub fn render(&self, ui: Ui, width: usize) -> String {
         let expanded = self.expanded;
         let mut counts = [0; 10];
+        let (mut added, mut removed) = (0usize, 0usize);
+        let mut complete = true;
         let mut failed = 0;
         let mut stopped = 0;
         let mut details = String::new();
@@ -75,43 +159,66 @@ impl Group {
             let running = self.running && idx + 1 == self.calls.len();
             let interrupted =
                 output.starts_with("[interrupted;") || output.starts_with("[stopped;");
-            let ok = output
-                .lines()
-                .next_back()
-                .is_some_and(|s| s.starts_with("[exit 0,"));
+            let mut lines = output.lines();
+            let status = lines.next_back();
+            let ok = status.is_some_and(|s| s.starts_with("[exit 0,"));
+            let changed = ok && matches!(display.name, "edit" | "write");
             if running || ok || display.name == "bash" {
                 let (kind, n) = classify(display);
                 counts[kind] += n;
             }
             stopped += usize::from(interrupted);
             failed += usize::from(!running && !ok && !interrupted);
-            if !expanded {
+            if !expanded && !changed {
                 // Keep the most recent failure visible even if later calls succeeded.
                 if !running && !ok && (!interrupted || failed == 0) {
                     problem = Some(&self.calls[idx]);
                 }
                 continue;
             }
-            if !display.description.is_empty() {
-                details += &lead;
-                details += &ui.paint(Dim, &display.description);
-            }
-            details += &lead;
-            details += &display.prompt(ui);
-            details += &display.command.replace('\n', &indent);
-            let mut lines = output.lines().peekable();
-            while let Some(line) = lines.next() {
-                let tone = if lines.peek().is_none() && !ok && !interrupted {
-                    Error
-                } else {
-                    Dim
-                };
-                details += &indent;
-                if lines.peek().is_none() {
-                    details += &ui.paint(tone, &display.status(line));
-                } else {
-                    details += &ui.paint(tone, line);
+            if expanded {
+                if !display.description.is_empty() {
+                    details += &lead;
+                    details += &ui.paint(Dim, &display.description);
                 }
+                details += &lead;
+                details += &display.prompt(ui);
+                details += &display.command.replace('\n', &indent);
+            }
+            if ok && matches!(display.name, "read" | "search" | "ast_search") {
+                render_source(ui, lines, &indent, &mut details);
+            } else {
+                let mut diff = Diff::default();
+                for line in lines {
+                    let tone = if changed || display.name == "bash" {
+                        diff.tone(line)
+                    } else {
+                        Dim
+                    };
+                    if changed {
+                        match tone {
+                            Success => added += 1,
+                            Error => removed += 1,
+                            _ if line.starts_with("…[")
+                                || line.ends_with(" [diff omitted for large file]") =>
+                            {
+                                complete = false
+                            }
+                            _ => {}
+                        }
+                    }
+                    if expanded {
+                        details += &indent;
+                        details += &ui.paint(tone, line);
+                    }
+                }
+            }
+            if expanded && let Some(status) = status {
+                details += &indent;
+                details += &ui.paint(
+                    if ok || interrupted { Dim } else { Error },
+                    &display.status(status),
+                );
             }
         }
         if let Some(call) = problem {
@@ -198,6 +305,12 @@ impl Group {
         }
         if first {
             summary += &ui.paint(Dim, "Tool calls");
+        }
+        if complete && added + removed > 0 {
+            summary += &ui.paint(Dim, " · ");
+            summary += &ui.paint(Success, &format!("+{added}"));
+            summary.push(' ');
+            summary += &ui.paint(Error, &format!("-{removed}"));
         }
         if stopped > 0 {
             summary += &ui.paint(Dim, &format!(" · {stopped} stopped"));
@@ -304,6 +417,81 @@ mod tests {
                     && !details.contains("secret-edit")
             );
         }
+    }
+    #[test]
+    fn expanded_code_keeps_numbering_and_highlights_each_file() {
+        let mut ui = Ui::new(crate::style::Theme::Dark);
+        ui.live = true;
+        for name in ["read", "search", "ast_search"] {
+            let mut g = Group::default();
+            let suffix = if name == "read" { " (42 lines)" } else { "" };
+            let output = format!(
+                "dir/a.rs{suffix}\n8 | fn main() {{ /*\ndir/b.py{suffix}\n42 | def test():\n[exit 0, 0.1s]"
+            );
+            g.push(ToolDisplay { name, ..bash(name) }, &output, None);
+            assert!(!g.render(ui, 80).contains("main"));
+            g.expanded = true;
+            let colored = g.render(ui, 80);
+            assert_eq!(clean(&colored), g.render(plain(), 80));
+            for (prefix, source, language) in [
+                ("8 | ", "fn main() { /*", "rs"),
+                ("42 | ", "def test():", "py"),
+            ] {
+                let fence =
+                    crate::markdown::render(ui, &format!("```{language}\n{source}\n```"), 80);
+                let body = fence.strip_prefix(&ui.paint(Rule, " ├─ ")).unwrap();
+                assert!(body.matches("\x1b[38;2;").count() > 1);
+                assert!(
+                    colored.contains(&(ui.paint(Dim, prefix) + body)),
+                    "{colored:?}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn native_diffs_show_totals_and_color_only_the_changed_lines() {
+        let mut ui = plain();
+        ui.live = true;
+        let mut g = Group::default();
+        for name in ["edit", "write"] {
+            g.push(
+                ToolDisplay { name, ..bash(name) },
+                "a.rs · 12 bytes\n@@ -1,2 +1,3 @@\n context\n-old\n+new\n+more\n[exit 0, 0.1s]",
+                None,
+            );
+        }
+        assert_eq!(
+            g.render(plain(), 80),
+            " ├─ Edited 1 file, wrote 1 file · +4 -2"
+        );
+        g.expanded = true;
+        let colored = g.render(ui, 80);
+        assert_eq!(clean(&colored), g.render(plain(), 80));
+        assert!(colored.contains(&ui.paint(Error, "-old")));
+        assert!(colored.contains(&ui.paint(Success, "+new")));
+        assert!(colored.contains(&ui.paint(Dim, " context")));
+        g.expanded = false;
+        g.push(
+            ToolDisplay {
+                name: "edit",
+                ..bash("edit")
+            },
+            "b.rs · 42 bytes\n@@ -0,0 +1,2 @@\n+one\n…[30 chars truncated]…\n[exit 0, 0s]",
+            None,
+        );
+        assert!(!g.render(plain(), 80).contains(" · +"));
+    }
+    #[test]
+    fn diff_colors_stop_at_hunk_boundaries() {
+        let mut diff = Diff::default();
+        for line in ["--- a/foo", "+++ b/foo", "- note", "@@ -x +y @@", "+ text"] {
+            assert!(matches!(diff.tone(line), Dim));
+        }
+        assert!(matches!(diff.tone("@@ -1 +2 @@ function"), Code));
+        assert!(matches!(diff.tone("---old"), Error));
+        assert!(matches!(diff.tone("\\ No newline at end of file"), Dim));
+        assert!(matches!(diff.tone("+++new"), Success));
+        assert!(matches!(diff.tone("+ log"), Dim));
     }
     #[test]
     fn failed_native_write_never_claims_it_wrote_a_file() {

@@ -1027,6 +1027,63 @@ async fn native_tools_show_targets_without_shell_prompts_and_replay_the_same() {
 }
 
 #[tokio::test]
+async fn expanded_code_and_edits_keep_their_colors_on_replay() {
+    use serde_json::json;
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    fs::write(dir.join("main.rs"), "fn before() {}\n").unwrap();
+    let read = json!({"type":"function_call","name":"read","call_id":"r",
+        "arguments":json!({"path":"main.rs"}).to_string()});
+    let edit = json!({"type":"function_call","name":"edit","call_id":"e",
+        "arguments":json!({"path":"main.rs","old":"before","new":"after"}).to_string()});
+    let mut responses = vec![complete(vec![read, edit]), complete(vec![text("done")])];
+    for resume in [false, true] {
+        let p = pty();
+        let script = if resume {
+            [
+                ("Ask novi anything", "\x0f"),
+                ("+fn after() {}", "/theme light\r"),
+                ("Theme: light", "\x04"),
+            ]
+        } else {
+            [
+                ("Ask novi anything", "go\r"),
+                ("Done in", "\x0f"),
+                ("+fn after() {}", "\x04"),
+            ]
+        };
+        let reader = interact(p.master, &script);
+        let args = if resume { ["-c"] } else { ["--yes"] };
+        let (out, _) = run_with(dir, &args, std::mem::take(&mut responses), |cmd| {
+            cmd.env("TERM", "xterm-256color")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        })
+        .await;
+        let log = reader.join().unwrap();
+        assert!(out.status.success() && !out.stdout.contains(&0x1b), "{log}");
+        let mut colors = log
+            .split("1 | \x1b[0m\x1b[38;2;")
+            .skip(1)
+            .filter_map(|s| s.split_once('m').map(|(color, _)| color));
+        let dark = colors.next().expect("numbered source with syntax colors");
+        if resume {
+            assert!(colors.any(|color| color != dark), "{log}");
+        }
+        assert!(
+            log.contains("\x1b[38;5;203m-fn before() {}\x1b[0m"),
+            "{log}"
+        );
+        assert!(log.contains("\x1b[38;5;78m+fn after() {}\x1b[0m"), "{log}");
+        assert!(
+            !fs::read_to_string(transcript_path(dir))
+                .unwrap()
+                .contains("\\u001b")
+        );
+    }
+}
+
+#[tokio::test]
 async fn tool_batches_expand_and_collapse_together() {
     let home = tempdir().unwrap();
     let p = pty();

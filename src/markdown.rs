@@ -121,7 +121,7 @@ use std::sync::LazyLock;
 use syntect::{easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet};
 static SYNTAX: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_nonewlines);
 static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
-fn highlighter(ui: Ui, lang: &str) -> Option<HighlightLines<'static>> {
+pub(crate) fn highlighter(ui: Ui, lang: &str) -> Option<HighlightLines<'static>> {
     if !ui.live || lang.is_empty() {
         return None;
     }
@@ -141,7 +141,11 @@ fn highlighter(ui: Ui, lang: &str) -> Option<HighlightLines<'static>> {
     })?;
     Some(HighlightLines::new(syntax, theme))
 }
-fn highlight(ui: Ui, parser: &mut Option<HighlightLines<'static>>, line: &str) -> String {
+pub(crate) fn highlight(
+    ui: Ui,
+    parser: &mut Option<HighlightLines<'static>>,
+    line: &str,
+) -> String {
     // Bound work on generated/minified lines. Parser state normally spans the entire fence.
     if line.len() <= 8192
         && let Some(parser) = parser

@@ -2,146 +2,152 @@
   <img src="assets/novi.svg" width="96" height="96" alt="novi Logo">
 </p>
 <h1 align="center">novi</h1>
-<p align="center">用 Rust 编写的终端编程助手</p>
+<p align="center">A terminal coding assistant written in Rust</p>
+<p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
 <p align="center">
-  <a href="#快速开始">快速开始</a> ·
-  <a href="#日常使用">日常使用</a> ·
-  <a href="#原生工具">原生工具</a> ·
-  <a href="#脚本调用">脚本调用</a> ·
-  <a href="integrations/magpie/README.md">Magpie 集成</a>
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#everyday-use">Everyday use</a> ·
+  <a href="#native-tools">Native tools</a> ·
+  <a href="#scripting">Scripting</a> ·
+  <a href="integrations/magpie/README.md">Magpie integration</a>
 </p>
 
-在项目目录里用自然语言描述任务，novi 就能查找代码、修改文件并运行测试。你可以在终端里连续追问，也可以在脚本中执行单次任务，按行读取 JSON 事件。
+Run novi in your project directory and describe what you want to do. It can search your code, edit files, and run tests. Ask follow-up questions in the terminal or run a single task from a script and read JSON events one line at a time.
 
-## 快速开始
+## Quick start
 
-从源码安装需要 Rust 1.95+、Cargo、C 编译器和 Bash。Linux 还需 pkg-config、OpenSSL 和 D-Bus 开发包；Windows 需 Git for Windows。
+To install from source, you need Rust 1.95 or later, Cargo, a C compiler, and Bash. On Linux, also install pkg-config and the development packages for OpenSSL and D-Bus. On Windows, install Git for Windows.
 
 ```sh
-# 在 novi 源码目录安装
+# Install from the novi source directory
 cargo install --path . --locked
 
-# 进入要处理的项目
+# Switch to your project
 cd /path/to/project
-novi --ask '梳理项目结构，告诉我如何运行测试'
+novi --ask 'Walk me through the project structure and tell me how to run the tests'
 ```
 
-首次发送时若缺少凭据，按提示选择连接，登录后再按 Enter 发送。macOS 也可用 [Homebrew 安装脚本](scripts/brew-install.sh) 安装或更新。
+If novi can't find credentials when you send your first message, follow the prompts to choose a connection and sign in. Press Enter again to send the message. On macOS, you can also use the [Homebrew install script](scripts/brew-install.sh) to install or update novi.
 
-> **Bash 没有沙箱。** 交互终端默认直接执行所有工具，使用 `--ask` 可逐条确认。按 Esc 停止任务不会撤销已产生的改动。
+> **Bash runs without a sandbox.** In interactive sessions, novi runs all tools automatically by default. Use `--ask` to approve each call. Pressing Esc stops the task but leaves any changes in place.
 
-## 模型配置
+## Model configuration
 
-在对话中输入 `/login` 连接 ChatGPT、API 服务或自定义网关，用 `/model` 切换模型，`/effort` 调整推理强度。配置文件位于 `~/.novi/config.json`，不要把密钥写入其中。
+Type `/login` in a conversation to connect to ChatGPT, an API provider, or a custom gateway. Use `/model` to switch models and `/effort` to adjust reasoning effort. Keep API keys out of the configuration file at `~/.novi/config.json`.
 
 ```sh
-novi status  # 查看当前连接和凭据来源
-novi doctor  # 在本地检查配置，不请求模型服务
+novi status  # Show the active connection and credential source
+novi doctor  # Check local configuration without contacting the model provider
 ```
 
-如果你使用 Magpie，可在仓库根目录运行 [`./scripts/magpie-install.sh`](scripts/magpie-install.sh) 注册插件，然后在 Magpie 中管理模型、技能和 MCP 服务。详见 [Magpie 集成指南](integrations/magpie/README.md)。
+If you use Magpie, run [`./scripts/magpie-install.sh`](scripts/magpie-install.sh) from the repository root to register the plugin. You can then manage models, skills, and MCP servers in Magpie. See the [Magpie integration guide](integrations/magpie/README.md) (in Chinese).
 
-## 日常使用
+## Everyday use
 
 ```sh
-novi                        # 开始新对话
-novi -c                     # 继续当前目录最近的交互会话
-novi --resume               # 从列表选择会话
-novi --ask --trust-project  # 加载项目指令、技能和命令模板，逐条确认工具调用
+novi                        # Start a new conversation
+novi -c                     # Resume the latest interactive session in this directory
+novi --resume               # Choose a session from a list
+novi --ask --trust-project  # Load project instructions, skills, and command templates and approve each tool call
 ```
 
-`--ask` 控制工具执行前是否需要确认。`--trust-project` 允许加载仓库里的指令、技能和命令模板，只在信任的项目中使用。两者可以同时开启。
+`--ask` makes novi prompt you before running each tool. `--trust-project` lets novi load instructions, skills, and command templates from the repository. Use it only in projects you trust. You can combine both flags.
 
-| 对话中 | 作用 |
+| In a conversation | Action |
 | --- | --- |
-| `@` / Ctrl+V | 补全文件路径 / 粘贴截图。项目内的图片路径会作为附件发送 |
-| `!git status` / `!!git status` | 执行本地命令，前者把结果发给模型，后者仅在终端显示 |
-| 滚轮 / PgUp、PgDn | 上翻暂停自动跟随，模型继续输出。滚回底部或按 End 恢复跟随 |
-| Ctrl+O / Ctrl+F | 展开或收起全部工具组 / 搜索对话 |
-| `/model` / Alt+P | 输入名称筛选模型，↑↓ 移动，Enter 确认，Esc 取消。选择 `Use “…”` 可使用列表外的模型 |
-| `/context show` / `/context` | 查看上下文 / 用编辑器修改上下文 |
-| `/new` / `/clear` | 保留原会话，回到欢迎页开始新对话 |
-| `/usage` | 查看会话用量和费用 |
-| `/fork` / `/export` | 在会话副本中继续 / 导出为 HTML 或 Markdown |
-| `/help` / `/exit` | 查看命令和快捷键 / 退出 |
+| `@` / Ctrl+V | Complete a file path or paste a screenshot. novi sends images referenced by paths inside the project as attachments. |
+| `!git status` / `!!git status` | Run a local command. `!` shares the output with the model. `!!` shows it only in the terminal. |
+| Mouse wheel / PgUp, PgDn | Scroll up to pause auto-scroll while the model keeps responding. Scroll to the bottom or press End to resume. |
+| Ctrl+O / Ctrl+F | Expand or collapse all tool groups, or search the conversation. |
+| `/model` / Alt+P | Type to filter models by name. Use ↑↓ to navigate, Enter to select, and Esc to cancel. Choose `Use “…”` to enter a model outside the list. |
+| `/context show` / `/context` | View the context or open it in your editor. |
+| `/new` / `/clear` | Return to the welcome screen to start a new conversation. The previous session stays saved. |
+| `/usage` | View session usage and cost. |
+| `/fork` / `/export` | Continue in a copy of the session or export it as HTML or Markdown. |
+| `/help` / `/exit` | Show commands and shortcuts or quit novi. |
 
-### 查看工具执行过程
+### Inspecting tool calls
 
-工具组默认按操作类型显示摘要，失败时会预览最近的错误。按 Ctrl+O 或点击 `▸ Expand` 展开详情。以下示例省略了各步输出，`›` 表示原生工具，`$` 表示 Bash 命令。
+By default, novi groups tool calls by operation and previews the most recent error if a call fails. When a full diff is available for an `edit` or a file overwrite, `+3 -1` in the summary means three lines added and one removed. Press Ctrl+O or click `▸ Expand` to see the details.
+
+- `read`, `search`, and `ast_search` use the file extension to highlight syntax for supported languages. Line numbers stay gray.
+- In unified diffs for file changes and `git diff` output, green `+` marks additions, red `-` marks deletions, and blue `@@` marks the location of each change. These symbols remain visible when color is off.
+
+In this example, `›` marks a native tool call and `$` marks a Bash command. The output of each step is omitted.
 
 ```text
- ├─ Read 2 files, edited 1 file, ran 1 command
+ ├─ Read 2 files, edited 1 file, ran 1 command · +3 -1
  │  › read "src/main.rs" "tests/runtime.rs"
  │  › edit "src/main.rs"
  │  $ cargo test
 ```
 
-在 macOS 和 Linux 上，Bash 工具和 `!` / `!!` 命令不共享 novi 的控制终端。需要交互输入的程序请在单独的终端里运行。
+On macOS and Linux, the Bash tool and `!` / `!!` commands run without access to novi's controlling terminal. Run programs that require interactive input in a separate terminal.
 
-### 保存与恢复会话
+### Saving and resuming sessions
 
-如提示 `session in use`，请等原任务完成，在原终端输入 `/exit` 退出，再用 `novi --resume 会话ID` 恢复。按 Esc 只停止当前任务，不会释放会话锁。
+If you see `session in use`, wait for the original task to finish, type `/exit` in the original terminal, then run `novi --resume <session-id>`. Pressing Esc stops the current task but keeps the session locked.
 
-会话保存在 `~/.novi/sessions/`。分支只复制会话，不复制项目文件。上下文接近窗口上限时，novi 会尝试生成摘要，可能产生额外费用。
+novi stores sessions in `~/.novi/sessions/`. Forking copies only the conversation and leaves project files in place. When the conversation approaches the model's context limit, novi tries to summarize it. This may incur additional charges.
 
-## 原生工具
+## Native tools
 
-novi 内置 8 个在进程内运行的工具，无需另装 `rg`、`fd` 或 `ast-grep`。模型可以在一次响应中请求多个操作，novi 按顺序执行后一起回传结果。构建、测试、Git 等任务仍通过 Bash 执行。
+novi includes eight tools that run in the same process. You don't need to install `rg`, `fd`, or `ast-grep` separately. The model can request multiple operations in a single response. novi runs them in order and returns the results together. Builds, tests, and Git commands still run through Bash.
 
-例如，在 novi 仓库里，你可以这样问：
+For example, try this prompt in the novi repository.
 
-> 先列出 `src/agent.rs` 的代码结构，再只读 `turn` 函数，解释它如何处理工具调用。
+> Outline `src/agent.rs`, then read just the `turn` function and explain how it handles tool calls.
 
-`symbols` 给出声明和行号范围，`read` 据此读取目标代码，模型不必先接收整份文件。
+`symbols` lists declarations and their line ranges so the model can use `read` to fetch just the relevant code.
 
-| 工具 | 用法 |
+| Tool | What it does |
 | --- | --- |
-| `search` | 使用 ripgrep 的 Rust 库搜索正则或字面量。支持文件过滤、上下文、文件名和匹配行计数 |
-| `glob` | 用 `globset` 匹配文件名或路径，支持 `**/*.rs` 等模式 |
-| `ast_search` | 用 ast-grep 匹配代码结构，例如 Rust 的 `$X.unwrap()`，不匹配注释中的同名调用 |
-| `symbols` | 用 Tree-sitter 列出单个文件的声明名称、层级及起止行号。`offset` 从第 1 个符号开始，`limit` 默认 200 |
-| `read` | 带行号读取 UTF-8 文本，可指定起始行及行数，一次最多读 16 个文件 |
-| `edit` | 依次精确替换一或多处文本。每处必须唯一匹配，全部通过后才保存。用 `similar` 返回差异 |
-| `write` | 在已有目录中新建文件。覆盖已有文件需要先读取并显式指定 `overwrite=true` |
-| `view_image` | 把项目内的 PNG、JPEG、GIF 或 WebP 快照附到下一次模型请求，每轮最多 8 张 |
+| `search` | Searches for regular expressions or literal text using ripgrep's Rust libraries. Supports file filters, surrounding context, file names, and counts of matching lines. |
+| `glob` | Matches file names or paths against patterns such as `**/*.rs` using `globset`. |
+| `ast_search` | Matches code structure with ast-grep. For example, the Rust pattern `$X.unwrap()` skips calls inside comments. |
+| `symbols` | Uses Tree-sitter to list declarations, nesting, and line ranges in one file. `offset` starts at 1 and `limit` defaults to 200. |
+| `read` | Reads up to 16 UTF-8 files at once with line numbers. You can specify the starting line and number of lines. |
+| `edit` | Applies exact text replacements in order. Each match must be unique. Saves only if all replacements succeed and returns a diff generated by `similar`. |
+| `write` | Creates a file in an existing directory. Overwriting a file requires a prior read and an explicit `overwrite=true`. |
+| `view_image` | Attaches snapshots of PNG, JPEG, GIF, or WebP files in the project to the next model request, up to eight images per turn. |
 
-### 代码结构与语言支持
+### Code structure and language support
 
-`ast_search` 和 `symbols` 支持 17 种语言：Rust、JavaScript、TypeScript、TSX、Python、Go、Java、C、C++、C#、Swift、GDScript、Lua、CSS、HTML、JSON 和 Bash。`ast_search` 需要指定 `language`；`symbols` 默认按扩展名推断，也可手动指定。
+`ast_search` and `symbols` support 17 languages including Rust, JavaScript, TypeScript, TSX, Python, Go, Java, C, C++, C#, Swift, GDScript, Lua, CSS, HTML, JSON, and Bash. `ast_search` requires a `language` argument. `symbols` infers the language from the file extension unless you specify one.
 
-搜索 GDScript 时，`print($X)` 中的 `$X` 是模式变量，`$Sprite2D` 和 `$HUD/Score` 按 Godot 节点路径匹配。单独的全大写节点名需要转义，如 `\$HUD.hide()`，对应 JSON 字符串为 `"\\$HUD.hide()"`。
+In GDScript searches, `$X` in `print($X)` is a pattern variable. `$Sprite2D` and `$HUD/Score` match Godot node paths. Escape a standalone uppercase node name as in `\$HUD.hide()` or `"\\$HUD.hide()"` in JSON.
 
-### 文件访问与写入保护
+### File access and write safeguards
 
-- 原生工具使用项目相对路径，拒绝 `..`、符号链接、`.env` 和常见凭据文件。文本文件上限为 4 MB。
-- 目录搜索遵循 `.gitignore`，默认跳过隐藏文件和常见构建目录。
-- 修改已有文件前先用 `read` 读取。写入时校验内容指纹，若文件已被外部修改则拒绝覆盖；校验通过后用同目录临时文件替换。重启 novi 后需重新读取。
+- Native tools use project-relative paths and reject `..`, symbolic links, `.env`, and common credential files. Text files are limited to 4 MB.
+- Directory searches respect `.gitignore` and skip hidden files and common build directories by default.
+- Use `read` before modifying an existing file. Before writing, novi checks the file's content fingerprint and refuses to overwrite a file that has changed since the last read. If the check passes, novi replaces the file using a temporary file in the same directory. Read the file again after restarting novi.
 
-配置的 `pre_bash` 和 `post_bash` 钩子也会收到原生调用。`tool` 字段标明工具名，`command` 对 Bash 保留原命令，对原生工具则为工具名加完整 JSON 参数。钩子应将其作为数据处理，避免执行或记录其中的敏感内容。
+Configured `pre_bash` and `post_bash` hooks also receive native tool calls. The `tool` field identifies the tool. For Bash, `command` contains the original command. For native tools, it contains the tool name followed by the full JSON arguments. Treat this field as data. Avoid executing its contents or logging sensitive values.
 
-## MCP 服务
+## MCP servers
 
-在对话中输入 `/mcp` 浏览工具，也可以在终端管理服务：
-
-```sh
-novi mcp list        # 列出已配置的服务，不启动服务
-novi mcp add --help  # 查看 stdio 和 HTTP 服务的接入参数
-novi mcp tools demo  # 查看工具列表，将 demo 换成已配置的服务名
-```
-
-远程地址需要 HTTPS，本机回环地址也可使用 HTTP。配置中的环境变量和请求头支持 `${NAME}` 或 `${env:NAME}`，例如 `Bearer ${MCP_TOKEN}`。
-
-## 脚本调用
+Type `/mcp` in a conversation to browse tools. You can also manage servers from the terminal.
 
 ```sh
-novi -p '解释 Rust 的 Result 类型'
-printf '解释 Rust 的 Result 类型\n' | novi -p - --json
+novi mcp list        # List configured servers without starting them
+novi mcp add --help  # Show connection options for stdio and HTTP servers
+novi mcp tools demo  # Replace demo with a configured server name to list its tools
 ```
 
-`-p` 执行一次后退出，最终答案写入 stdout，进度和错误写入 stderr。加 `--json` 后 stdout 改为逐行 JSON 事件。
+Remote URLs require HTTPS. Loopback addresses also support HTTP. Environment variables and headers in the configuration support `${NAME}` and `${env:NAME}` substitutions, such as `Bearer ${MCP_TOKEN}`.
 
-`-p` 或管道输入默认禁止执行工具，包括只读工具。需要访问项目时可显式传入 `--yes`，但这也会允许写文件和执行无沙箱的 Bash 命令。
+## Scripting
 
-更多选项见 `novi --help`。开发与测试见 [AGENTS.md](AGENTS.md)。
+```sh
+novi -p 'Explain the Result type in Rust'
+printf 'Explain the Result type in Rust\n' | novi -p - --json
+```
 
-项目参考了 [FreeHand](https://github.com/microsoft/FreeHand) 和 pi-mono，许可见 [LICENSE-FreeHand](LICENSE-FreeHand) 和 [LICENSE-pi-mono](LICENSE-pi-mono)。
+`-p` runs a single task and exits. novi writes the final answer to stdout and progress and errors to stderr. With `--json`, stdout carries one JSON event per line.
+
+With `-p` or piped input, novi disables all tools by default, including read-only tools. To grant project access, pass `--yes`. This also allows file writes and unsandboxed Bash commands.
+
+Run `novi --help` for more options. See [AGENTS.md](AGENTS.md) (in Chinese) for development and testing instructions.
+
+novi draws on [FreeHand](https://github.com/microsoft/FreeHand) and pi-mono. See [LICENSE-FreeHand](LICENSE-FreeHand) and [LICENSE-pi-mono](LICENSE-pi-mono) for their respective licenses.
