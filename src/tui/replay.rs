@@ -93,7 +93,10 @@ pub fn replay(session: &Session) -> Result<()> {
                 let text = content_text(&item["content"]);
                 let text = match item["source"].as_str() {
                     Some("queue") => format!("Queued · {text}"),
-                    Some("shell") => format!("Shared shell · {text}"),
+                    Some("shell") => {
+                        let (body, time) = tools::split_exit(&text);
+                        format!("Shared shell{} · {body}", tools::clock(time))
+                    }
                     _ => text,
                 };
                 steps.push(Step::User(text, labels));

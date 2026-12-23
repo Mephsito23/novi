@@ -858,7 +858,7 @@ async fn private_shell_never_reaches_session_or_model_and_shared_waits() {
         p.master,
         &[
             ("Ask novi anything", "!!echo private-only\r"),
-            ("exit 0,", "!echo shared-value\r"),
+            ("Ask novi anything", "!echo shared-value\r"),
             ("with your next message", "what happened?\r"),
             ("Done in", "\x04"),
         ],
@@ -874,6 +874,7 @@ async fn private_shell_never_reaches_session_or_model_and_shared_waits() {
     assert_eq!(out.stdout, b"ok\n");
     let input = req[0]["input"].to_string();
     assert!(input.contains("shared-value") && !input.contains("private-only"));
+    assert!(input.contains("[exit 0,") && !log.contains("[exit "));
     let root = transcript_path(home.path());
     for file in fs::read_dir(root.parent().unwrap()).unwrap().flatten() {
         assert!(
@@ -983,7 +984,7 @@ async fn click_command_tail_toggles_only_that_group_without_rerunning_it() {
         &[
             ("Ask novi anything", "go\r"),
             ("Done in", ""),
-            // The control follows the exit status in both states.
+            // The control follows the last visible output row in both states.
             ("Ask novi anything", "\x1b[<0;25;15M\x1b[<0;25;15m"),
             ("▾ Collapse", "\x1b[<0;25;15M\x1b[<0;25;15m"),
             ("▸ Expand", "\x04"),
@@ -1179,7 +1180,6 @@ async fn tool_batches_expand_and_collapse_together() {
                 "\x1b[38;2;156;156;161mRan \x1b[0m",
                 "\x1b[1;38;2;156;156;161m3\x1b[0m",
                 "\x1b[38;2;156;156;161m commands\x1b[0m",
-                "\x1b[38;2;255;107;107m · 1 failed\x1b[0m",
             ))
             && log.contains("first-body")
             && log.contains("\x1b[38;2;156;156;161m检查隔离环境\x1b[0m")
@@ -1188,8 +1188,8 @@ async fn tool_batches_expand_and_collapse_together() {
             && log.contains("\x1b[38;2;156;156;161mbroken\x1b[0m")
             && log
                 .contains("\x1b[38;2;85;85;92m │    \x1b[0m\x1b[38;2;156;156;161m续行内容\x1b[0m")
-            && log.contains("\x1b[38;2;156;156;161m[exit 3,")
-            && !log.contains("\x1b[38;2;255;107;107m[exit 3,"),
+            && !log.contains("[exit ")
+            && !log.contains("1 failed"),
         "{log}"
     );
 }
@@ -2467,7 +2467,7 @@ async fn busy_shell_has_independent_approval_and_private_output() {
             ("[y/N]", "n\r"),
             ("Bash denied", "!!echo hidden-value\r"),
             ("[y/N]", "y\r"),
-            ("[exit 0,", "!echo included-value\r"),
+            ("hidden-value", "!echo included-value\r"),
             ("[y/N]", "y\r"),
             ("Shared at the next step", "!!touch proceed\r"),
             ("[y/N]", "y\r"),
@@ -2495,6 +2495,7 @@ async fn busy_shell_has_independent_approval_and_private_output() {
     assert!(!input.contains("hidden-value") && !input.contains("denied"));
     assert_eq!(input.matches("I ran this command myself").count(), 1);
     assert!(input.contains("included-value"));
+    assert!(!log.contains("[exit "));
 }
 
 #[tokio::test]
@@ -3028,7 +3029,7 @@ async fn first_message_uses_interactive_dispatch() {
         } else if first == "/help" {
             assert!(log.contains("Ctrl+U"));
         } else {
-            assert!(log.contains("[exit 0,"));
+            assert!(log.contains("already-local") && !log.contains("[exit "));
         }
     }
 }
@@ -3346,7 +3347,7 @@ echo 'fresh-skill' > "$HOME/.novi/skills/newskill/SKILL.md"
         p.master,
         &[
             ("Ask novi anything", "!!bash add\r"),
-            ("[exit 0,", "/newcmd task\r"),
+            ("Ask novi anything", "/newcmd task\r"),
             ("first result", "/NewSKILL task\r"),
             ("second result", "\x04"),
         ],
@@ -3568,7 +3569,7 @@ async fn recalled_commands_exclude_private_shell_login_and_other_directories() {
         p.master,
         &[
             ("Ask novi anything", "!!echo private-demo\r"),
-            ("exit 0,", "/trust\r"),
+            ("Ask novi anything", "/trust\r"),
             ("--trust-project", "\x04"),
         ],
     );

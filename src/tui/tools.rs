@@ -8,6 +8,30 @@ use crate::style::{
 pub(super) const EXPAND: &str = "▸ Expand";
 pub(super) const COLLAPSE: &str = "▾ Collapse";
 
+// Only the final, generated status line is metadata. Keep timeouts, hook
+// errors, interruptions and any similar-looking command output visible.
+pub(super) fn split_exit(output: &str) -> (&str, &str) {
+    let (body, tail) = output.rsplit_once('\n').unwrap_or(("", output));
+    if let Some((_, time)) = tail
+        .strip_prefix("[exit ")
+        .and_then(|s| s.strip_suffix(']'))
+        .and_then(|s| s.rsplit_once(", "))
+        && let Some(seconds) = time.strip_suffix('s').and_then(|s| s.parse::<f64>().ok())
+        && seconds.is_finite()
+    {
+        return (body, if seconds >= 1.0 { time } else { "" });
+    }
+    (output, "")
+}
+
+pub(super) fn clock(time: &str) -> String {
+    if time.is_empty() {
+        String::new()
+    } else {
+        format!(" · {time}")
+    }
+}
+
 pub(super) fn command_preview(cmd: &str, width: usize) -> String {
     let mut lines = cmd.trim().lines();
     let mut first = single(lines.next().unwrap_or_default());
@@ -135,7 +159,7 @@ impl Group {
         let mut counts = [0; 10];
         let (mut added, mut removed) = (0usize, 0usize);
         let mut complete = true;
-        let mut failed = 0;
+        let mut has_error = false;
         let mut stopped = 0;
         let mut details = String::new();
         let mut problem = None;
@@ -159,19 +183,22 @@ impl Group {
             let running = self.running && idx + 1 == self.calls.len();
             let interrupted =
                 output.starts_with("[interrupted;") || output.starts_with("[stopped;");
-            let mut lines = output.lines();
-            let status = lines.next_back();
-            let ok = status.is_some_and(|s| s.starts_with("[exit 0,"));
+            let ok = output
+                .lines()
+                .next_back()
+                .is_some_and(|s| s.starts_with("[exit 0,"));
+            let (body, time) = split_exit(output);
+            let lines = body.lines();
             let changed = ok && matches!(display.name, "edit" | "write");
             if running || ok || display.name == "bash" {
                 let (kind, n) = classify(display);
                 counts[kind] += n;
             }
             stopped += usize::from(interrupted);
-            failed += usize::from(!running && !ok && !interrupted);
+            has_error |= !running && !ok && !interrupted;
             if !expanded && !changed {
                 // Keep the most recent failure visible even if later calls succeeded.
-                if !running && !ok && (!interrupted || failed == 0) {
+                if !running && !ok && (!interrupted || !has_error) {
                     problem = Some(&self.calls[idx]);
                 }
                 continue;
@@ -183,7 +210,13 @@ impl Group {
                 }
                 details += &lead;
                 details += &display.prompt(ui);
-                details += &display.command.replace('\n', &indent);
+                let mut command = display.command.split('\n');
+                details += command.next().unwrap_or_default();
+                details += &ui.paint(Dim, &clock(time));
+                for line in command {
+                    details += &indent;
+                    details += line;
+                }
             }
             if ok && matches!(display.name, "read" | "search" | "ast_search") {
                 render_source(ui, lines, &indent, &mut details);
@@ -213,24 +246,28 @@ impl Group {
                     }
                 }
             }
-            if expanded && let Some(status) = status {
-                details += &indent;
-                let status = display.status(status);
-                let tone = if ok || interrupted || status.starts_with("[exit ") {
-                    Dim
-                } else {
-                    Error
-                };
-                details += &ui.paint(tone, &status);
-            }
         }
         if let Some(call) = problem {
             let room = width.saturating_sub(6);
             details += &lead;
             details += &call.display.prompt(ui);
-            details += &command_preview(&call.display.command, room);
-            let mut lines = call.output.lines();
-            let status = lines.next_back();
+            let (body, time) = split_exit(&call.output);
+            let clock = clock(time);
+            details += &command_preview(
+                &call.display.command,
+                room.saturating_sub(clock.chars().count()),
+            );
+            details += &ui.paint(Dim, &clock);
+            let mut lines = body.lines();
+            let timeout = if lines
+                .clone()
+                .next_back()
+                .is_some_and(|s| s.starts_with("[killed after "))
+            {
+                lines.next_back()
+            } else {
+                None
+            };
             let mut preview: Vec<_> = lines
                 .by_ref()
                 .take(2)
@@ -255,15 +292,9 @@ impl Group {
                 details += &indent;
                 details += &ui.paint(Dim, &fit(&line, room));
             }
-            if let Some(status) = status {
-                let status = call.display.status(status);
+            if let Some(timeout) = timeout {
                 details += &indent;
-                let tone = if failed == 0 || status.starts_with("[exit ") {
-                    Dim
-                } else {
-                    Error
-                };
-                details += &ui.paint(tone, &fit(&status, room));
+                details += &ui.paint(Error, &fit(timeout, room));
             }
         }
         let mut summary = ui.paint(Rule, " ├─ ");
@@ -326,8 +357,11 @@ impl Group {
         if self.running {
             summary.push('…');
         }
-        if failed > 0 {
-            summary += &ui.paint(Error, &format!(" · {failed} failed"));
+        if !expanded
+            && problem.is_none()
+            && let [call] = self.calls.as_slice()
+        {
+            summary += &ui.paint(Dim, &clock(split_exit(&call.output).1));
         }
         summary + &details
     }
@@ -418,7 +452,7 @@ mod tests {
                 details.contains(&format!("› {name} \"demo.rs\"")),
                 "{details}"
             );
-            assert!(details.contains("Done · 0.1s"));
+            assert!(!details.contains("0.1s") && !details.contains("Done ·"));
             assert!(
                 !details.contains("$ ")
                     && !details.contains("private-body")
@@ -512,9 +546,10 @@ mod tests {
         g.push(display, "permission denied\n[exit 1, 0.1s]", None);
         let preview = g.render(plain(), 80);
         assert!(
-            preview.contains("1 failed")
+            !preview.contains("failed")
                 && preview.contains("› write demo")
-                && preview.contains("Failed · 0.1s")
+                && preview.contains("permission denied")
+                && !preview.contains("0.1s")
         );
         assert!(!preview.contains("Wrote"));
         g.push(bash("read name"), "[exit 0, 0s]", None);
@@ -577,7 +612,7 @@ mod tests {
         );
         assert_eq!(
             group.render(plain(), 80),
-            " ├─ Ran 1 command · 1 failed\n │  $ python3 - <<'PY' …\n │    one\n │      two …\n │    [exit 101, 6.8s]"
+            " ├─ Ran 1 command\n │  $ python3 - <<'PY' … · 6.8s\n │    one\n │      two …"
         );
         group.expanded = true;
         let expanded = group.render(plain(), 80);
@@ -585,16 +620,52 @@ mod tests {
         assert!(expanded.contains(" │        one\n │          two\n │        three"));
     }
     #[test]
-    fn failed_exit_status_is_muted_in_both_views() {
+    fn only_durations_of_at_least_one_second_appear_beside_commands() {
         let mut ui = plain();
         ui.live = true;
+        for (millis, suffix) in [(900, ""), (999, ""), (1000, " · 1.0s"), (7400, " · 7.4s")] {
+            let mut group = Group::default();
+            let status = crate::bash::exit_status(101, std::time::Duration::from_millis(millis));
+            group.push(bash("cargo test"), &format!("failure\n{status}"), None);
+            for expanded in [false, true] {
+                group.expanded = expanded;
+                let output = group.render(ui, 80);
+                assert_eq!(
+                    clean(&output),
+                    format!(" ├─ Ran 1 command\n │  $ cargo test{suffix}\n │    failure")
+                );
+                assert!(output.contains(&ui.paint(Dim, suffix)));
+            }
+        }
         let mut group = Group::default();
-        group.push(bash("cargo test"), "failure\n[exit 101, 10.6s]", None);
-        for expanded in [false, true] {
-            group.expanded = expanded;
-            let output = group.render(ui, 80);
-            assert!(output.contains(&ui.paint(Dim, "[exit 101, 10.6s]")));
-            assert!(output.contains("1 failed"));
+        group.push(bash("check"), "[exit 0, 1.2s]", None);
+        group.expanded = true;
+        assert_eq!(
+            group.render(plain(), 80),
+            " ├─ Ran 1 command\n │  $ check · 1.2s"
+        );
+    }
+    #[test]
+    fn exit_metadata_does_not_hide_errors_or_literal_output() {
+        let mut group = Group::default();
+        group.push(bash("job"), "[exit 1, 2.0s]\n[exit 0, 1.2s]", None);
+        assert_eq!(group.render(plain(), 80), " ├─ Ran 1 command · 1.2s");
+        group.expanded = true;
+        assert!(
+            group
+                .render(plain(), 80)
+                .ends_with("$ job · 1.2s\n │    [exit 1, 2.0s]")
+        );
+        for output in [
+            "one\ntwo\nthree\n[killed after 5s timeout; effects unknown]",
+            "pre_bash rejected; command not run",
+        ] {
+            let note = output.lines().next_back().unwrap();
+            group.push(bash("job"), output, None);
+            for expanded in [false, true] {
+                group.expanded = expanded;
+                assert!(group.render(plain(), 80).contains(note));
+            }
         }
     }
     #[test]
@@ -608,12 +679,12 @@ mod tests {
         );
         group.push(bash("third"), "ok\n[exit 0, 0s]", None);
         let preview = group.render(plain(), 80);
-        assert!(preview.contains("2 failed") && preview.contains("$ second"));
+        assert!(!preview.contains("failed") && preview.contains("$ second"));
         assert!(
             !preview.contains("first") && !preview.contains("hidden"),
             "{preview}"
         );
-        assert!(preview.contains("line one\n │    line two …") && preview.contains("[exit 2,"));
+        assert!(preview.contains("line one\n │    line two …") && !preview.contains("[exit "));
         group.expanded = true;
         let full = group.render(plain(), 80);
         assert!(full.contains("first") && full.contains("hidden") && full.contains("$ third"));
@@ -627,7 +698,7 @@ mod tests {
         g.push(bash("false"), "oops\n[exit 1, 0.0s]", None);
         let s = g.render(plain(), 80);
         assert!(s.contains("Read 2 files, searched for 1 pattern, listed 1 directory"));
-        assert!(s.contains("1 failed") && s.contains("oops") && !s.contains("body"));
+        assert!(!s.contains("1 failed") && s.contains("oops") && !s.contains("body"));
         g.expanded = true;
         assert_eq!(g.render(plain(), 80).matches("body").count(), 3);
     }

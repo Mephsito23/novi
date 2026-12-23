@@ -161,7 +161,7 @@ async fn dispatch(task: &str, yes: bool, key: Option<&str>, output_limit: usize)
                 _=rx=>anyhow::bail!("Shell stopped · check for partial changes"),
                 output=SIDE_SHELL.scope((),crate::bash::execute(cmd,None,120,key))=>output?,
             };
-            line!("{}", clean(&crate::bash::for_model(output.clone())));
+            shell_output(output.clone());
             if !private {
                 let output = crate::bash::truncate_middle(output, output_limit, None);
                 let mut msg = format!("I ran this command myself:\n$ {cmd}\n{output}");

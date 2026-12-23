@@ -193,6 +193,28 @@ macro_rules! line {
 }
 pub(crate) use line;
 
+pub fn shell_output(output: String) {
+    let output = crate::bash::for_model(output);
+    if !active() {
+        line!("{}", clean(&output));
+        return;
+    }
+    let (body, time) = tools::split_exit(&output);
+    with(|v| {
+        if !time.is_empty() {
+            if v.side_stop.is_some() {
+                v.screen
+                    .append(&(v.ui.paint(Dim, &format!("  Local shell · {time}")) + "\n"));
+            } else {
+                v.screen.prompt_time(time);
+            }
+        }
+        if !body.is_empty() {
+            v.screen.append(&(clean(body) + "\n"));
+        }
+    });
+}
+
 pub fn vim(arg: &str) -> Result<bool> {
     VIEW.try_with(|v| {
         let mut v = v.borrow_mut();
@@ -490,6 +512,8 @@ impl Queued {
     pub fn display(&self) -> &str {
         if self.custom {
             &self.message
+        } else if self.draft.shared_shell {
+            tools::split_exit(&self.draft.text).0
         } else {
             &self.draft.text
         }
@@ -2060,7 +2084,7 @@ impl View {
             if height > 10 {
                 lines.push(ui.paint(Rule, " ┆"));
             }
-            let elapsed = crate::ui::duration(self.started.elapsed());
+            let elapsed = self.started.elapsed();
             let pulse = ui.tint(
                 "●",
                 0.675
@@ -2078,7 +2102,12 @@ impl View {
             } else {
                 self.phase
             };
-            let mut tail = format!("  {elapsed}");
+            let mut tail =
+                if elapsed.as_secs() == 0 && (tool.is_some() || self.phase == "Running Bash") {
+                    String::new()
+                } else {
+                    format!("  {}", crate::ui::duration(elapsed))
+                };
             let mut available = width.saturating_sub(4 + label.width() + tail.width());
             let mut extra = |s: &str| {
                 if s.width() <= available {
@@ -2126,7 +2155,12 @@ impl View {
                 && !self.screen.live_expanded()
             {
                 if let Some(display) = tool {
-                    let clock = format!(" · {}", crate::ui::duration(self.phase_time.elapsed()));
+                    let elapsed = self.phase_time.elapsed();
+                    let clock = if elapsed.as_secs() == 0 {
+                        String::new()
+                    } else {
+                        tools::clock(&crate::ui::duration(elapsed))
+                    };
                     let label = tools::command_preview(
                         &display.command,
                         width.saturating_sub(6 + clock.width()),

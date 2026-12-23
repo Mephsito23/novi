@@ -119,6 +119,17 @@ pub(crate) async fn confirm_message(msg: String) -> Result<bool> {
     }
 }
 
+pub(crate) fn exit_status(code: impl std::fmt::Display, elapsed: Duration) -> String {
+    // Do not round a sub-second command up across the TUI's one-second threshold.
+    let millis = elapsed.as_millis();
+    let time = if (950..1000).contains(&millis) {
+        format!("0.{millis}")
+    } else {
+        format!("{:.1}", elapsed.as_secs_f64())
+    };
+    format!("[exit {code}, {time}s]")
+}
+
 pub async fn execute(
     command: &str,
     dir: Option<&Path>,
@@ -225,10 +236,7 @@ pub(crate) async fn run_command(
                 .code()
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| status.to_string());
-            (
-                format!("[exit {code}, {:.1}s]", start.elapsed().as_secs_f64()),
-                status.code(),
-            )
+            (exit_status(code, start.elapsed()), status.code())
         }
         Err(_) => (
             format!("[killed after {seconds}s timeout; effects unknown]"),

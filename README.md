@@ -132,7 +132,7 @@ By default, novi includes project skill names, descriptions, and paths in the mo
 
 ### Inspecting tool calls
 
-By default, novi groups tool calls by operation and previews the most recent error if a call fails. When a full diff is available for an `edit` or a file overwrite, `+3 -1` in the summary means three lines added and one removed. Press Ctrl+O or click `▸ Expand` to see the details.
+By default, novi groups tool calls by operation and previews the most recent error without separate exit codes or failure counts. Commands that take at least one second show their duration next to the command. When a full diff is available for an `edit` or a file overwrite, `+3 -1` in the summary means three lines added and one removed. Press Ctrl+O or click `▸ Expand` to see the details.
 
 - `read`, `search`, and `ast_search` use the file extension to highlight syntax for supported languages. Line numbers stay gray.
 - In unified diffs for file changes and `git diff` output, green `+` marks additions, red `-` marks deletions, and blue `@@` marks the location of each change. These symbols remain visible when color is off.
@@ -143,7 +143,7 @@ In this example, `›` marks a native tool call and `$` marks a Bash command. Th
  ├─ Read 2 files, edited 1 file, ran 1 command · +3 -1
  │  › read "src/main.rs" "tests/runtime.rs"
  │  › edit "src/main.rs"
- │  $ cargo test
+ │  $ cargo test · 7.4s
 ```
 
 On macOS and Linux, the Bash tool and `!` / `!!` commands run without access to novi's controlling terminal. Run programs that require interactive input in a separate terminal.

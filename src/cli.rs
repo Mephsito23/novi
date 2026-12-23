@@ -832,7 +832,7 @@ impl Console {
                 .activity("Running Bash")
                 .wait(crate::bash::execute(cmd, None, 120, None))
                 .await?;
-            tui::line!("{}", clean(&crate::bash::for_model(output)));
+            tui::shell_output(output);
             return Ok(());
         }
         self.agent()?.shell(cmd).await

@@ -414,6 +414,20 @@ impl Screen {
         self.push(rendered, Some(Message::Prompt));
         self.trim_log();
     }
+    pub fn prompt_time(&mut self, time: &str) {
+        if let Some((&at, _)) = self
+            .messages
+            .iter()
+            .rev()
+            .find(|(_, m)| matches!(m, Message::Prompt))
+        {
+            self.log[at] += &self
+                .ui
+                .paint(crate::style::Tone::Dim, &super::tools::clock(time));
+            self.width = 0;
+            self.dirty = true;
+        }
+    }
     pub fn reply(&mut self, raw: String) {
         if raw.is_empty() {
             return;

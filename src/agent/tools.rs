@@ -509,9 +509,9 @@ impl Agent {
             let safe = bash::redact_output(&text);
             (
                 format!(
-                    "{}\n[exit {code}, {:.1}s]",
+                    "{}\n{}",
                     safe.trim_end(),
-                    started.elapsed().as_secs_f64()
+                    bash::exit_status(code, started.elapsed())
                 ),
                 Some(code),
             )

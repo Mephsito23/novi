@@ -233,12 +233,10 @@ impl Agent {
         let cmd = self.model.redact(cmd.to_owned());
         let out = self.model.redact(out);
         let file = bash::archive(&self.session.transcript.dir, &out);
-        if crate::tui::active() {
-            crate::tui::line!("{}", crate::style::clean(&bash::for_model(out.clone())));
-        } else if self.ui.live {
+        if self.ui.live && !crate::tui::active() {
             self.ui.result(&out, None);
         } else {
-            crate::tui::line!("{}", crate::style::clean(&bash::for_model(out.clone())));
+            crate::tui::shell_output(out.clone());
         }
         self.session.start(
             &format!(
