@@ -1,3 +1,4 @@
+pub(crate) mod interactive;
 use crate::{
     agent::Agent,
     config::Config,
@@ -18,7 +19,7 @@ use std::{
 #[derive(Parser)]
 #[command(
     version,
-    about = "Run a task, read one from stdin, or start a conversation.",
+    about = "Start a conversation with an optional first message, or use -p for one task.",
     after_help = "Config: ~/.novi/config.json\nEnvironment: OPENAI_API_KEY, OPENAI_BASE_URL, NOVI_MODEL, NOVI_MAX_TURNS\nType /help in a conversation for local commands."
 )]
 struct Cli {
@@ -247,10 +248,7 @@ async fn pick(ui: Ui) -> Result<String> {
     if tui::active() {
         loop {
             let rows = session::list(all, false)?;
-            ensure!(
-                !rows.is_empty(),
-                "no sessions here; try novi sessions --all"
-            );
+
             let action = tui::read(ui, Footer::idle(""), Some(&rows))
                 .await?
                 .context("cancelled")?
@@ -307,6 +305,47 @@ struct Console {
 }
 
 impl Console {
+    async fn submit_interactive(&mut self, task: &str, draft: tui::Draft) -> Result<()> {
+        if let Err(err) = self.agent() {
+            let missing = err.is::<crate::config::MissingCredential>();
+            tui::failed(self.ui, &err);
+            tui::refill(draft);
+            if missing && let Err(e) = crate::account::change("", true).await {
+                self.ui.notice(&e.to_string());
+            }
+            self.ui
+                .notice("Message not sent · check settings and press Enter to retry");
+            return Ok(());
+        }
+        if let Err(err) = tui::work(false, Box::pin(self.send(task, draft))).await {
+            self.failed(&err)?;
+            if err
+                .downcast_ref::<crate::model::ApiError>()
+                .is_some_and(|api| matches!(api.status, Some(401 | 403)))
+            {
+                self.ui
+                    .notice("Check credentials with /status or /login · use /new to reload");
+            }
+        }
+        Ok(())
+    }
+    fn failed(&mut self, err: &anyhow::Error) -> Result<()> {
+        if let Some(active) = &mut self.active {
+            active.session.recover()?;
+            active.keep_interrupted()?;
+            let note = if err.to_string().starts_with("Interrupted") {
+                "Interrupted"
+            } else {
+                "Turn failed"
+            };
+            if let Err(e) = active.session.receipt(note) {
+                self.ui
+                    .notice(&format!("Could not record turn outcome: {e}"));
+            }
+        }
+        tui::failed(self.ui, err);
+        Ok(())
+    }
     fn switch(&mut self, session: Session, mut config: Config) -> Result<()> {
         if let Some(model) = &self.model {
             config.select(model)?;
@@ -361,106 +400,12 @@ impl Console {
         let arg = arg.trim();
         match cmd {
             "/help" => tui::help(self.ui),
-            "/mcp" => {
-                use crate::extensions::Mcp;
-                let args = arg.split_whitespace().collect::<Vec<_>>();
-                let action = match args.as_slice() {
-                    [] => Mcp::List,
-                    [server, ..] if args.len() <= 2 => Mcp::Tools {
-                        server: server.to_string(),
-                        tool: args.get(1).map(|s| s.to_string()),
-                    },
-                    _ => bail!("usage: /mcp [server [tool]]"),
-                };
-                tui::work(true, async {
-                    tui::line!("{}", serde_json::to_string_pretty(&action.run().await?)?);
-                    Ok(())
-                })
-                .await?;
-            }
+            "/mcp" => interactive::mcp(arg).await?,
             "/login" | "/logout" => crate::account::change(arg, cmd == "/login").await?,
-            "/thinking" => tui::thinking(arg)?,
-            "/effort" => {
-                ensure!(
-                    matches!(
-                        arg,
-                        "minimal" | "low" | "medium" | "high" | "xhigh" | "none" | "default"
-                    ),
-                    "usage: /effort default|none|minimal|low|medium|high|xhigh"
-                );
-                let effort = (arg != "default").then(|| arg.to_owned());
-                if let Some(agent) = &mut self.active {
-                    agent.model.config.reasoning_effort = effort.clone();
-                }
-                self.effort = Some(effort);
-                self.ui.notice(&format!("Effort: {arg}"));
-            }
-            "/model" => {
-                if arg.is_empty() {
-                    let cfg = Config::load()?;
-                    tui::work(true, async {
-                        tui::phase("Loading models");
-                        let models = crate::model::catalog(&cfg).await?;
-                        tui::models(models);
-                        Ok(())
-                    })
-                    .await?;
-                    return Ok(());
-                }
-                if let Some(agent) = &mut self.active {
-                    agent.switch_model(arg)?;
-                } else {
-                    Config::load()?.select(arg)?;
-                }
-                self.model = Some(arg.to_owned());
-                tui::image_budget(arg)?;
-                self.ui.notice(&format!("Model: {arg}"));
-            }
-            "/copy" => {
-                let mut replies = vec![];
-                self.current()?.visit_history(|item| {
-                    if item["role"] == "assistant" {
-                        let text = session::content_text(&item["content"]);
-                        if !text.trim().is_empty() {
-                            replies.push(text);
-                        }
-                    }
-                })?;
-                let code = arg == "code" || arg.starts_with("code ");
-                let n = arg.strip_prefix("code").unwrap_or(arg).trim();
-                let index = if n.is_empty() {
-                    0
-                } else {
-                    n.parse::<usize>()?
-                        .checked_sub(1)
-                        .context("numbering starts at 1")?
-                };
-                let text = if code {
-                    let blocks = crate::markdown::blocks(replies.last().context("no replies")?);
-                    if blocks.len() > 1 && n.is_empty() {
-                        for (i, b) in blocks.iter().enumerate() {
-                            tui::line!(
-                                "  /copy code {}   {}",
-                                i + 1,
-                                crate::style::fit(&crate::style::single(b), 50)
-                            );
-                        }
-                        return Ok(());
-                    }
-                    blocks
-                        .into_iter()
-                        .nth(index)
-                        .context("no such code block")?
-                } else {
-                    replies
-                        .into_iter()
-                        .rev()
-                        .nth(index)
-                        .context("no such reply")?
-                };
-                tui::copy(clean(&text))?;
-                self.ui.notice("Copied");
-            }
+            "/thinking" => tui::thinking(arg).await?,
+            "/effort" => self.effort(arg).await?,
+            "/model" => self.choose_model(arg).await?,
+            "/copy" => interactive::copy(arg, &session::replies(&self.current()?.info)?).await?,
             "/vim" => self
                 .ui
                 .notice(if tui::vim(arg)? { "Vim on" } else { "Vim off" }),
@@ -491,11 +436,7 @@ impl Console {
                         self.model.as_ref().unwrap_or(&cfg.model),
                         cfg.provider.name(),
                         cfg.endpoint.origin().ascii_serialization(),
-                        if cfg.key.is_some() {
-                            "configured"
-                        } else {
-                            "none"
-                        },
+                        cfg.credential,
                         self.project.commands.len()
                     ));
                     return Ok(());
@@ -509,16 +450,20 @@ impl Console {
                     &agent.session.info,
                     agent.model.config.provider.name(),
                 );
+                if agent.model.config.chatgpt {
+                    tui::line!("  ChatGPT plan usage · https://chatgpt.com/settings/usage");
+                }
                 if cmd == "/status" {
                     let cfg = &agent.model.config;
                     tui::line!(
+                        "  Extras        {} MCP servers · {} skills",
+                        crate::config::servers()?.len(),
+                        self.project.commands.values().filter(|c| c.skill).count()
+                    );
+                    tui::line!(
                         "  Gateway       {} · credential {} · {} extensions",
                         cfg.endpoint.origin().ascii_serialization(),
-                        if cfg.key.is_some() {
-                            "configured"
-                        } else {
-                            "none"
-                        },
+                        cfg.credential,
                         self.project.commands.len()
                     );
                 }
@@ -532,22 +477,12 @@ impl Console {
                 });
             }
             "/theme" => {
-                if arg.is_empty() && tui::active() {
-                    tui::pick_theme();
-                    return Ok(());
+                if let Some(ui) = interactive::theme(arg).await? {
+                    self.ui = ui;
+                    if let Some(agent) = &mut self.active {
+                        agent.ui = ui;
+                    }
                 }
-                let theme = match arg {
-                    "light" => Theme::Light,
-                    "dark" => Theme::Dark,
-                    "auto" => Theme::Auto,
-                    _ => bail!("usage: /theme auto|dark|light"),
-                };
-                crate::config::save_preference("theme", arg.into())?;
-                self.ui = Ui::new(theme);
-                if let Some(agent) = &mut self.active {
-                    agent.ui = self.ui;
-                }
-                self.ui.notice(&format!("Theme: {arg} · saved"));
             }
             "/sessions" => {
                 let rows = session::list(arg == "--all", false)?;
@@ -575,14 +510,20 @@ impl Console {
             }
             "/fork" | "/branch" => {
                 let branch = self.current()?.fork()?;
+                let id = branch.info.id.clone();
                 self.switch(branch, Config::load()?)?;
+                self.ui.notice(&format!("Forked into session {id}"));
             }
             "/rename" => self.current()?.rename(arg)?,
-            "/export" => export(
-                self.current()?,
-                (!arg.is_empty()).then(|| arg.into()),
-                false,
-            )?,
+            "/export" => {
+                let session = self.current()?;
+                let target = match arg {
+                    "" if tui::active() => Some(format!("novi-{}.html", session.info.id).into()),
+                    "" | "-" => None,
+                    _ => Some(arg.into()),
+                };
+                export(session, target, false)?;
+            }
             "/context" if tui::active() && arg.is_empty() => {
                 let agent = self
                     .active
@@ -595,6 +536,7 @@ impl Console {
                 let changed = agent.session.transcript.refresh()?;
                 if changed {
                     agent.estimate_context(false);
+                    agent.session.save_info()?;
                 }
                 result?;
                 self.ui.notice(if changed {
@@ -744,7 +686,7 @@ pub async fn run() -> Result<()> {
             Command::Update { rev } => return update(rev, terminal).await,
             Command::Doctor => {
                 let cfg = Config::load()?;
-                ensure!(std::path::Path::new("/bin/bash").is_file(), "missing bash");
+                ensure!(crate::platform::bash().is_file(), "missing bash");
                 println!(
                     "OK · Bash · {} · {} · credential {} · {} MCP servers",
                     crate::style::single(&cfg.model),
@@ -783,7 +725,7 @@ pub async fn run() -> Result<()> {
         "-p needs a task or piped input"
     );
     let json = args.json;
-    let interactive = args.task.is_empty() && terminal;
+    let interactive = terminal && (args.task.is_empty() || io::stdout().is_terminal());
     let app = conversation(args, terminal, max_turns, ui, &label);
     if json {
         return EVENTS
@@ -814,7 +756,17 @@ async fn conversation(
 ) -> Result<()> {
     if tui::active() {
         ui.banner(args.yes);
-        ui.notice(&crate::config::connection_label(args.model.as_deref())?);
+        let connection = crate::config::connection_label(args.model.as_deref())?;
+        ui.notice(&connection);
+        if connection.ends_with(" · no key") {
+            ui.notice("Use /login to set up credentials");
+            if io::stdout().is_terminal()
+                && args.task.is_empty()
+                && let Err(err) = crate::account::change("", true).await
+            {
+                ui.notice(&err.to_string());
+            }
+        }
     }
     let project = crate::project::Project::load(args.trust_project)?;
     tui::project(&project);
@@ -855,10 +807,22 @@ async fn conversation(
         };
         ensure!(!task.trim().is_empty(), "no task given; see novi --help");
         let task = console.project.expand(&task)?.unwrap_or(task);
-        return console.send(&task, tui::Draft::default()).await;
+        if !tui::active() {
+            return console.send(&task, tui::Draft::default()).await;
+        }
+        ui.user(&task);
+        console
+            .submit_interactive(&task, args.task.join(" ").into())
+            .await?;
     }
 
     loop {
+        if let Some(ui) = tui::take_theme() {
+            console.ui = ui;
+            if let Some(agent) = &mut console.active {
+                agent.ui = ui;
+            }
+        }
         let ui = console.ui;
         let draft = if tui::active() {
             if let Some(a) = &console.active {
@@ -869,7 +833,13 @@ async fn conversation(
                 .as_ref()
                 .map(Agent::footer)
                 .unwrap_or_else(|| {
-                    if let Some(name) = console.model.as_deref() {
+                    if console.model.is_none() && console.effort.is_some() {
+                        Footer::idle(
+                            &crate::config::appearance()
+                                .map(|v| v.1)
+                                .unwrap_or_else(|_| label.into()),
+                        )
+                    } else if let Some(name) = console.model.as_deref() {
                         Footer::idle(&crate::config::model_label(
                             name,
                             console.effort.as_ref().and_then(|s| s.as_deref()),
@@ -878,7 +848,14 @@ async fn conversation(
                         Footer::idle(label)
                     }
                 });
-            let Some(line) = tui::read(ui, footer, None).await? else {
+            let read = tui::read(ui, footer, None);
+            tokio::pin!(read);
+            let draft = if let Some(agent) = &mut console.active {
+                tokio::select! {biased;line=&mut read=>line?,_=Box::pin(agent.title_while_idle())=>read.await?}
+            } else {
+                read.await?
+            };
+            let Some(line) = draft else {
                 break;
             };
             if !line.text.trim().is_empty() {
@@ -946,21 +923,24 @@ async fn conversation(
             }
         } else {
             let task = expanded.as_deref().unwrap_or_else(|| literal_task(task));
-            if let Err(err) = tui::work(false, console.send(task, draft)).await {
-                if let Some(active) = &mut console.active {
-                    active.session.recover()?;
-                    active.keep_interrupted()?;
-                }
-                tui::failed(ui, &err);
+            if tui::active() {
+                console.submit_interactive(task, draft).await?;
+            } else if let Err(err) = console.send(task, draft).await {
+                console.failed(&err)?;
             }
         }
     }
     if tui::active()
         && let Some(agent) = &console.active
     {
+        let info = &agent.session.info;
+        let cost = info
+            .cost_usd
+            .map(|n| format!(" · ${n:.4}"))
+            .unwrap_or_default();
         ui.notice(&format!(
-            "Session saved · novi -c resumes it here (or --resume {})",
-            agent.session.info.id
+            "Session saved · {} in · {} out{cost} · novi -c resumes it here (or --resume {})",
+            info.input_tokens, info.output_tokens, info.id
         ));
     }
     Ok(())
@@ -1015,7 +995,7 @@ async fn update(rev: Option<String>, terminal: bool) -> Result<()> {
         read_input(false).await?.trim().eq_ignore_ascii_case("y"),
         "cancelled"
     );
-    let mut child = crate::bash::ProcessGroup(
+    let mut child = crate::bash::ProcessGroup::spawn(
         tokio::process::Command::new("cargo")
             .args([
                 "install", "--locked", "--force", "--git", repo, "--rev", &rev, "novi",
@@ -1029,10 +1009,8 @@ async fn update(rev: Option<String>, terminal: bool) -> Result<()> {
                 )
             }))
             .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .process_group(0)
-            .spawn()?,
-    );
+            .kill_on_drop(true),
+    )?;
     let status = tokio::time::timeout(std::time::Duration::from_secs(900), child.0.wait())
         .await
         .context("update timed out; check the installed version")??;

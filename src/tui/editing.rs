@@ -56,6 +56,9 @@ impl Editor {
     pub(super) fn cut(&mut self, range: Range<usize>, op: char, line: bool) {
         self.register = self.draft.slice(range.clone());
         self.linewise = line;
+        if let Some(key) = self.register_key.take() {
+            self.named.insert(key, (self.register.clone(), line));
+        }
         self.anchor = None;
         if op != 'y' {
             self.save();
@@ -68,6 +71,13 @@ impl Editor {
         }
     }
     pub(super) fn paste_register(&mut self, after: bool) {
+        if let Some(key) = self.register_key.take() {
+            let Some((value, linewise)) = self.named.get(&key) else {
+                return;
+            };
+            self.register = value.clone();
+            self.linewise = *linewise;
+        }
         if self.register.text.is_empty() {
             return;
         }
@@ -102,6 +112,11 @@ impl Editor {
             }
         }
     }
+    pub(super) fn reset_vi_prefix(&mut self) {
+        self.prefix = None;
+        self.register_key = None;
+        self.count = 0;
+    }
     pub(super) fn normal_key(&mut self, code: Key) {
         let c = match code {
             Key::Char(c) => c,
@@ -113,27 +128,78 @@ impl Editor {
             Key::End => '$',
             _ => return,
         };
+        if let Some(prefix) = self.prefix.take() {
+            match prefix {
+                '"' if c.is_ascii_lowercase() => {
+                    self.register_key = Some(c);
+                    return;
+                }
+                'g' if c == 'g' => {
+                    self.draft.pos = 0;
+                }
+                'r' if self.draft.pos < self.draft.line().1 && !c.is_control() => {
+                    self.save();
+                    let at = self.draft.pos;
+                    self.draft.replace(at, self.draft.right(), &c.to_string());
+                    self.draft.pos = at;
+                }
+                _ => {}
+            }
+            self.reset_vi_prefix();
+            return;
+        }
+        if c.is_ascii_digit() && (self.count != 0 || c != '0') {
+            self.count = (self.count * 10 + (c as u8 - b'0') as usize).min(999);
+            return;
+        }
+        if matches!(c, '"' | 'g' | 'r') && self.operator.is_none() {
+            self.prefix = Some(c);
+            return;
+        }
         let op = self.operator.take();
         if let Some((op, inner)) = op {
             if c == 'i' && !inner {
                 self.operator = Some((op, true));
                 return;
             }
+            let n = std::mem::take(&mut self.count).max(1);
             let d = &mut self.draft;
             let (start, end) = d.line();
             let old = d.pos;
             let range = match c {
-                c if c == op => start..(end + 1).min(d.text.len()),
+                c if c == op => {
+                    let stop = d.text[start..]
+                        .match_indices('\n')
+                        .nth(n - 1)
+                        .map_or(d.text.len(), |(i, _)| start + i + 1);
+                    start..stop
+                }
                 'w' if inner => d.inner_word(),
                 'w' | 'e' => {
-                    d.word(true);
-                    if c == 'w' && op != 'c' {
-                        d.skip_spaces();
+                    for i in 0..n {
+                        d.word(true);
+                        if i + 1 < n || c == 'w' && op != 'c' {
+                            d.skip_spaces();
+                        }
                     }
                     old..d.pos
                 }
                 'b' => {
-                    d.word(false);
+                    for _ in 0..n {
+                        d.word(false);
+                    }
+                    d.pos..old
+                }
+                'l' => {
+                    for _ in 0..n {
+                        d.pos = d.right().min(end);
+                    }
+                    old..d.pos
+                }
+                'h' => {
+                    for _ in 0..n {
+                        d.pos = d.left().max(start);
+                    }
                     d.pos..old
                 }
                 '$' => old..end,
@@ -150,6 +216,16 @@ impl Editor {
             self.cut(r, c, self.anchor.is_some_and(|a| a.1));
             return;
         }
+        if matches!(c, 'd' | 'c' | 'y') {
+            self.operator = Some((c, false));
+            return;
+        }
+        let n = std::mem::take(&mut self.count).max(1);
+        if matches!(c, 'h' | 'j' | 'k' | 'l' | 'b' | 'w' | 'e') && n > 1 {
+            for _ in 1..n {
+                self.normal_key(Key::Char(c));
+            }
+        }
         let d = &mut self.draft;
         let (start, end) = d.line();
         match c {
@@ -160,7 +236,6 @@ impl Editor {
                     Some((d.pos, c == 'V'))
                 };
             }
-            'd' | 'c' | 'y' => self.operator = Some((c, false)),
             'p' | 'P' => {
                 if let Some(r) = self.range() {
                     self.save();
@@ -186,6 +261,12 @@ impl Editor {
             'j' | 'k' => {
                 self.vertical(c == 'j');
             }
+            '^' => {
+                d.pos = start;
+                while d.pos < end && d.text[d.pos..].starts_with(char::is_whitespace) {
+                    d.pos = d.right();
+                }
+            }
             '0' => d.pos = start,
             '$' => d.pos = end,
             'G' => d.pos = d.text.len(),
@@ -200,9 +281,14 @@ impl Editor {
                 d.word(true);
                 d.pos = d.left();
             }
-            'x' => {
-                let r = d.pos..d.right();
-                self.cut(r, 'd', false);
+            'x' | 's' => {
+                let old = d.pos;
+                for _ in 0..n {
+                    d.pos = d.right().min(end);
+                }
+                let r = old..d.pos;
+                d.pos = old;
+                self.cut(r, if c == 's' { 'c' } else { 'd' }, false);
             }
             'D' | 'C' => {
                 let r = d.pos..end;
@@ -296,6 +382,22 @@ mod tests {
         assert_eq!(e.draft.expanded(), format!("{text}\nwords"));
         e.restore(false);
         assert_eq!(e.draft.expanded(), format!("{text}\nsecond words"));
+    }
+    #[test]
+    fn counts_and_named_registers_preserve_unicode() {
+        let mut e = Editor {
+            normal: true,
+            draft: Draft::from("你好 a b c".to_owned()),
+            ..Default::default()
+        };
+        for c in "gg\"a2dwdw\"aP".chars() {
+            e.normal_key(Key::Char(c));
+        }
+        assert_eq!(e.draft.text, "你好 a c");
+        for c in "0r好".chars() {
+            e.normal_key(Key::Char(c));
+        }
+        assert_eq!(e.draft.text, "好好 a c");
     }
     #[test]
     fn vertical_motion_restores_wide_column_across_short_rows() {

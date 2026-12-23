@@ -207,6 +207,34 @@ async def call(client: Any, sdk: Any, request: dict, emit: Callable[[dict], Any]
 
 
 
+async def device_login(client, sdk, emit):
+    # SDK 2.0.6 exposes plaintext consent only through its server RPC.
+    from copilot._generated.rpc import _InternalServerRpc
+    api = _InternalServerRpc(await client._started_client()).account.device_code_login
+    flow = await api._begin(sdk.AccountDeviceCodeLoginBeginRequest(host="https://github.com"))
+    step, consent = flow.step, False
+    try:
+        while True:
+            data = step.to_dict()
+            kind, outcome = data.get("kind"), (data.get("result") or {}).get("status")
+            if kind == "completed" and outcome == "completed":
+                flow = None
+                return
+            answer = None
+            if outcome == "needs-plaintext-consent" and not consent:
+                answer = consent = True
+            elif kind == "device-code" and data.get("verificationUri", "").rstrip("/") == "https://github.com/login/device":
+                emit({"login": {"code": data["userCode"]}})
+            elif kind != "awaiting":
+                raise CopilotError("Device login failed")
+            step = await api._advance(sdk.AccountDeviceCodeLoginAdvanceRequest(
+                flow_id=flow.flow_id, allow_plaintext=answer))
+    finally:
+        if flow is not None:
+            with contextlib.suppress(Exception):
+                await api._cancel(sdk.AccountDeviceCodeLoginRequest(flow_id=flow.flow_id))
+
+
 async def main(emit):
     from copilot import CopilotClient, RuntimeConnection
     import copilot.rpc as sdk
@@ -214,6 +242,16 @@ async def main(emit):
     client = CopilotClient(mode="empty", runtime=RuntimeConnection.for_inprocess(
         base_directory=str(Path.home() / ".novi" / "copilot-sdk")))
     try:
+        if request["operation"] in ("login", "logout"):
+            if request["operation"] == "login":
+                if request.get("allow_plaintext") is not True:
+                    raise CopilotError("Storage not authorized")
+                await device_login(client, sdk, emit)
+            else:
+                await client.start()
+                await client.rpc.account.logout_current()
+            emit({"result": {"authenticated": (await client.get_auth_status()).is_authenticated}})
+            return
         if not (await client.get_auth_status()).is_authenticated:
             raise CopilotError("Not authenticated")
         if request["operation"] == "models":

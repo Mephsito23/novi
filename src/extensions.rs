@@ -20,7 +20,7 @@ pub enum Script {
         refresh_s: Option<f64>,
     },
 }
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Clone)]
 #[serde(deny_unknown_fields, default)]
 pub struct Hooks {
     pub on_session_start: Vec<Script>,
@@ -28,7 +28,7 @@ pub struct Hooks {
     pub post_bash: Vec<Script>,
     pub post_turn: Vec<Script>,
 }
-fn program(name: &str) -> Command {
+fn program(name: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut cmd = Command::new(name);
     cmd.env_clear()
         .envs(env::vars_os().filter(|(k, _)| {
@@ -37,7 +37,6 @@ fn program(name: &str) -> Command {
                 Some("PATH" | "HOME" | "LANG" | "TMPDIR" | "USER")
             )
         }))
-        .process_group(0)
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -66,11 +65,12 @@ impl Script {
             "invalid hook or timeout"
         );
         timeout(Duration::from_secs(seconds), async {
-            let mut group = ProcessGroup(
-                program("/bin/bash")
-                    .args(["--noprofile", "--norc", "-c", line])
-                    .spawn()?,
-            );
+            let mut group = ProcessGroup::spawn(program(crate::platform::bash()).args([
+                "--noprofile",
+                "--norc",
+                "-c",
+                line,
+            ]))?;
             let mut input = group.0.stdin.take().context("hook stdin")?;
             let mut output = group.0.stdout.take().context("hook stdout")?.take(65537);
             let data = serde_json::to_vec(payload)?;
@@ -79,9 +79,14 @@ impl Script {
             let (_, read) = tokio::join!(send, output.read_to_end(&mut bytes));
             ensure!(read? <= 65536, "hook output limit exceeded");
             ensure!(group.0.wait().await?.success(), "hook rejected or failed");
-            Ok(crate::style::single(&crate::bash::redact_output(
-                &String::from_utf8_lossy(&bytes),
-            )))
+            let raw = String::from_utf8_lossy(&bytes);
+            let visible = crate::style::clean(&raw);
+            let safe = crate::bash::redact_output(&visible);
+            Ok(if safe == visible {
+                crate::style::status_sgr(&raw)
+            } else {
+                crate::style::single(&safe)
+            })
         })
         .await
         .context("hook timeout")?
@@ -152,7 +157,7 @@ impl Mcp {
 }
 impl Server {
     async fn request(&self, method: &str, params: Value) -> Result<Value> {
-        let mut group = ProcessGroup(program(&self.command).args(&self.args).spawn()?);
+        let mut group = ProcessGroup::spawn(program(&self.command).args(&self.args))?;
         let mut input = group.0.stdin.take().context("MCP stdin")?;
         let mut output =
             BufReader::new(group.0.stdout.take().context("MCP stdout")?.take(4_000_000));

@@ -7,7 +7,7 @@ pub(super) struct Group {
 impl Group {
     pub fn push(&mut self, command: &str, output: &str, description: &str) {
         self.calls
-            .push((single(command), clean(output), single(description)));
+            .push((clean(command), clean(output), single(description)));
     }
     pub fn render(&self, expanded: bool) -> String {
         let mut counts = [0; 4];
@@ -25,11 +25,11 @@ impl Group {
                 if !description.is_empty() {
                     details += &format!("\n │  {description}");
                 }
-                details += &format!("\n │  $ {cmd}");
+                details += &format!("\n │  $ {}", cmd.replace('\n', "\n │    "));
                 let skip = if expanded {
                     0
                 } else {
-                    output.lines().count().saturating_sub(6)
+                    output.lines().count().saturating_sub(9)
                 };
                 if skip > 0 {
                     details += &format!("\n │    … {skip} earlier lines");
@@ -64,6 +64,9 @@ impl Group {
         }
         if failed > 0 {
             summary += &format!(" · {failed} failed");
+        }
+        if !expanded && failed > 3 {
+            details += &format!("\n │    … and {} more failed", failed - 3);
         }
         format!(" ├─ {summary} · Ctrl+O{details}")
     }

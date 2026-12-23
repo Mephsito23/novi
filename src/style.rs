@@ -52,7 +52,7 @@ impl Ui {
     pub fn new(theme: Theme) -> Self {
         let tty = io::stderr().is_terminal();
         let live = tty
-            && env::var("TERM").is_ok_and(|t| !t.is_empty() && t != "dumb")
+            && env::var("TERM").map_or(cfg!(windows), |t| !t.is_empty() && t != "dumb")
             && env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
         let light = match theme {
             Theme::Light => true,
@@ -93,6 +93,9 @@ impl Ui {
 
 // Leave the last column free so an inline redraw cannot trigger autowrap.
 pub fn size() -> (usize, usize) {
+    #[cfg(windows)]
+    let (w, h) = crossterm::terminal::size().unwrap_or_default();
+    #[cfg(unix)]
     let (w, h) = rustix::termios::tcgetwinsize(io::stderr())
         .map(|s| (s.ws_col, s.ws_row))
         .unwrap_or_default();
@@ -171,10 +174,45 @@ pub fn single(s: &str) -> String {
     clean(s).replace(['\n', '\t'], " ")
 }
 
+// Status-line programs are user configured, but their output may include
+// untrusted filenames. Retain only decimal SGR, never OSC or cursor movement.
+pub fn status_sgr(text: &str) -> String {
+    let mut out = String::new();
+    let mut filter = Filter::default();
+    let mut rest = text;
+    while !rest.is_empty() {
+        if matches!(filter, Filter::Text)
+            && let Some(tail) = rest.strip_prefix("\x1b[")
+        {
+            let n = tail
+                .bytes()
+                .take(64)
+                .take_while(|b| b.is_ascii_digit() || *b == b';')
+                .count();
+            if tail[n..].starts_with('m') {
+                out.push_str(&rest[..n + 3]);
+                rest = &tail[n + 1..];
+                continue;
+            }
+        }
+        let n = rest.chars().next().map_or(1, char::len_utf8);
+        out.push_str(&filter.feed(&rest[..n]));
+        rest = &rest[n..];
+    }
+    out.replace(['\n', '\t'], " ").trim_end().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn status_colors_cannot_control_terminal() {
+        assert_eq!(
+            status_sgr("\x1b[31mhi\x1b[0m\x1b[2J\x1b]52;c;secret\x07世界\n"),
+            "\x1b[31mhi\x1b[0m世界"
+        );
+    }
     #[test]
     fn width_and_control_sequences_use_display_cells() {
         assert_eq!(fit("测试AB", 5), "测试…");

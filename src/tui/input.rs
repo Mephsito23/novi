@@ -3,7 +3,6 @@ use anyhow::bail;
 use base64::prelude::*;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use std::{
-    fs,
     io::{Cursor, Read},
     path::Path,
     sync::Arc,
@@ -257,7 +256,10 @@ impl Draft {
                         continue;
                     };
                     let [name] = args.as_slice() else { continue };
-                    let Some(path) = image_path(name) else {
+                    let Some(path) =
+                        image_path(raw.trim_start_matches('@').trim_matches(['\'', '"']))
+                            .or_else(|| image_path(name))
+                    else {
                         continue;
                     };
                     if !crate::project::in_prose(&self.text[..start])
@@ -410,12 +412,31 @@ pub(super) fn image_path(text: &str) -> Option<std::path::PathBuf> {
         return None;
     }
     let path = if let Some(p) = text.strip_prefix("~/") {
-        std::path::PathBuf::from(std::env::var_os("HOME")?).join(p)
+        crate::platform::home().ok()?.join(p)
     } else {
         text.into()
     };
     if path.is_file() {
         return Some(path);
+    }
+    if let [drive, b':', b'\\' | b'/', ..] = text.as_bytes()
+        && drive.is_ascii_alphabetic()
+        && cfg!(target_os = "linux")
+        && std::env::var_os("WSL_DISTRO_NAME").is_some()
+    {
+        let translated = std::path::PathBuf::from(format!(
+            "/mnt/{}/{}",
+            (*drive as char).to_ascii_lowercase(),
+            text[3..].replace('\\', "/")
+        ));
+        return translated.is_file().then_some(translated);
+    }
+    #[cfg(windows)]
+    if let [b'/', drive, b'/', ..] = text.as_bytes()
+        && drive.is_ascii_alphabetic()
+    {
+        let translated = std::path::PathBuf::from(format!("{}:{}", *drive as char, &text[2..]));
+        return translated.is_file().then_some(translated);
     }
     for suffix in ["AM.", "PM."] {
         let alternate = path
@@ -428,18 +449,14 @@ pub(super) fn image_path(text: &str) -> Option<std::path::PathBuf> {
     None
 }
 pub fn project_image(path: &Path, limit: usize) -> Result<String> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let root = std::env::current_dir()?;
+    let root = std::env::current_dir()?.canonicalize()?;
     let actual = path.canonicalize()?;
     ensure!(
         actual.starts_with(&root) && actual.is_file(),
         "image must be a project file"
     );
     let mut data = vec![];
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(&actual)?;
+    let file = crate::platform::private_file().read(true).open(&actual)?;
     ensure!(file.metadata()?.is_file(), "image must be a regular file");
     file.take(20_000_001).read_to_end(&mut data)?;
     prepare(data, limit)
@@ -618,7 +635,7 @@ mod tests {
     fn ignores_secrets_and_generated() {
         let tmp = tempfile::tempdir().unwrap();
         for f in [".gitignore", ".env", "key.pem", "ignore.rs", "main.rs"] {
-            fs::write(tmp.path().join(f), "ignore.rs").unwrap();
+            std::fs::write(tmp.path().join(f), "ignore.rs").unwrap();
         }
         assert_eq!(scan(tmp.path()), ["main.rs"]);
     }

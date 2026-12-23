@@ -57,6 +57,27 @@ pub(super) fn mark(line: &mut String, left: usize, right: usize) {
         );
     }
 }
+pub(super) fn mark_matches(line: &mut String, mut spans: Vec<(usize, usize, bool)>) {
+    if spans.is_empty() {
+        return;
+    }
+    spans.sort_unstable();
+    let text = clean(line);
+    let mut end = 0;
+    line.clear();
+    for (start, stop, current) in spans {
+        let r = range(&text, start, stop);
+        if r.is_empty() || r.start < end {
+            continue;
+        }
+        line.push_str(&text[end..r.start]);
+        line.push_str(if current { "\x1b[1;7m" } else { "\x1b[4;7m" });
+        line.push_str(&text[r.clone()]);
+        line.push_str("\x1b[0m");
+        end = r.end;
+    }
+    line.push_str(&text[end..]);
+}
 impl Selection {
     pub fn mouse(&mut self, m: MouseEvent, lines: &[String], joins: &[bool]) -> Option<String> {
         let at = (m.row as usize, m.column as usize);

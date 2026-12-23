@@ -1,9 +1,17 @@
 //! One task owns the terminal for the whole conversation. Model calls and tools
 //! only publish output; the event loop is the sole reader of terminal input.
 mod appearance;
+mod busy;
+pub use busy::during;
 mod editing;
 mod meter;
+mod picker;
+#[cfg(target_os = "macos")]
+pub use picker::secret;
+pub use picker::{model_picker, pick};
+mod replay;
 mod screen;
+pub use replay::replay;
 mod select;
 mod tools;
 use crate::style::{Tone::*, Ui, clean, fit, single, size};
@@ -30,7 +38,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/branch", "Alias for /fork"),
     ("/rename", "Set the session title"),
     ("/context", "Open transcript in editor · show to inspect"),
-    ("/export", "Export Markdown to a file or stdout"),
+    (
+        "/export",
+        "Save HTML · notes.md for Markdown · - for stdout",
+    ),
     ("/delete", "Move this session to trash"),
     ("/clear", "Start fresh, keep history"),
     ("/status", "Model, context and session usage"),
@@ -39,14 +50,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/copy", "Copy last reply · N or code [N]"),
     ("/thinking", "Reasoning summaries · titles, full or off"),
     ("/mcp", "List MCP servers · /mcp SERVER [TOOL]"),
-    (
-        "/login",
-        "Save environment API key to Keychain · openai or anthropic",
-    ),
-    (
-        "/logout",
-        "Remove API key from Keychain · openai or anthropic",
-    ),
+    ("/login", "Sign in · ChatGPT, Copilot, API keys or gateway"),
+    ("/logout", "Sign out or remove a saved API key"),
     ("/model", "Choose a model · Alt+P"),
     ("/effort", "Set reasoning effort · default to reset"),
     ("/usage", "Session tokens and cost"),
@@ -62,25 +67,6 @@ const COMMANDS: &[(&str, &str)] = &[
 pub fn builtin(cmd: &str) -> bool {
     COMMANDS.iter().any(|(c, _)| cmd == *c)
 }
-pub fn pick_theme() {
-    with(|v| v.editor.draft.set("/theme "));
-}
-pub fn models(names: Vec<String>) {
-    if !active() {
-        for name in names {
-            line!("  {name}");
-        }
-        return;
-    }
-    with(|v| {
-        v.models = names;
-        if v.editor.draft.text.is_empty() {
-            v.editor.draft.set("/model ");
-        } else {
-            v.flash("Model list loaded · use /model after editing");
-        }
-    });
-}
 pub fn image_budget(name: &str) -> Result<()> {
     if active() {
         let limit = crate::config::image_limit(Some(name))?;
@@ -94,43 +80,54 @@ pub fn project(p: &crate::project::Project) {
 pub fn refill(draft: Draft) {
     with(|v| v.editor.draft = draft);
 }
-pub fn suggest(cmd: &str) -> String {
-    if cmd.len() > 48 {
-        return String::new();
+pub fn distance(cmd: &str, name: &str) -> usize {
+    if cmd.len() > 256 || name.len() > 256 {
+        return usize::MAX;
     }
-    let mut best = (3, "");
-    for &(name, _) in COMMANDS {
-        let mut row: Vec<_> = (0..=name.len()).collect();
-        for (i, c) in cmd.bytes().enumerate() {
-            let mut prev = row[0];
-            row[0] = i + 1;
-            for (j, b) in name.bytes().enumerate() {
-                let old = row[j + 1];
-                row[j + 1] = (prev + usize::from(b != c)).min(old.min(row[j]) + 1);
-                prev = old;
-            }
+    let mut row: Vec<_> = (0..=name.len()).collect();
+    for (i, c) in cmd.bytes().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, b) in name.bytes().enumerate() {
+            let old = row[j + 1];
+            row[j + 1] = (prev + usize::from(b != c)).min(old.min(row[j]) + 1);
+            prev = old;
         }
-        best = best.min((row[name.len()], name));
     }
-    if best.0 > 0 && best.0 <= 2 {
-        format!(" Did you mean {}?", best.1)
+    row[name.len()]
+}
+pub fn suggest(cmd: &str) -> String {
+    let mut names: Vec<_> = COMMANDS.iter().map(|r| r.0.to_owned()).collect();
+    with(|v| names.extend(v.commands.keys().cloned()));
+    if let Some((1..=2, name)) = names.iter().map(|name| (distance(cmd, name), name)).min() {
+        format!(" Did you mean {name}?")
     } else {
         String::new()
     }
 }
 pub fn help(ui: Ui) {
-    crate::tui::line!("{}", ui.paint(Bold, "  Commands"));
-    for &(cmd, about) in COMMANDS {
-        crate::tui::line!("  {}  {about}", ui.paint(Accent, &format!("{cmd:<10}")));
+    for group in ["Conversation", "Session", "Model", "Setup"] {
+        line!("{}", ui.paint(Bold, &format!("  {group}")));
+        for &(cmd, about) in COMMANDS {
+            let category = match cmd {
+                "/fork" | "/branch" | "/context" | "/copy" | "/thinking" | "/export"
+                | "/review" | "/init" => "Conversation",
+                "/sessions" | "/new" | "/clear" | "/resume" | "/status" | "/delete" | "/rename"
+                | "/exit" | "/quit" => "Session",
+                "/model" | "/effort" | "/usage" => "Model",
+                _ => "Setup",
+            };
+            if category == group {
+                line!("    {}  {about}", ui.paint(Accent, &format!("{cmd:<10}")));
+            }
+        }
     }
     crate::tui::line!("  !cmd  share output next turn · !!cmd  keep private");
     if ui.live {
-        crate::tui::line!(
-            "  @ paths · Ctrl+V image · Ctrl+G editor · Ctrl+_ undo · Ctrl+Y redo\n  Alt+B/F word · Ctrl+W delete word · Ctrl+L redraw · Ctrl+Z suspend"
-        );
-        crate::tui::line!(
-            "\n  ↑ ↓  history     Tab  complete     Alt+Enter  new line\n  Ctrl+U  clear    Ctrl+D  quit      Esc  stop the turn · Ctrl+O  tool output"
-        );
+        for row in appearance::shortcuts(size().0) {
+            line!("{row}");
+        }
+        line!("  Ctrl+U  clear · \\ Enter  new line · ?  shortcuts");
     }
     crate::tui::line!("  //   send a message beginning with /");
 }
@@ -144,7 +141,18 @@ fn with<T>(f: impl FnOnce(&mut View) -> T) -> Option<T> {
     VIEW.try_with(|v| f(&mut v.borrow_mut())).ok()
 }
 pub fn copy(s: String) -> Result<()> {
-    arboard::Clipboard::new()?.set_text(s)?;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    if std::env::var_os("SSH_CONNECTION").is_none() || !active() {
+        match arboard::Clipboard::new().and_then(|mut c| c.set_text(s.as_str())) {
+            Ok(()) => return Ok(()),
+            Err(err) if !active() => return Err(err.into()),
+            _ => {}
+        }
+    }
+    ensure!(s.len() <= 100_000, "selection too large for OSC 52");
+    let mut out = io::stderr().lock();
+    write!(out, "\x1b]52;c;{}\x07", STANDARD.encode(s))?;
+    out.flush()?;
     Ok(())
 }
 pub fn active() -> bool {
@@ -227,8 +235,32 @@ pub fn committed() {
 pub fn interrupted() -> String {
     with(|v| std::mem::take(&mut v.stopped)).unwrap_or_default()
 }
-pub fn thinking(arg: &str) -> Result<()> {
-    let mode = with(|v| v.set_thinking(arg)).context("requires TUI")??;
+pub async fn thinking(arg: &str) -> Result<()> {
+    let current = with(|v| v.thinking).context("requires TUI")?;
+    let choice;
+    let arg = if arg.is_empty() {
+        choice = pick(
+            "Reasoning summaries",
+            "Saved for future sessions",
+            vec![
+                ("titles".into(), "current step in the activity line".into()),
+                (
+                    "full".into(),
+                    "show the full summary in the conversation".into(),
+                ),
+                ("off".into(), "hide summaries".into()),
+            ],
+            current,
+        )
+        .await?;
+        let Some(name) = choice.as_deref() else {
+            return Ok(());
+        };
+        name
+    } else {
+        arg
+    };
+    let mode = with(|v| v.save_thinking(arg)).context("requires TUI")??;
     line!("  Thinking · {mode}");
     Ok(())
 }
@@ -293,19 +325,33 @@ pub fn reply(text: &str) {
 pub fn tool(command: &str, output: &str, description: &str) {
     with(|v| v.screen.tool(command, output, description));
 }
+pub fn login_hint(hint: String) {
+    with(|v| v.login_hint = Some(hint));
+}
 pub fn action(text: &str) {
     with(|v| v.action = single(text));
 }
+pub fn expanded() -> bool {
+    with(|v| v.screen.expanded).unwrap_or(false)
+}
 pub fn live_tool(text: &str) {
+    if busy::preview(text) {
+        return;
+    }
     with(|v| {
         v.screen.live_tool = clean(text);
         v.screen.dirty = true;
     });
 }
+pub fn take_theme() -> Option<Ui> {
+    with(|v| v.changed_theme.take()).flatten()
+}
 pub fn session_status(info: &crate::session::Info, cfg: &crate::config::Config) {
     with(|v| {
         v.image_limit = cfg.image_limit;
-        v.status = serde_json::json!({"model":cfg.model,"provider":cfg.provider.name(),"effort":cfg.reasoning_effort,
+        v.info = Some(info.clone());
+        v.credential = cfg.credential.clone();
+        v.status = serde_json::json!({"model_calls":info.turns,"tool_calls":info.tool_calls,"context_edits":info.context_edits,"model":cfg.model,"provider":cfg.provider.name(),"effort":cfg.reasoning_effort,
         "last_context_tokens":info.last_context_tokens,"session":info.id,"input_tokens":info.input_tokens,"output_tokens":info.output_tokens,"cost_usd":info.cost_usd})
     });
 }
@@ -320,7 +366,11 @@ pub fn context_change(before: u64, after: u64, window: u64, doing: &'static str,
     }
 }
 pub fn clear() {
-    with(|v| v.slam = None);
+    with(|v| {
+        v.slam = None;
+        v.info = None;
+        v.credential.clear();
+    });
     with(|v| v.status = serde_json::json!({}));
     with(|v| v.screen.clear());
 }
@@ -430,7 +480,7 @@ pub async fn run(ui: Ui, label: &str, app: impl Future<Output = Result<()>>) -> 
                 let mut v = v.borrow_mut();
                 // Enter has transferred ownership to the app. Don't briefly paint
                 // an idle editor before the app starts the turn or opens a picker.
-                if !v.screen.suspended && (v.waiting.is_some() || v.cancel.is_some() || v.question.is_some()) {
+                if !v.screen.suspended && (v.waiting.is_some() || v.cancel.is_some() || v.question.is_some() || v.picker.is_some()) {
                     v.draw()?;
                 }
                 Ok::<_, io::Error>(())
@@ -451,10 +501,7 @@ pub async fn read(
     let (tx, rx) = oneshot::channel();
     VIEW.with(|v| {
         let mut v = v.borrow_mut();
-        if v.parked.is_some()
-            && !v.editor.draft.text.starts_with("/model ")
-            && let Some(editor) = v.parked.take()
-        {
+        if let Some(editor) = v.parked.take() {
             v.editor = editor;
         }
         v.ui = ui;
@@ -478,12 +525,18 @@ pub async fn edit(path: &std::path::Path) -> Result<()> {
     run_editor(path, None).await
 }
 async fn run_editor(path: &std::path::Path, text: Option<&str>) -> Result<()> {
-    use std::{env, os::fd::AsFd, process::Stdio};
+    use std::env;
     let editor = ["VISUAL", "EDITOR"]
         .into_iter()
         .filter_map(|key| env::var(key).ok())
         .find(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "vi".into());
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                "notepad.exe".into()
+            } else {
+                "vi".into()
+            }
+        });
     let args = shlex::split(&editor).context("invalid editor arguments")?;
     let (program, args) = args.split_first().context("missing editor command")?;
     let mut command = tokio::process::Command::new(program);
@@ -520,7 +573,7 @@ async fn run_editor(path: &std::path::Path, text: Option<&str>) -> Result<()> {
     command
         .arg(target)
         .kill_on_drop(true)
-        .stdout(Stdio::from(io::stderr().as_fd().try_clone_to_owned()?));
+        .stdout(crate::platform::editor_stdout()?);
     VIEW.with(|v| v.borrow_mut().screen.leave())?;
     let status = command.status().await;
     VIEW.with(|v| v.borrow_mut().screen.enter())?;
@@ -560,7 +613,11 @@ async fn edit_message() -> Result<()> {
     Ok(())
 }
 
+// A local Shell prompt and a model tool request may overlap. Never reuse
+// another prompt's sender or partially typed reply.
+static DIALOG: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub async fn confirm(question: String) -> Result<bool> {
+    let _guard = DIALOG.lock().await;
     let (tx, rx) = oneshot::channel();
     VIEW.with(|v| {
         let mut v = v.borrow_mut();
@@ -594,7 +651,10 @@ pub async fn work(local: bool, f: impl Future<Output = Result<()>>) -> Result<()
     let result = tokio::select! {
         biased;
         _ = rx => {
-            with(|v| v.stopped = std::mem::take(&mut v.partial));
+            with(|v| {
+                v.stopped = std::mem::take(&mut v.partial);
+                if v.phase=="Running Bash"{v.screen.append(" ├─ Bash stopped · check for partial changes\n");}
+            });
             Err(anyhow::anyhow!("Interrupted · check any changes before retrying"))
         },
         result = f => result,
@@ -609,7 +669,12 @@ pub async fn work(local: bool, f: impl Future<Output = Result<()>>) -> Result<()
         v.screen.dirty = true;
         v.steering = 0;
         v.cancel = None;
+        v.login_hint = None;
         v.question = None;
+        v.picker = None;
+        v.side = None;
+        v.side_stop = None;
+        v.side_tail.clear();
     });
     result
 }
@@ -670,6 +735,10 @@ struct Editor {
     operator: Option<(char, bool)>,
     anchor: Option<(usize, bool)>,
     register: Draft,
+    named: std::collections::BTreeMap<char, (Draft, bool)>,
+    register_key: Option<char>,
+    prefix: Option<char>,
+    count: usize,
     linewise: bool,
     column: Option<usize>,
     help_page: usize,
@@ -710,6 +779,7 @@ impl Editor {
         self.normal = false;
         self.anchor = None;
         self.operator = None;
+        self.reset_vi_prefix();
         self.column = None;
         self.reset_menu();
         draft
@@ -766,7 +836,7 @@ struct View {
     status: serde_json::Value,
     custom_status: String,
     image_limit: usize,
-    models: Vec<String>,
+    picker: Option<picker::Picker>,
     commands: std::collections::BTreeMap<String, crate::project::Command>,
     screen: Screen,
     ui: Ui,
@@ -781,6 +851,12 @@ struct View {
     queue: Vec<Draft>,
     steering: usize,
     local: bool,
+    info: Option<crate::session::Info>,
+    credential: String,
+    changed_theme: Option<Ui>,
+    side: Option<tokio::sync::mpsc::Sender<String>>,
+    side_stop: Option<oneshot::Sender<()>>,
+    side_tail: Vec<String>,
     thinking: &'static str,
     summary: String,
     title: String,
@@ -788,6 +864,7 @@ struct View {
     partial: String,
     stopped: String,
     action: String,
+    login_hint: Option<String>,
     phase: &'static str,
     phase_time: Instant,
     started: Instant,
@@ -812,7 +889,7 @@ impl View {
             status: serde_json::json!({}),
             custom_status: String::new(),
             image_limit: crate::config::image_limit(None)?,
-            models: vec![],
+            picker: None,
             commands: Default::default(),
             screen,
             ui,
@@ -835,6 +912,12 @@ impl View {
             queue: Vec::new(),
             steering: 0,
             local: false,
+            info: None,
+            credential: String::new(),
+            changed_theme: None,
+            side: None,
+            side_stop: None,
+            side_tail: vec![],
             thinking: "titles",
             summary: String::new(),
             title: String::new(),
@@ -842,6 +925,7 @@ impl View {
             partial: String::new(),
             stopped: String::new(),
             action: String::new(),
+            login_hint: None,
             phase: "",
             phase_time: Instant::now(),
             started: Instant::now(),
@@ -853,13 +937,17 @@ impl View {
             parked: None,
         })
     }
+    fn save_thinking(&mut self, arg: &str) -> Result<&'static str> {
+        let mode = if arg == "title" { "titles" } else { arg };
+        ensure!(
+            matches!(mode, "titles" | "full" | "off"),
+            "usage: /thinking titles|full|off"
+        );
+        crate::config::save_preference("show_thinking", mode.into())?;
+        self.set_thinking(mode)
+    }
     fn set_thinking(&mut self, arg: &str) -> Result<&'static str> {
         self.thinking = match arg {
-            "" => match self.thinking {
-                "titles" => "full",
-                "full" => "off",
-                _ => "titles",
-            },
             "titles" | "title" => "titles",
             "full" => "full",
             "off" => "off",
@@ -894,18 +982,7 @@ impl View {
                     Some(n) => *i + 1 == n,
                     None => s.id.starts_with(draft) || s.title.to_lowercase().contains(&query),
                 })
-                .map(|(i, s)| {
-                    (
-                        s.id.clone(),
-                        format!(
-                            "{}. {}  ·  {}  ·  {}",
-                            i + 1,
-                            s.id,
-                            single(&s.title),
-                            s.updated_at.format("%m-%d %H:%M")
-                        ),
-                    )
-                })
+                .map(|(i, s)| (s.id.clone(), s.picker_label(i + 1, size().0)))
                 .collect()
         } else if let Some(query) = &self.editor.search {
             let query = query.to_lowercase();
@@ -918,31 +995,6 @@ impl View {
                 .collect()
         } else if self.editor.hidden {
             Vec::new()
-        } else if let Some(q) = draft.strip_prefix("/theme ") {
-            ["auto", "dark", "light"]
-                .into_iter()
-                .filter(|name| name.starts_with(q))
-                .map(|name| {
-                    (
-                        format!("/theme {name}"),
-                        if name == "auto" {
-                            "auto · follow terminal background".into()
-                        } else {
-                            name.into()
-                        },
-                    )
-                })
-                .collect()
-        } else if let Some(q) = draft.strip_prefix("/model ") {
-            let q = q.to_lowercase();
-            let mut choices: Vec<_> = self
-                .models
-                .iter()
-                .filter(|name| name.to_lowercase().contains(&q))
-                .map(|name| (format!("/model {name}"), name.clone()))
-                .collect();
-            choices.sort_by_key(|(name, _)| name != draft);
-            choices
         } else if let Some(q) = self.editor.token().1.strip_prefix('@') {
             let q = q.replace("\\ ", " ");
             self.editor.files.matches(&q)
@@ -989,6 +1041,7 @@ impl View {
         self.editor.undo.clear();
         self.editor.redo.clear();
         self.editor.reset_menu();
+        self.editor.reset_vi_prefix();
         self.sessions = None;
         self.rename_id = None;
     }
@@ -1043,51 +1096,37 @@ impl View {
                 return;
             }
             let task = self.editor.draft.text.trim_end();
-            if task == "/thinking" || task.starts_with("/thinking ") {
-                let arg = task.trim_start_matches("/thinking").trim().to_owned();
-                let mode = self.set_thinking(&arg).unwrap_or("use titles|full|off");
-                self.flash(&format!("Thinking · {mode}"));
-                self.editor.take();
+            let name = task.split_whitespace().next().unwrap_or_default();
+            if matches!(task, "/quit" | "/exit") {
+                self.quit = true;
+                self.interrupt();
                 return;
             }
-            if task == "/vim" {
-                let on = !self.editor.vim;
-                if let Err(err) = crate::config::save_preference(
-                    "editor_mode",
-                    serde_json::json!(if on { "vim" } else { "emacs" }),
-                ) {
-                    self.flash(&err.to_string());
-                    return;
+            if task.starts_with('!')
+                || task.starts_with('/')
+                    && matches!(
+                        name,
+                        "/thinking"
+                            | "/theme"
+                            | "/mouse"
+                            | "/vim"
+                            | "/copy"
+                            | "/skills"
+                            | "/help"
+                            | "/usage"
+                            | "/status"
+                    )
+            {
+                if self.side_stop.is_some()
+                    || self.side.as_ref().is_none_or(|tx| {
+                        tx.try_send(self.editor.draft.expanded().trim_end().into())
+                            .is_err()
+                    })
+                {
+                    self.flash("Local command busy · try again");
+                } else {
+                    self.editor.take();
                 }
-                self.editor.vim = on;
-                self.editor.take();
-                return;
-            }
-            if task == "/skills" {
-                let skills = self
-                    .commands
-                    .iter()
-                    .filter(|(_, c)| c.skill)
-                    .map(|(n, _)| n.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                self.flash(&format!("Skills: {skills}"));
-                self.editor.take();
-                return;
-            }
-            if task == "/help" {
-                self.editor.take();
-                self.editor.help = true;
-                return;
-            }
-            if matches!(task, "/status" | "/usage") {
-                let status = self.footer.render(self.ui, size().0, false);
-                self.flash(&clean(&status));
-                self.editor.take();
-                return;
-            }
-            if task.starts_with('!') {
-                self.flash("Run shell commands between turns");
                 return;
             }
             if task.starts_with('/') && !task.starts_with("//") {
@@ -1109,6 +1148,22 @@ impl View {
     }
     fn event(&mut self, event: Event) {
         let page = size().1.saturating_sub(8).max(1);
+        if self.picker.is_some()
+            && self.question.is_none()
+            && matches!(event, Event::Paste(_) | Event::Key(_))
+        {
+            if let Event::Key(k) = event
+                && (k.kind == KeyEventKind::Release || self.background.consume(k, self.ui))
+            {
+                return;
+            }
+            if let Some(answer) = self.picker.as_mut().and_then(|p| p.event(&event))
+                && let Some(p) = self.picker.take()
+            {
+                let _ = p.tx.send(answer);
+            }
+            return;
+        }
         let Event::Key(key) = event else {
             match event {
                 Event::Paste(s) if self.question.is_none() => {
@@ -1116,7 +1171,7 @@ impl View {
                         clean(&s.replace("\r\n", "\n").replace('\r', "\n")).replace('\t', "    ");
                     if let Some(query) = &mut self.screen.find {
                         query.push_str(&single(&pasted));
-                        self.screen.find_step(false);
+                        self.screen.query_changed();
                     } else if let Some(query) = &mut self.editor.search {
                         query.push_str(&single(&pasted));
                     } else {
@@ -1183,11 +1238,16 @@ impl View {
             key.modifiers = Mod::NONE;
         }
         let busy = self.cancel.is_some();
+        if key.modifiers.contains(Mod::ALT) && matches!(key.code, Key::Char('p' | 'P')) && busy {
+            self.flash("Alt+P switches the model after this turn");
+            return;
+        }
         if ctrl && key.code == Key::Char('l') {
             self.screen.redraw();
             return;
         }
-        if ctrl && key.code == Key::Char('z') && !busy && self.question.is_none() {
+        #[cfg(unix)]
+        if ctrl && key.code == Key::Char('z') && self.question.is_none() {
             if self.screen.leave().is_ok() {
                 let _ = nix::sys::signal::raise(nix::sys::signal::Signal::SIGTSTP);
                 let _ = self.screen.enter();
@@ -1197,17 +1257,21 @@ impl View {
         if let Some(query) = &mut self.screen.find {
             match key.code {
                 Key::Esc => self.screen.find_text(None),
-                Key::Char('c' | 'f') if ctrl => self.screen.find_text(None),
+                Key::Char('c') if ctrl => self.screen.find_text(None),
+                Key::Char('f') if ctrl => {
+                    self.screen.navigating = true;
+                    self.screen.find_step(true);
+                }
                 Key::Char('n') if self.screen.navigating => self.screen.find_step(true),
                 Key::Char('N') if self.screen.navigating => self.screen.find_step(false),
                 Key::Backspace => {
                     self.screen.navigating = false;
                     query.pop();
-                    self.screen.find_step(false);
+                    self.screen.query_changed();
                 }
                 Key::Char(c) if !ctrl && !c.is_control() => {
                     query.push(c);
-                    self.screen.find_step(false);
+                    self.screen.query_changed();
                 }
                 Key::Enter | Key::Up => {
                     self.screen.navigating = true;
@@ -1229,6 +1293,15 @@ impl View {
                 self.screen.navigate(key.code == Key::Up);
                 return;
             }
+            Key::PageUp | Key::PageDown if self.editor.help => {
+                key.code = if key.code == Key::PageUp {
+                    Key::Up
+                } else {
+                    Key::Down
+                };
+                self.regular(key, busy, ctrl);
+                return;
+            }
             Key::PageUp => {
                 self.screen.scroll(page as i32);
                 return;
@@ -1243,6 +1316,11 @@ impl View {
             }
             Key::Char('o') if ctrl && self.question.is_none() => {
                 self.screen.toggle_output();
+                self.flash(if self.screen.expanded {
+                    "Showing every step and command · Ctrl+O to fold"
+                } else {
+                    "Commands folded · Ctrl+O to expand"
+                });
                 return;
             }
             _ => {}
@@ -1266,6 +1344,12 @@ impl View {
             if let Some((_, tx)) = self.question.take() {
                 let _ = tx.send(permit);
             }
+            return;
+        }
+        if (key.code == Key::Esc || ctrl && key.code == Key::Char('c'))
+            && let Some(tx) = self.side_stop.take()
+        {
+            let _ = tx.send(());
             return;
         }
         let alt = key.modifiers.contains(Mod::ALT);
@@ -1296,7 +1380,12 @@ impl View {
             let e = &mut self.editor;
             if e.vim
                 && key.code == Key::Esc
-                && (!e.normal || e.anchor.is_some() || e.operator.is_some())
+                && (!e.normal
+                    || e.anchor.is_some()
+                    || e.operator.is_some()
+                    || e.prefix.is_some()
+                    || e.register_key.is_some()
+                    || e.count > 0)
             {
                 if !e.normal && e.draft.pos > e.draft.line().0 {
                     e.draft.pos = e.draft.left();
@@ -1304,6 +1393,7 @@ impl View {
                 e.normal = true;
                 e.anchor = None;
                 e.operator = None;
+                e.reset_vi_prefix();
                 e.hidden = true;
                 return;
             }
@@ -1391,6 +1481,13 @@ impl View {
         }
         self.regular(key, busy, ctrl);
     }
+    fn clear_draft(&mut self) {
+        let e = &mut self.editor;
+        e.replaced = Some(std::mem::take(&mut e.draft));
+        e.anchor = None;
+        e.reset_menu();
+        self.flash("Cleared · ↑ brings it back");
+    }
     fn regular(&mut self, key: event::KeyEvent, busy: bool, ctrl: bool) {
         let choices = self.choices();
         let menu = !choices.is_empty();
@@ -1442,7 +1539,7 @@ impl View {
                 e.help_page.saturating_sub(1)
             } else {
                 (e.help_page + 1).min(
-                    appearance::HELP
+                    appearance::shortcuts(size().0)
                         .len()
                         .div_ceil(size().1.saturating_sub(6).clamp(1, 12))
                         - 1,
@@ -1469,7 +1566,10 @@ impl View {
                 self.interrupt();
                 return;
             }
-            Key::Char('c') if ctrl && !e.draft.text.is_empty() => e.draft.set(""),
+            Key::Char('c') if ctrl && !e.draft.text.is_empty() => {
+                self.clear_draft();
+                return;
+            }
             Key::Char('c') if ctrl => {
                 if !self.repeated(key.code, 1500) {
                     self.flash("Press Ctrl-C again to quit");
@@ -1483,9 +1583,6 @@ impl View {
                 return;
             }
             Key::Esc if menu => {
-                if e.draft.text.starts_with("/theme ") || e.draft.text.starts_with("/model ") {
-                    e.draft.set("");
-                }
                 e.hidden = true;
                 return;
             }
@@ -1561,10 +1658,7 @@ impl View {
             Key::Tab | Key::Enter
                 if menu
                     && self.sessions.is_none()
-                    && (e.token().1.starts_with('@')
-                        || e.token().0 > 0
-                            && !e.draft.text.starts_with("/model ")
-                            && !e.draft.text.starts_with("/theme ")) =>
+                    && (e.token().1.starts_with('@') || e.token().0 > 0) =>
             {
                 if let Some((value, _)) = choices.get(e.selected) {
                     let start = e.token().0;
@@ -1600,7 +1694,7 @@ impl View {
                     && *cmd != e.draft.text
                 {
                     e.draft.set(cmd);
-                    if matches!(cmd.as_str(), "/rename" | "/theme") {
+                    if cmd == "/rename" {
                         e.draft.insert(" ");
                         return;
                     }
@@ -1611,9 +1705,7 @@ impl View {
             Key::Esc if !e.draft.text.is_empty() => {
                 if self.repeated(key.code, 1000) {
                     self.editor.save();
-                    self.editor.anchor = None;
-                    self.editor.draft.set("");
-                    self.flash = None;
+                    self.clear_draft();
                 } else {
                     self.flash("Esc again to clear the input");
                 }
@@ -1694,6 +1786,9 @@ impl View {
             lines.push(rule);
             return self.screen.draw(lines, y, x, width, height);
         }
+        if let Some(p) = &self.picker {
+            return p.draw(ui, &mut self.screen, width, height);
+        }
         if let Some(query) = &self.screen.find {
             let search = fit(&format!(" ⌕ Search: {query}"), width - 1);
             let x = search.width();
@@ -1726,9 +1821,7 @@ impl View {
                 self.phase
             };
             let mut status = format!("{label}…  {elapsed}s");
-            if !self.action.is_empty() && self.phase == "Running Bash" {
-                status += &format!(" · {}", self.action);
-            }
+
             if self.phase == "Compacting context" {
                 let n = (self.phase_time.elapsed().as_millis() / 90 % 12) as usize;
                 let n = n.min(12 - n);
@@ -1754,6 +1847,20 @@ impl View {
                     ui.paint(Dim, &fit(&status, width - 4))
                 }
             ));
+            if self.phase == "Running Bash" && height > 8 {
+                let clock = format!(" · {}s", self.phase_time.elapsed().as_secs());
+                let label = fit(&self.action, width.saturating_sub(6 + clock.width()));
+                lines.push(ui.paint(Shell, &fit(&format!(" │  $ {label}{clock}"), width)));
+            }
+            if self.side_stop.is_some() {
+                lines.push(ui.paint(Shell, "  Local shell running · Esc stops shell"));
+                for row in self.side_tail.iter().rev() {
+                    lines.push(ui.paint(Dim, &fit(row, width)));
+                }
+            }
+            if let Some(hint) = &self.login_hint {
+                lines.extend(screen::wrap(hint, width));
+            }
             let limit = height.saturating_sub(9).min(3);
             let skip = self.queue.len().saturating_sub(limit);
             for (i, msg) in self.queue.iter().enumerate().skip(skip) {
@@ -1830,7 +1937,7 @@ impl View {
                 } else if busy {
                     "Write to the model; it reads this before its next step"
                 } else {
-                    "Ask novi anything · / commands"
+                    "Ask novi anything · / commands · @ files"
                 };
                 let value = if e.draft.text.is_empty() {
                     ui.paint(Dim, &fit(hint, width - 4))
@@ -1859,9 +1966,19 @@ impl View {
                 format!("   {label}")
             });
         }
+        if count > 0 && choices.len() > count && height > lines.len() + 1 {
+            lines.push(ui.paint(
+                Dim,
+                &fit(
+                    &format!("   {} of {} · ↑↓ for more", e.selected + 1, choices.len()),
+                    width,
+                ),
+            ));
+        }
         if e.help {
             let slots = height.saturating_sub(lines.len() + 3).clamp(1, 12);
-            let pages = appearance::HELP.len().div_ceil(slots);
+            let shortcuts = appearance::shortcuts(width);
+            let pages = shortcuts.len().div_ceil(slots);
             let page = e.help_page.min(pages - 1);
             lines.push(ui.paint(
                 Accent,
@@ -1874,8 +1991,8 @@ impl View {
                     width,
                 ),
             ));
-            for &(key, label) in appearance::HELP.iter().skip(page * slots).take(slots) {
-                lines.push(ui.paint(Dim, &fit(&format!("  {key:<23} {label}"), width)));
+            for text in shortcuts.iter().skip(page * slots).take(slots) {
+                lines.push(ui.paint(Dim, &fit(text, width)));
             }
         }
         if self
@@ -1891,12 +2008,18 @@ impl View {
             Some("Enter rename · Esc cancel")
         } else if self.sessions.is_some() {
             Some(if choices.is_empty() {
-                "No matching sessions · Esc cancel"
+                "No matching sessions · Ctrl+A all · Esc cancel"
             } else {
                 "Enter resume · Ctrl+R rename · Ctrl+D trash · Ctrl+A all · Esc cancel"
             })
         } else if e.search.is_some() {
             Some("Search history · Enter edit · Esc cancel")
+        } else if e.draft.text.starts_with('!') {
+            Some(if e.draft.text.starts_with("!!") {
+                "!! shell · private · output stays in this terminal"
+            } else {
+                "! shell · the model sees the output · !! keeps it private"
+            })
         } else if e.vim && count == 0 {
             Some(if e.anchor.is_some() {
                 "VISUAL"
@@ -1911,7 +2034,11 @@ impl View {
             None
         };
         if height > lines.len() + 1 && !self.custom_status.is_empty() {
-            lines.push(ui.paint(Dim, &fit(&format!("  {}", self.custom_status), width)));
+            let clipped = screen::wrap(&self.custom_status, width - 2)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            lines.push(ui.paint(Dim, &format!("  {clipped}")));
         }
         if height > lines.len() {
             lines.push(if let Some(s) = hint {

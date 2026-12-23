@@ -14,6 +14,8 @@ use std::{collections::HashSet, time::Instant};
 pub struct Agent {
     pub model: Model,
     warned: bool,
+    title_candidate: bool,
+    pending_title: Option<(String, String)>,
     started_hooks: bool,
     pub ui: Ui,
     context_estimate: Option<u64>,
@@ -65,6 +67,8 @@ impl Agent {
         let mut agent = Self {
             model,
             warned: false,
+            title_candidate: session.info.title.is_empty(),
+            pending_title: None,
             started_hooks: false,
             ui,
             context_estimate: None,
@@ -80,14 +84,33 @@ impl Agent {
         Ok(agent)
     }
 
-    pub fn switch_model(&mut self, model: &str) -> Result<()> {
-        self.model.config.select(model)?;
-        if self.session.info.model != model {
+    pub async fn title_while_idle(&mut self) {
+        let Some((asked, said)) = self.pending_title.take() else {
+            return;
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            self.model.title(&asked, &said),
+        )
+        .await;
+        if let Ok(Ok((name, usage))) = result {
+            self.account(&usage);
+            if let Err(err) = self.session.rename(&name) {
+                self.ui.notice(&format!("Title not saved: {err}"));
+            } else {
+                self.ui
+                    .notice(&format!("Session title: {}", self.session.info.title));
+            }
+            crate::tui::usage(self.footer());
+        }
+    }
+    pub fn switch_model(&mut self, cfg: Config) {
+        if self.session.info.model != cfg.model || self.model.config.provider != cfg.provider {
             self.session.info.last_context_tokens = None;
             self.context_estimate = None;
             self.warned = false;
         }
-        Ok(())
+        self.model.config = cfg;
     }
     pub fn keep_interrupted(&mut self) -> Result<()> {
         let partial = crate::tui::interrupted();
@@ -110,7 +133,9 @@ impl Agent {
             .await?;
         let cmd = self.model.redact(cmd.to_owned());
         let out = self.model.redact(out);
-        if self.ui.live {
+        if crate::tui::active() {
+            crate::tui::line!("{}", crate::style::clean(&bash::for_model(out.clone())));
+        } else if self.ui.live {
             self.ui.result(&out);
         } else {
             crate::tui::line!("{}", crate::style::clean(&bash::for_model(out.clone())));
@@ -131,6 +156,7 @@ impl Agent {
         let Some((old, new)) = self.session.transcript.take_edit() else {
             return;
         };
+        self.session.info.context_edits = self.session.info.context_edits.saturating_add(1);
         let label = if by_model {
             "Model edited context"
         } else {
@@ -192,7 +218,12 @@ impl Agent {
         crate::cli::emit(
             json!({"type":"start","session":self.session.info.id,"model":self.model.config.model}),
         )?;
-        let result = self.turn(task, draft).await;
+        let result = crate::tui::during(
+            self.yes,
+            self.model.config.key.clone(),
+            Box::pin(self.turn(task, draft)),
+        )
+        .await;
         crate::extensions::notify(
             &self.model.config.hooks.post_turn,
             json!({"event":"post_turn","session":self.session.info.id,"ok":result.is_ok()}),
@@ -232,6 +263,7 @@ impl Agent {
                 None => self.compact(false, &mut remaining).await?,
             };
             let summary_requested = remaining < budget_before_compaction;
+            self.model.config.authorize().await?;
             let mut preview = Preview::new(self.ui, self.model.config.stream);
             self.session.info.turns = self.session.info.turns.saturating_add(1);
             remaining -= 1;
@@ -266,6 +298,17 @@ impl Agent {
                         .downcast_ref::<reqwest::Error>()
                         .is_some_and(|err| err.is_connect() && !err.is_timeout());
                     if transient && retries < 2 && remaining > 0 {
+                        if retries == 0 && self.ui.live {
+                            let reason = if let Some(api) = e.downcast_ref::<ApiError>() {
+                                api.to_string()
+                            } else {
+                                format!(
+                                    "Connection failed · check that {} is running",
+                                    self.model.config.endpoint.origin().ascii_serialization()
+                                )
+                            };
+                            self.ui.notice(&crate::bash::redact_output(&reason));
+                        }
                         let wait = 1 << retries;
                         retries += 1;
                         for left in (1..=wait).rev() {
@@ -390,6 +433,7 @@ impl Agent {
                 crate::cli::emit(
                     json!({"type":"tool_request","call_id":call["call_id"],"name":call["name"]}),
                 )?;
+                self.session.info.tool_calls = self.session.info.tool_calls.saturating_add(1);
                 let output = bash::invoke(
                     call,
                     &self.session.transcript.dir,
@@ -399,7 +443,7 @@ impl Agent {
                     &self.model.config,
                 )
                 .await?;
-                let output = bash::for_model(self.model.redact(output));
+                let output = self.model.redact(output);
                 if crate::tui::active() {
                     let args = serde_json::from_str::<Value>(
                         call["arguments"].as_str().unwrap_or_default(),
@@ -420,6 +464,7 @@ impl Agent {
                 } else {
                     self.ui.result(&output);
                 }
+                let output = bash::for_model(output);
                 if crate::cli::events() {
                     crate::cli::emit(
                         json!({"type":"tool_result","call_id":call["call_id"],"output":output}),
@@ -450,7 +495,7 @@ impl Agent {
             if done {
                 if crate::cli::events() {
                     crate::cli::emit(
-                        json!({"type":"result","status":"ok","summary":self.model.redact(turn.reply)}),
+                        json!({"type":"result","status":"ok","summary":self.model.redact(turn.reply.clone())}),
                     )?;
                 } else {
                     preview.finish(&turn.reply, true)?;
@@ -468,6 +513,24 @@ impl Agent {
                 crate::tui::line!("{status}");
             }
             if done {
+                if let Err(err) = self.session.receipt(&format!(
+                    "✓ Done in {:.1}s",
+                    started.elapsed().as_secs_f64()
+                )) {
+                    self.ui
+                        .notice(&format!("Could not record turn duration: {err}"));
+                }
+                if self.model.config.auto_titles
+                    && crate::tui::active()
+                    && remaining > 0
+                    && self.title_candidate
+                {
+                    self.title_candidate = false;
+                    self.pending_title = Some((
+                        task.chars().take(512).collect(),
+                        turn.reply.chars().take(512).collect(),
+                    ));
+                }
                 return Ok(());
             }
         }
@@ -518,6 +581,7 @@ impl Agent {
         for prompt in plan.prompts {
             let cap = prompt.cap(self.model.config.context_window);
             *remaining -= 1;
+            self.model.config.authorize().await?;
             let result = self
                 .ui
                 .activity("Compacting context")

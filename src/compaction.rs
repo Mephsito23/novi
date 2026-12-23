@@ -47,6 +47,7 @@ impl Default for Budget {
     }
 }
 
+#[derive(Clone)]
 pub struct Settings {
     pub enabled: bool,
     pub limit: Option<u64>,

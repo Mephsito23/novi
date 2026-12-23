@@ -10,6 +10,7 @@ mod context;
 mod extensions;
 mod markdown;
 mod model;
+mod platform;
 mod project;
 mod session;
 mod style;

@@ -122,7 +122,7 @@ impl Transcript {
                 let path = Path::new(part["path"].as_str().context("expected an image path")?)
                     .canonicalize()?;
                 ensure!(
-                    path.starts_with(std::env::current_dir()?) && path.is_file(),
+                    path.starts_with(std::env::current_dir()?.canonicalize()?) && path.is_file(),
                     "image must be a project file"
                 );
                 targets.push((i, j, path));

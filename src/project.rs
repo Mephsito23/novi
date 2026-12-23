@@ -72,9 +72,7 @@ fn valid(s: &str) -> bool {
 impl Project {
     pub fn load(trust: bool) -> Result<Self> {
         let cwd = env::current_dir()?.canonicalize()?;
-        let home = PathBuf::from(env::var_os("HOME").context("missing HOME")?)
-            .canonicalize()?
-            .join(".novi");
+        let home = crate::platform::home()?.canonicalize()?.join(".novi");
         let git = cwd.ancestors().find(|p| p.join(".git").exists());
         let root = git.unwrap_or(&cwd);
         let trusted = trust || crate::config::trusted(root)?;

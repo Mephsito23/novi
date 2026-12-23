@@ -175,6 +175,17 @@ fn highlight(ui: Ui, parser: &mut Option<HighlightLines<'static>>, line: &str) -
     }
     ui.paint(Code, line)
 }
+fn fence(s: &str) -> Option<(&str, &str)> {
+    let marker = *s.as_bytes().first()?;
+    if !matches!(marker, b'`' | b'~') {
+        return None;
+    }
+    let n = s.bytes().take_while(|c| *c == marker).count();
+    (n >= 3).then(|| s.split_at(n))
+}
+fn closes(line: &str, marker: &str) -> bool {
+    fence(line).is_some_and(|(m, tail)| m.starts_with(marker) && tail.trim().is_empty())
+}
 fn links(s: &str) -> String {
     let mut rest = s;
     let mut out = String::new();
@@ -204,7 +215,7 @@ pub fn render(ui: Ui, reply: &str, columns: usize) -> String {
         i += 1;
         let trimmed = s.trim_start();
         if let Some(marker) = code {
-            if trimmed.trim_end() == marker {
+            if closes(trimmed, marker) {
                 code = None;
                 result.push(ui.paint(Rule, "──"));
             } else {
@@ -212,8 +223,8 @@ pub fn render(ui: Ui, reply: &str, columns: usize) -> String {
             }
             continue;
         }
-        if let Some(marker) = ["```", "~~~"].into_iter().find(|m| trimmed.starts_with(m)) {
-            let lang = trimmed[3..].split_whitespace().next().unwrap_or_default();
+        if let Some((marker, info)) = fence(trimmed) {
+            let lang = info.split_whitespace().next().unwrap_or_default();
             code = Some(marker);
             parser = highlighter(ui, lang);
             result.push(ui.paint(Rule, &format!("── {lang}")));
@@ -248,13 +259,25 @@ pub fn render(ui: Ui, reply: &str, columns: usize) -> String {
         let indent = &s[..s.len() - trimmed.len()];
         let mut lead = indent.to_string();
         let mut body = trimmed;
-        if let Some(quote) = trimmed.strip_prefix('>') {
+        while let Some(quote) = body.strip_prefix('>') {
             lead += "▌ ";
             body = quote.trim_start();
-        } else if ["- ", "* ", "+ "].iter().any(|p| trimmed.starts_with(p)) {
-            lead += "• ";
-            body = &trimmed[2..];
-        } else if let Some((num, tail)) = trimmed.split_once(". ")
+        }
+        if ["- ", "* ", "+ "].iter().any(|p| body.starts_with(p)) {
+            body = &body[2..];
+            if let Some(rest) = body.strip_prefix("[ ] ") {
+                lead += "☐ ";
+                body = rest;
+            } else if let Some(rest) = body
+                .strip_prefix("[x] ")
+                .or_else(|| body.strip_prefix("[X] "))
+            {
+                lead += "☑ ";
+                body = rest;
+            } else {
+                lead += "• ";
+            }
+        } else if let Some((num, tail)) = body.split_once(". ")
             && !num.is_empty()
             && num.bytes().all(|b| b.is_ascii_digit())
         {
@@ -300,10 +323,10 @@ pub fn blocks(s: &str) -> Vec<String> {
     for line in s.lines() {
         let t = line.trim();
         if marker.is_empty() {
-            if t.starts_with("```") || t.starts_with("~~~") {
-                marker = &t[..3];
+            if let Some((m, _)) = fence(t) {
+                marker = m;
             }
-        } else if t == marker {
+        } else if closes(t, marker) {
             out.push(body.join("\n"));
             body.clear();
             marker = "";
@@ -316,6 +339,21 @@ pub fn blocks(s: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn long_fences_preserve_nested_fences() {
+        assert_eq!(
+            blocks("````md\n```rust\nfoo\n```\n````"),
+            ["```rust\nfoo\n```"]
+        );
+        assert!(
+            clean(&render(
+                Ui::new(crate::style::Theme::Dark),
+                "> > - [x] nested",
+                60
+            ))
+            .contains("▌ ▌ ☑ nested")
+        );
+    }
     #[test]
     fn table_and_code() {
         let ui = Ui::new(Default::default());

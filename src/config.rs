@@ -3,7 +3,16 @@ use reqwest::Url;
 use serde::Deserialize;
 use std::{env, num::NonZeroU64, path::PathBuf};
 
+pub const EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const OPENAI: &str = "https://api.openai.com/v1";
+#[derive(Debug)]
+pub struct MissingCredential(String);
+impl std::fmt::Display for MissingCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "set {} for the configured provider", self.0)
+    }
+}
+impl std::error::Error for MissingCredential {}
 const OPENAI_KEY: &str = "OPENAI_API_KEY";
 
 #[derive(Default, Deserialize)]
@@ -19,8 +28,13 @@ struct Settings {
     #[serde(default)]
     cross_project_history: bool,
     show_thinking: Option<String>,
+    session_titles: Option<String>,
     #[serde(default)]
     keychain: bool,
+    #[serde(default)]
+    chatgpt: bool,
+    #[serde(default)]
+    copilot_login: bool,
     #[serde(default)]
     trace_requests: bool,
     #[serde(default)]
@@ -43,6 +57,8 @@ struct Settings {
     gateway: Option<Gateway>,
     reasoning_effort: Option<String>,
     context_window: Option<NonZeroU64>,
+    #[serde(default)]
+    model_windows: std::collections::BTreeMap<String, NonZeroU64>,
 }
 
 #[derive(Deserialize)]
@@ -50,6 +66,8 @@ struct Settings {
 struct Gateway {
     api_base: String,
     api_key_env: String,
+    #[serde(default)]
+    auto_route: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -69,7 +87,21 @@ impl Provider {
         }
     }
 }
+fn route(model: &str) -> (Provider, &'static str) {
+    if model.contains("claude-") {
+        (Provider::Anthropic, "messages")
+    } else if model.contains("gemini-") {
+        (Provider::Chat, "chat/completions")
+    } else {
+        (Provider::Responses, "responses")
+    }
+}
+#[derive(Clone)]
 pub struct Config {
+    route_base: Option<Url>,
+    pub credential: String,
+    pub chatgpt: bool,
+    pub auto_titles: bool,
     pub provider: Provider,
     pub trace_requests: bool,
     pub steering: bool,
@@ -128,13 +160,63 @@ pub fn model_label(model: &str, effort: Option<&str>) -> String {
 }
 
 impl Config {
+    pub async fn authorize(&mut self) -> Result<()> {
+        if self.chatgpt {
+            ensure!(
+                self.endpoint.as_str() == "https://api.openai.com/v1/responses"
+                    && self.provider == Provider::Responses,
+                "ChatGPT sign-in is only available for OpenAI Responses"
+            );
+            self.key = Some(crate::account::chatgpt::token().await?);
+        }
+        Ok(())
+    }
+    pub fn efforts(&self) -> Vec<&str> {
+        if self.provider == Provider::Anthropic {
+            return vec![];
+        }
+        self.metadata
+            .efforts
+            .as_ref()
+            .map(|v| v.iter().map(String::as_str).collect())
+            .unwrap_or_else(|| EFFORTS.to_vec())
+    }
+    fn fit_effort(&mut self) {
+        let Some(selected) = self.reasoning_effort.as_deref() else {
+            return;
+        };
+        let offered = self.efforts();
+        if offered.contains(&selected) {
+            return;
+        }
+        let index = |e: &str| EFFORTS.iter().position(|&v| v == e).unwrap_or(3);
+        self.reasoning_effort = offered
+            .iter()
+            .filter(|&&v| v != "none")
+            .min_by_key(|e| {
+                (
+                    index(e).abs_diff(index(selected)),
+                    std::cmp::Reverse(index(e)),
+                )
+            })
+            .map(|e| e.to_string());
+    }
+
     pub fn select(&mut self, model: &str) -> Result<()> {
         ensure!(
-            !model.trim().is_empty() && !model.chars().any(char::is_whitespace),
+            !model.is_empty()
+                && model.len() <= 256
+                && !model.chars().any(|c| c.is_control() || c.is_whitespace()),
             "invalid model name"
         );
         let settings = settings()?.1;
-        let metadata = crate::model::catalog::lookup(&self.endpoint, model);
+        let (provider, endpoint) = if let Some(base) = &self.route_base {
+            let (provider, suffix) = route(model);
+            (provider, base.join(suffix)?)
+        } else {
+            (self.provider, self.endpoint.clone())
+        };
+        let metadata = crate::model::catalog::lookup(&endpoint, model);
         let window = if model == self.model {
             self.context_window
         } else if settings.model.as_deref() == Some(model) {
@@ -142,10 +224,11 @@ impl Config {
         } else {
             None
         }
+        .or_else(|| settings.model_windows.get(model).map(|w| w.get()))
         .or(metadata.window);
         self.compaction = crate::compaction::Settings::resolve(
             settings.compaction.unwrap_or_default(),
-            self.provider.name(),
+            provider.name(),
             model,
             window,
         )?;
@@ -155,7 +238,10 @@ impl Config {
             model,
             metadata.image_max_bytes,
         );
+        self.provider = provider;
+        self.endpoint = endpoint;
         self.metadata = metadata;
+        self.fit_effort();
         self.context_window = window;
         self.model = model.into();
         Ok(())
@@ -169,6 +255,13 @@ impl Config {
             Some("anthropic" | "anthropic-messages") => (Provider::Anthropic, "messages"),
             _ => anyhow::bail!("expected openai-responses, openai-chat, anthropic or copilot"),
         };
+        ensure!(
+            matches!(
+                settings.session_titles.as_deref(),
+                None | Some("off" | "auto")
+            ),
+            "session_titles must be auto or off"
+        );
         let model = model_name(settings.model)?;
         ensure!(!model.trim().is_empty(), "empty model name");
         if let Some(effort) = &settings.reasoning_effort {
@@ -183,6 +276,19 @@ impl Config {
                 "OPENAI_BASE_URL"
             })
             .is_none();
+        let routed = provider != Provider::Copilot
+            && settings.gateway.as_ref().is_some_and(|g| g.auto_route)
+            && env::var_os(if provider == Provider::Anthropic {
+                "ANTHROPIC_BASE_URL"
+            } else {
+                "OPENAI_BASE_URL"
+            })
+            .is_none();
+        let (provider, suffix) = if routed {
+            route(&model)
+        } else {
+            (provider, suffix)
+        };
         let (base, key_env) = match (
             variable(if provider == Provider::Anthropic {
                 "ANTHROPIC_BASE_URL"
@@ -194,6 +300,7 @@ impl Config {
             (_, _) if provider == Provider::Copilot => {
                 ("https://github.com".into(), "COPILOT_GITHUB_TOKEN".into())
             }
+            (_, Some(gw)) if routed => (gw.api_base, gw.api_key_env),
             (Some(base), _) => (
                 base,
                 if provider == Provider::Anthropic {
@@ -236,22 +343,41 @@ impl Config {
             "API base URL requires HTTPS except on localhost"
         );
         let mut key = variable(&key_env)?;
-        if direct && settings.keychain && key.is_none() {
-            key = Some(crate::account::load(if provider == Provider::Anthropic {
-                "anthropic"
-            } else {
-                "openai"
-            })?);
+        let mut credential = if key.as_ref().is_some_and(|k| !k.is_empty()) {
+            format!("{key_env} in environment")
+        } else {
+            "none".into()
+        };
+        let chatgpt =
+            direct && provider == Provider::Responses && settings.chatgpt && key.is_none();
+        let copilot = provider == Provider::Copilot && settings.copilot_login && key.is_none();
+        if chatgpt {
+            credential = "ChatGPT plan".into();
+        }
+        if copilot {
+            credential = "GitHub Copilot sign-in".into();
+        }
+        if direct && settings.keychain && key.is_none() && !chatgpt {
+            credential = "macOS Keychain".into();
+            key = Some(
+                crate::account::load(if provider == Provider::Anthropic {
+                    "anthropic"
+                } else {
+                    "openai"
+                })
+                .context(MissingCredential(key_env.clone()))?,
+            );
         }
         let key = key.filter(|k| !k.trim().is_empty());
         ensure!(
-            key.is_some() || local,
-            "set {key_env} for the configured provider"
+            key.is_some() || local || chatgpt || copilot,
+            MissingCredential(key_env)
         );
         let metadata = crate::model::catalog::lookup(&endpoint, &model);
         let context_window = settings
             .context_window
             .map(NonZeroU64::get)
+            .or_else(|| settings.model_windows.get(&model).map(|w| w.get()))
             .or(metadata.window);
         let compaction = crate::compaction::Settings::resolve(
             settings.compaction.unwrap_or_default(),
@@ -260,7 +386,15 @@ impl Config {
             context_window,
         )
         .with_context(|| format!("invalid compaction in {}", path.display()))?;
-        Ok(Self {
+        let mut cfg = Self {
+            credential,
+            chatgpt,
+            route_base: if routed {
+                Some(Url::parse(&format!("{}/", base.trim_end_matches('/')))?)
+            } else {
+                None
+            },
+            auto_titles: settings.session_titles.as_deref() == Some("auto"),
             provider,
             steering: settings.mid_turn_steering,
             trace_requests: settings.trace_requests,
@@ -280,7 +414,11 @@ impl Config {
             reasoning_effort: settings.reasoning_effort,
             context_window,
             context_bar: settings.context_bar,
-        })
+        };
+        if cfg.metadata.efforts.is_some() || routed {
+            cfg.fit_effort();
+        }
+        Ok(cfg)
     }
 }
 
@@ -345,6 +483,9 @@ pub fn preferences() -> Result<(bool, bool, bool)> {
     Ok((vim, s.mouse.unwrap_or(true), s.cross_project_history))
 }
 pub fn save_preference(key: &str, value: serde_json::Value) -> Result<()> {
+    save_preferences(&[(key, value)])
+}
+pub fn save_preferences(pairs: &[(&str, serde_json::Value)]) -> Result<()> {
     use crate::session::{read, write};
     let path = crate::session::home()?.join("config.json");
     let before = read(&path)?;
@@ -355,7 +496,16 @@ pub fn save_preference(key: &str, value: serde_json::Value) -> Result<()> {
         }
         None => serde_json::json!({}),
     };
-    data[key] = value;
+    for (key, value) in pairs {
+        if value.is_null() {
+            if let Some(map) = data.as_object_mut() {
+                map.remove(*key);
+            }
+        } else {
+            data[*key] = value.clone();
+        }
+    }
+    serde_json::from_value::<Settings>(data.clone())?;
     let mut bytes = serde_json::to_vec_pretty(&data)?;
     bytes.push(b'\n');
     ensure!(
@@ -406,6 +556,8 @@ pub fn connection_label(selected: Option<&str>) -> Result<String> {
         let auth = if !key.contains(['=', '\0']) && env::var_os(key).is_some_and(|s| !s.is_empty())
         {
             "API key"
+        } else if direct && s.chatgpt && provider == "openai-responses" {
+            "ChatGPT plan"
         } else if direct && s.keychain {
             "Keychain"
         } else if !direct {
@@ -415,5 +567,43 @@ pub fn connection_label(selected: Option<&str>) -> Result<String> {
         };
         (host, auth)
     };
+    let provider = if s.gateway.as_ref().is_some_and(|g| g.auto_route)
+        && provider != "copilot"
+        && env::var_os(if provider.starts_with("anthropic") {
+            "ANTHROPIC_BASE_URL"
+        } else {
+            "OPENAI_BASE_URL"
+        })
+        .is_none()
+    {
+        route(&name).0.name()
+    } else {
+        provider
+    };
+    let name = model_label(&name, s.reasoning_effort.as_deref());
     Ok(format!("{name} · {provider} · {host} · {auth}"))
+}
+
+// A changed model must not inherit the old model's explicit token window.
+pub fn save_model(cfg: &Config) -> Result<()> {
+    let current = Config::load()?;
+    ensure!(
+        current.route_base == cfg.route_base
+            && (current.endpoint == cfg.endpoint || current.route_base.is_some()),
+        "connection changed; reopen before saving the model"
+    );
+    let mut values = vec![
+        ("model", serde_json::json!(cfg.model)),
+        ("reasoning_effort", serde_json::json!(cfg.reasoning_effort)),
+    ];
+    let old = settings()?.1;
+    if old.model.as_deref() != Some(&cfg.model)
+        && let Some(window) = old.context_window
+    {
+        let mut windows = old.model_windows;
+        windows.insert(old.model.unwrap_or_else(|| current.model.clone()), window);
+        values.push(("model_windows", serde_json::json!(windows)));
+        values.push(("context_window", serde_json::Value::Null));
+    }
+    save_preferences(&values)
 }

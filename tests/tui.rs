@@ -655,7 +655,7 @@ async fn paste_undo_file_completion_and_image_survive_a_fork() {
             ("src/demo.rs", "\t\x1b[200~'test image.png'\x1b[201~"),
             ("[Image #1]", "\r"),
             ("Done in", "/fork\r"),
-            ("session ", "next\r"),
+            ("Forked into session", "next\r"),
             ("Done in", "\x04"),
         ],
     );
@@ -1603,4 +1603,500 @@ async fn escaped_project_image_is_rejected_without_an_upload() {
     assert_eq!(req[0]["input"][0]["content"][0]["text"], "only text");
     assert!(!req[0].to_string().contains("data:image"));
     assert!(!transcript_path(dir).with_file_name("images").exists());
+}
+
+#[tokio::test]
+async fn cleared_draft_returns_before_history() {
+    let home = tempdir().unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "保留草稿\x03\x1b[A again\r"),
+            ("Done in", "\x04"),
+        ],
+    );
+    let (out, req) = run_with(home.path(), &[], vec![complete(vec![text("ok")])], |cmd| {
+        cmd.env("TERM", "xterm")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    assert_eq!(req[0]["input"][0]["content"][0]["text"], "保留草稿 again");
+}
+
+#[tokio::test]
+async fn persist_interactive_preferences_and_show_exit_totals() {
+    let home = tempdir().unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "/thinking full\r"),
+            ("Thinking · full", "/effort low\r"),
+            ("Effort: low", "message\r"),
+            ("Done in", "\x04"),
+        ],
+    );
+    let (out, _) = run_with(home.path(), &[], vec![complete(vec![text("ok")])], |cmd| {
+        cmd.env("TERM", "xterm")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    assert!(
+        out.status.success() && log.contains("Session saved · 30 in · 5 out"),
+        "{log}"
+    );
+    let cfg: serde_json::Value =
+        serde_json::from_slice(&fs::read(home.path().join(".novi/config.json")).unwrap()).unwrap();
+    assert_eq!(cfg["show_thinking"], "full");
+    assert_eq!(cfg["reasoning_effort"], "low");
+}
+
+#[tokio::test]
+async fn busy_shell_has_independent_approval_and_private_output() {
+    let dir = tempdir().unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "task\r"),
+            ("[y/N]", "y\r"),
+            ("Running Bash", "!touch denied\r"),
+            ("[y/N]", "n\r"),
+            ("Bash denied", "!!echo hidden-value\r"),
+            ("[y/N]", "y\r"),
+            ("[exit 0,", "!echo included-value\r"),
+            ("[y/N]", "y\r"),
+            ("Shared at the next step", "!!touch proceed\r"),
+            ("[y/N]", "y\r"),
+            ("Done in", "\x04"),
+        ],
+    );
+    let responses = vec![
+        complete(vec![call(
+            "wait",
+            "while [ ! -f proceed ]; do sleep 0.02; done",
+        )]),
+        complete(vec![text("ok")]),
+    ];
+    let (out, req) = run_with(dir.path(), &[], responses, |cmd| {
+        cmd.env("TERM", "xterm")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    assert_eq!(out.stdout, b"ok\n");
+    assert!(!dir.path().join("denied").exists());
+    let input = req[1]["input"].to_string();
+    assert!(!input.contains("hidden-value") && !input.contains("denied"));
+    assert_eq!(input.matches("I ran this command myself").count(), 1);
+    assert!(input.contains("included-value"));
+}
+
+#[tokio::test]
+async fn pickers_search_copy_and_default_html_are_local() {
+    let home = tempdir().unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "/effort\r"),
+            ("Reasoning effort", "low\r"),
+            ("Effort: low", "/thinking\r"),
+            ("Reasoning summaries", "full\r"),
+            ("Thinking · full", "one\r"),
+            ("Done in", "two\r"),
+            ("Done in", "\x06needle"),
+            ("2 of 2 matches", "\r"),
+            ("1 of 2 matches", "\x1b"),
+            ("Ask novi anything", "/copy code 2\r"),
+            ("Copy which code block?", "\x1b[B\r"),
+            ("Copied · 3 characters", "/export\r"),
+            ("exported novi-", "\x04"),
+        ],
+    );
+    let (out, req) = run_with(
+        home.path(),
+        &[],
+        vec![
+            complete(vec![text("needle\n```\nfirst\n```\n```\nxyz\n```")]),
+            complete(vec![text("needle")]),
+        ],
+        |cmd| {
+            cmd.env("TERM", "xterm")
+                .env("SSH_CONNECTION", "fake")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    assert_eq!(req[0]["reasoning"]["effort"], "low");
+    assert!(log.contains("\x1b]52;c;eHl6\x07"));
+    assert!(
+        fs::read_dir(home.path())
+            .unwrap()
+            .flatten()
+            .any(|f| f.file_name().to_string_lossy().ends_with(".html"))
+    );
+}
+
+#[tokio::test]
+async fn missing_key_keeps_the_unsent_message_out_of_the_journal() {
+    let dir = tempdir().unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "unsent draft\r"),
+            ("Sign in", "\x1b"),
+            ("Message not sent", ""),
+            ("unsent draft", "\x15\x04"),
+        ],
+    );
+    let (out, _) = run_with(dir.path(), &[], vec![], |cmd| {
+        cmd.env_remove("OPENAI_BASE_URL")
+            .env_remove("OPENAI_API_KEY")
+            .env("TERM", "xterm")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success() && out.stdout.is_empty(), "{log}");
+    assert_eq!(
+        fs::read_dir(dir.path().join(".novi/sessions"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert!(!dir.path().join(".novi/config.json").exists());
+}
+
+#[tokio::test]
+async fn automatic_title_uses_no_tools_and_is_not_a_conversation_turn() {
+    let dir = tempdir().unwrap();
+    let p = pty();
+    fs::create_dir(dir.path().join(".novi")).unwrap();
+    fs::write(
+        dir.path().join(".novi/config.json"),
+        r#"{"session_titles":"auto"}"#,
+    )
+    .unwrap();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "first prompt\r"),
+            ("Session title: Local topic", "/status\r"),
+            ("60 (0 cached)", "\x04"),
+        ],
+    );
+    let (out, requests) = run_with(
+        dir.path(),
+        &[],
+        vec![
+            complete(vec![text("first reply")]),
+            complete(vec![text("Local topic")]),
+        ],
+        |cmd| {
+            cmd.env("TERM", "xterm")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    assert_eq!(out.stdout, b"first reply\n");
+    assert_eq!(requests[1]["tools"], serde_json::json!([]));
+    assert!(!requests[1].to_string().contains("transcript.json"));
+    let path = transcript_path(dir.path());
+    assert!(!fs::read_to_string(&path).unwrap().contains("Local topic"));
+    assert!(
+        fs::read_to_string(path.with_file_name("session.json"))
+            .unwrap()
+            .contains("Local topic")
+    );
+}
+
+#[tokio::test]
+async fn long_session_defers_earlier_steps_until_expanded() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    let (result, _) = common::run(dir, &["seed"], vec![complete(vec![text("hidden-reply")])]).await;
+    assert!(result.status.success());
+    let path = transcript_path(dir).with_file_name("history.jsonl");
+    let mut log = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    for i in 1..=30 {
+        writeln!(
+            log,
+            "{}",
+            serde_json::json!({"type":"message","role":"user","content":format!("prompt {i}")})
+        )
+        .unwrap();
+        writeln!(log, "{}", text(&format!("answer {i}"))).unwrap();
+    }
+    drop(log);
+    let before = fs::read(&path).unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "\x06hidden-reply"),
+            ("0 of 0 matches", "\x1b"),
+            ("Ask novi anything", "\x0f"),
+            ("Showing every step", "\x06hidden-reply"),
+            ("1 of 1 matches", "\x1b"),
+            ("Ask novi anything", "\x04"),
+        ],
+    );
+    let (out, _) = run_with(dir, &["-c"], vec![], |cmd| {
+        cmd.env("TERM", "xterm")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let shown = reader.join().unwrap();
+    assert!(out.status.success() && out.stdout.is_empty(), "{shown}");
+    assert!(shown.contains("earlier steps") && shown.contains("answer 30"));
+    assert_eq!(before, fs::read(&path).unwrap());
+}
+
+#[tokio::test]
+async fn switching_gateway_protocol_preserves_history_and_auth_scope() {
+    use serde_json::json;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+        process::Command,
+    };
+    let dir = tempdir().unwrap();
+    let p = pty();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    fs::create_dir(dir.path().join(".novi")).unwrap();
+    let file = dir.path().join(".novi/config.json");
+    fs::write(&file,json!({"model":"plain","gateway":{"api_base":format!("http://{}/v1",listener.local_addr().unwrap()),"api_key_env":"LOCAL_KEY","auto_route":true}}).to_string()).unwrap();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "initial\r"),
+            ("Done in", "/model claude-local\r"),
+            ("Model: claude-local", "second\r"),
+            ("Done in", "\x04"),
+        ],
+    );
+    let child = Command::new(env!("CARGO_BIN_EXE_novi"))
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("TERM", "xterm")
+        .env("LOCAL_KEY", "mock-only")
+        .current_dir(dir.path())
+        .stdin(p.slave.try_clone().unwrap())
+        .stderr(p.slave)
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let serve = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        common::read_request(&mut socket, Some("Bearer mock-only")).await;
+        let data = complete(vec![
+            json!({"type":"reasoning","encrypted_content":"old-reasoning"}),
+            text("first reply"),
+        ])
+        .to_string();
+        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",data.len()).as_bytes()).await.unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = BufReader::new(socket);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert!(socket.read_line(&mut head).await.unwrap() > 0);
+        }
+        assert!(
+            head.starts_with("POST /v1/messages ")
+                && head.contains("x-api-key: mock-only")
+                && !head.contains("authorization:")
+        );
+        let n = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut buf = vec![0; n];
+        socket.read_exact(&mut buf).await.unwrap();
+        let body = String::from_utf8(buf).unwrap();
+        assert!(
+            body.contains("first reply")
+                && body.contains("second")
+                && !body.contains("old-reasoning")
+        );
+        let data =
+            json!({"stop_reason":"end_turn","content":[{"type":"text","text":"done"}]}).to_string();
+        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",data.len()).as_bytes()).await.unwrap();
+    };
+    let (out, _) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(child.wait_with_output(), serve)
+    })
+    .await
+    .unwrap();
+    let log = reader.join().unwrap();
+    let out = out.unwrap();
+    assert!(out.status.success() && !log.contains("mock-only"), "{log}");
+    assert_eq!(out.stdout, b"first reply\ndone\n");
+    let saved = fs::read_to_string(file).unwrap();
+    assert!(saved.contains("claude-local") && !saved.contains("mock-only"));
+}
+
+#[tokio::test]
+async fn terminal_task_continues_and_print_is_one_shot() {
+    for print in [false, true] {
+        let home = tempdir().unwrap();
+        let p = pty();
+        let reader = if print {
+            interact(p.master, &[])
+        } else {
+            interact(p.master, &[("Done in", "follow up\r"), ("Done in", "\x04")])
+        };
+        let args: &[&str] = if print { &["-p", "task"] } else { &["task"] };
+        let mut responses = vec![complete(vec![text("first reply")])];
+        if !print {
+            responses.push(complete(vec![text("second reply")]));
+        }
+        let (out, requests) = run_with(home.path(), args, responses, |cmd| {
+            cmd.env("TERM", "xterm")
+                .stdin(p.slave.try_clone().unwrap())
+                .stdout(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        })
+        .await;
+        let log = reader.join().unwrap();
+        assert!(out.status.success(), "{log}");
+        assert_eq!(log.contains("\x1b[?1049h"), !print);
+        assert_eq!(requests[0]["input"][0]["content"][0]["text"], "task");
+        if !print {
+            assert!(requests[1]["input"].to_string().contains("follow up"));
+            assert!(log.contains("second reply"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn catalog_guards_model_typos_and_preserves_other_settings() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    let p = pty();
+    fs::create_dir(dir.join(".novi")).unwrap();
+    let cfg = dir.join(".novi/config.json");
+    fs::write(
+        &cfg,
+        r#"{"model":"old","context_window":40000,"theme":"light","reasoning_effort":"medium"}"#,
+    )
+    .unwrap();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "/model nww\r"),
+            ("Model not listed", "\x1b"),
+            ("Ask novi anything", "/model new\r"),
+            ("Model: new", "/effort medium\r"),
+            ("takes /effort default or: low, high", "prompt\r"),
+            ("Done in", "\x04"),
+        ],
+    );
+    let (out,req)=run_with(dir,&[],vec![complete(vec![text("ok")])],|cmd|{
+        let url=cmd.as_std().get_envs().find(|(k,_)| *k=="OPENAI_BASE_URL").unwrap().1.unwrap().to_string_lossy();
+        fs::write(dir.join(".novi/models.json"),serde_json::json!({"endpoint":format!("{url}/responses"),"models":{"new":{"window":50000,"efforts":["low","high"]}}}).to_string()).unwrap();
+        cmd.env_remove("NOVI_MODEL").env("TERM","xterm").stdin(p.slave.try_clone().unwrap()).stderr(p.slave);
+    }).await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    assert_eq!(req[0]["model"], "new");
+    assert_eq!(req[0]["reasoning"]["effort"], "high");
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(cfg).unwrap()).unwrap();
+    assert_eq!(saved["theme"], "light");
+    assert_eq!(saved["model_windows"]["old"], 40000);
+    assert_eq!(saved["model"], "new");
+}
+
+#[tokio::test]
+async fn copilot_login_needs_explicit_consent_and_hides_code_from_scrollback() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    let p = pty();
+    let sdk = dir.join("sdk");
+    fs::write(&sdk,r##"#!/bin/sh
+[ -z "$OPENAI_API_KEY" ] && [ -z "$COPILOT_GITHUB_TOKEN" ] || exit 1
+read request
+printf '%s\n' "$request" >> "$HOME/requests"
+case "$request" in
+  *login*) echo '{"login":{"code":"ABCD-EFGH"}}'; while [ ! -f "$HOME/ready" ]; do sleep 0.02; done; echo '{"result":{"authenticated":true}}';;
+  *logout*) echo '{"result":{"authenticated":false}}';;
+  *) exit 1;;
+esac
+"##).unwrap();
+    fs::set_permissions(&sdk, fs::Permissions::from_mode(0o700)).unwrap();
+    let reader = std::thread::spawn({
+        let ready = dir.join("ready");
+        move || {
+            let mut tty = fs::File::from(p.master);
+            let mut log = Vec::new();
+            let mut buf = [0; 4096];
+            for (marker, keys) in [
+                ("Ask novi anything", "/login copilot\r"),
+                ("[y/N]", "n\r"),
+                ("cancelled", "/login copilot\r"),
+                ("[y/N]", "y\r"),
+                ("ABCD-EFGH", ""),
+                ("Copilot account updated", "/logout copilot\r"),
+                ("[y/N]", "y\r"),
+                ("Copilot account updated", "\x04"),
+            ] {
+                while !log.windows(marker.len()).any(|w| w == marker.as_bytes()) {
+                    let n = tty.read(&mut buf).unwrap();
+                    assert!(n > 0, "missing {marker}");
+                    log.extend_from_slice(&buf[..n]);
+                }
+                let at = log
+                    .windows(marker.len())
+                    .position(|w| w == marker.as_bytes())
+                    .unwrap();
+                log.drain(..at + marker.len());
+                if keys.is_empty() {
+                    fs::write(&ready, "ok").unwrap();
+                } else {
+                    tty.write_all(keys.as_bytes()).unwrap();
+                }
+            }
+            let _ = tty.read_to_end(&mut log);
+            String::from_utf8_lossy(&log).into_owned()
+        }
+    });
+    let (out, _) = run_with(dir, &[], vec![], |cmd| {
+        cmd.env("TERM", "xterm")
+            .env("NOVI_COPILOT_PYTHON", sdk)
+            .env("COPILOT_GITHUB_TOKEN", "bad")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    assert!(
+        out.status.success() && out.stdout.is_empty() && !log.contains("ABCD-EFGH"),
+        "{log}"
+    );
+    let requests = fs::read_to_string(dir.join("requests")).unwrap();
+    assert_eq!(requests.lines().count(), 2);
+    assert!(requests.contains("\"allow_plaintext\":true"));
+    let saved = fs::read_to_string(dir.join(".novi/config.json")).unwrap();
+    assert!(!saved.contains("ABCD-EFGH") && saved.contains("false"));
 }

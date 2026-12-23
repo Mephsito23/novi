@@ -4,12 +4,13 @@ use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::{
     collections::HashSet,
     env,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{BufRead, BufReader, ErrorKind, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -23,6 +24,10 @@ pub struct Info {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub turns: u64,
+    #[serde(default)]
+    pub tool_calls: u64,
+    #[serde(default)]
+    pub context_edits: u64,
     pub input_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_context_tokens: Option<u64>,
@@ -35,7 +40,12 @@ pub struct Info {
 }
 
 pub(crate) fn directory(path: PathBuf) -> Result<PathBuf> {
-    if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&path)
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    let builder = builder.mode(0o700);
+    #[cfg(windows)]
+    let builder = builder.recursive(false);
+    if let Err(e) = builder.create(&path)
         && e.kind() != ErrorKind::AlreadyExists
     {
         return Err(e.into());
@@ -48,11 +58,7 @@ pub(crate) fn directory(path: PathBuf) -> Result<PathBuf> {
     Ok(path)
 }
 pub fn home() -> Result<PathBuf> {
-    directory(
-        PathBuf::from(env::var_os("HOME").context("HOME is required")?)
-            .canonicalize()?
-            .join(".novi"),
-    )
+    directory(crate::platform::home()?.canonicalize()?.join(".novi"))
 }
 fn root(trash: bool) -> Result<PathBuf> {
     directory(home()?.join(if trash { "trash" } else { "sessions" }))
@@ -118,6 +124,8 @@ impl Info {
             created_at: now,
             updated_at: now,
             turns: 0,
+            tool_calls: 0,
+            context_edits: 0,
             input_tokens: 0,
             last_context_tokens: None,
             cached_tokens: 0,
@@ -159,6 +167,32 @@ impl Info {
         Ok(meta)
     }
 
+    pub fn picker_label(&self, n: usize, width: usize) -> String {
+        let elapsed = (Utc::now() - self.updated_at).num_seconds().max(0);
+        let ago = match elapsed {
+            0..60 => "now".into(),
+            60..3600 => format!("{}m ago", elapsed / 60),
+            3600..86400 => format!("{}h ago", elapsed / 3600),
+            _ => format!("{}d ago", elapsed / 86400),
+        };
+        let folder = self
+            .cwd
+            .as_deref()
+            .and_then(Path::file_name)
+            .unwrap_or_default()
+            .to_string_lossy();
+        let cost = self
+            .cost_usd
+            .map(|n| format!(" · ${n:.3}"))
+            .unwrap_or_default();
+        let title = crate::style::fit(&crate::style::single(&self.title), (width / 3).max(6));
+        format!(
+            "{n}. {title} · {ago} · {} calls{cost} · {} · {}",
+            self.turns,
+            crate::style::single(&folder),
+            self.id
+        )
+    }
     pub fn label(&self) -> String {
         format!(
             "{}  {} UTC  {:>3} turns  {}  {}",
@@ -220,7 +254,15 @@ fn find(id: &str, trash: bool) -> Result<PathBuf> {
 }
 
 fn lock(dir: &Path) -> Result<File> {
-    let file = OpenOptions::new()
+    #[cfg(windows)]
+    let file = crate::platform::private_file()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(".session.lock"))?;
+    #[cfg(unix)]
+    let file = crate::platform::private_file()
         .read(true)
         .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
         .open(dir)?;
@@ -419,11 +461,9 @@ impl Session {
     }
     fn append_record(&mut self, items: Vec<Value>, entry: Option<Value>) -> Result<()> {
         let path = self.transcript.dir.join("history.jsonl");
-        let mut journal = OpenOptions::new()
+        let mut journal = crate::platform::private_file()
             .append(true)
             .create(true)
-            .mode(0o600)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
             .open(&path)?;
         ensure!(journal.metadata()?.is_file(), "invalid journal");
         if journal.metadata()?.len() == 0 {
@@ -439,25 +479,20 @@ impl Session {
         self.save_info()
     }
 
+    // UI receipts are journal-only. They never enter the editable transcript.
+    pub fn receipt(&self, note: &str) -> Result<()> {
+        let mut journal = crate::platform::private_file()
+            .append(true)
+            .open(self.transcript.dir.join("history.jsonl"))?;
+        ensure!(journal.metadata()?.is_file(), "invalid journal");
+        record(
+            &mut journal,
+            &serde_json::json!({"type":"receipt","note":note}),
+        )
+    }
     pub fn visit_history(&self, mut visit: impl FnMut(&Value)) -> Result<()> {
-        let path = self.transcript.dir.join("history.jsonl");
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(&path);
-        match file {
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                for item in self.transcript.items() {
-                    visit(item);
-                }
-            }
-            other => {
-                let file = other?;
-                ensure!(file.metadata()?.is_file(), "invalid journal");
-                for line in BufReader::new(file).lines() {
-                    visit(&serde_json::from_str(&line?).context("invalid history.jsonl")?);
-                }
-            }
+        if !visit_journal(&self.transcript.dir, &mut visit)? {
+            self.transcript.items().iter().for_each(visit);
         }
         Ok(())
     }
@@ -485,6 +520,38 @@ impl Session {
     }
 }
 
+fn visit_journal(dir: &Path, mut visit: impl FnMut(&Value)) -> Result<bool> {
+    let path = dir.join("history.jsonl");
+    let file = match crate::platform::private_file().read(true).open(&path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        other => other?,
+    };
+    ensure!(file.metadata()?.is_file(), "invalid journal");
+    for line in BufReader::new(file).lines() {
+        visit(&serde_json::from_str(&line?).context("invalid history.jsonl")?);
+    }
+    Ok(true)
+}
+
+// The active session already owns its lock. A local copy command can read
+// completed records between polls without reopening a second writer.
+pub fn replies(info: &Info) -> Result<Vec<String>> {
+    let dir = find(&info.id, false)?;
+    let mut replies = Vec::new();
+    let mut collect = |item: &Value| {
+        if item["role"] == "assistant" {
+            let reply = text(item);
+            if !reply.trim().is_empty() {
+                replies.push(reply);
+            }
+        }
+    };
+    if !visit_journal(&dir, &mut collect)? {
+        Transcript::open(&dir)?.items().iter().for_each(collect);
+    }
+    Ok(replies)
+}
+
 fn record(file: &mut File, item: &Value) -> Result<()> {
     if item["type"] != "reasoning" && item["role"] != "developer" {
         writeln!(file, "{}", item)?;
@@ -493,7 +560,11 @@ fn record(file: &mut File, item: &Value) -> Result<()> {
 }
 
 pub(crate) fn render(out: &mut String, item: &Value) {
-    if matches!(item["role"].as_str(), Some("user" | "assistant")) {
+    if item["type"] == "receipt" {
+        if let Some(note) = item["note"].as_str() {
+            out.push_str(&format!("> {}\n\n", crate::style::single(note)));
+        }
+    } else if matches!(item["role"].as_str(), Some("user" | "assistant")) {
         let role = if item["role"] == "user" {
             "You"
         } else {
@@ -520,11 +591,7 @@ pub fn input_history(all: bool) -> Result<Vec<String>> {
     rows.sort_by_key(|r| r.cwd.as_ref() != Some(&cwd));
     for row in rows.into_iter().take(100) {
         let path = root(false)?.join(row.id).join("history.jsonl");
-        let Ok(file) = OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(path)
-        else {
+        let Ok(file) = crate::platform::private_file().read(true).open(path) else {
             continue;
         };
         if !file.metadata()?.is_file() {

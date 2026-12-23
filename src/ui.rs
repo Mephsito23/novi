@@ -57,6 +57,7 @@ impl ContextBar {
     }
 }
 
+#[derive(Clone)]
 pub struct Footer {
     pub model: String,
     pub context: Option<u64>,
@@ -184,8 +185,21 @@ impl Ui {
         row("Context", context);
         row(
             "This session",
-            format!("{} turns · {}", info.turns, info.id),
+            format!(
+                "{} model calls · {} tool calls · {} context edits",
+                info.turns, info.tool_calls, info.context_edits
+            ),
         );
+        row("Session ID", info.id.clone());
+        if info.input_tokens > 0 {
+            row(
+                "Cache",
+                format!(
+                    "{:.1}% cached",
+                    100. * info.cached_tokens as f64 / info.input_tokens as f64
+                ),
+            );
+        }
         let cost = footer
             .cost
             .map(|n| format!(" · ${n:.4}"))
@@ -259,39 +273,7 @@ impl Ui {
     pub fn resume(self, session: &crate::session::Session) {
         self.notice(&session.info.label());
         if crate::tui::active() {
-            let mut commands = std::collections::HashMap::new();
-            let result = session.visit_history(|item| {
-                let id = item["call_id"].as_str().unwrap_or_default();
-                if item["type"] == "function_call" {
-                    let args = serde_json::from_str::<serde_json::Value>(
-                        item["arguments"].as_str().unwrap_or_default(),
-                    )
-                    .unwrap_or_default();
-                    commands.insert(id.to_owned(), args);
-                } else if item["type"] == "function_call_output" {
-                    if let Some(args) = commands.remove(id) {
-                        crate::tui::tool(
-                            args["command"].as_str().unwrap_or("[invalid tool request]"),
-                            item["output"].as_str().unwrap_or_default(),
-                            args["description"].as_str().unwrap_or_default(),
-                        );
-                    }
-                } else if item["role"] == "user" {
-                    self.user(&crate::session::content_text(&item["content"]));
-                    if let Some(parts) = item["content"].as_array() {
-                        for p in parts.iter().filter(|p| p["type"] == "input_image") {
-                            if let Some(label) = p["label"].as_str() {
-                                self.notice(label);
-                            } else if let Some(url) = p["image_url"].as_str() {
-                                self.notice(&crate::attachments::describe(url));
-                            }
-                        }
-                    }
-                } else if item["role"] == "assistant" {
-                    let reply = crate::session::content_text(&item["content"]);
-                    crate::tui::reply(&reply);
-                }
-            });
+            let result = crate::tui::replay(session);
             if let Err(err) = result {
                 self.notice(&format!("history: {err}"));
             }
@@ -628,11 +610,7 @@ impl Preview {
     }
     pub fn finish(&mut self, reply: &str, done: bool) -> io::Result<()> {
         use std::io::IsTerminal;
-        let same_display = !done
-            || matches!(
-                (nix::unistd::ttyname(io::stdout()), nix::unistd::ttyname(io::stderr())),
-                (Ok(out), Ok(err)) if out == err
-            );
+        let same_display = !done || crate::platform::same_display();
         // Never stream speculative text into a pipe receiving the final answer.
         if !same_display && !crate::tui::active() {
             self.close_line();

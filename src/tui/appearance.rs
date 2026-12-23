@@ -97,6 +97,31 @@ pub(super) const HELP: &[(&str, &str)] = &[
     ("Ctrl+Z", "Suspend · fg resumes"),
     ("Ctrl+D", "Quit when idle"),
 ];
+pub(super) fn shortcuts(width: usize) -> Vec<String> {
+    let key = HELP.iter().map(|(key, _)| key.width()).max().unwrap_or(0) + 2;
+    let cell = key
+        + HELP
+            .iter()
+            .map(|(_, label)| label.width())
+            .max()
+            .unwrap_or(0)
+        + 3;
+    let cols = (width / cell).clamp(1, 3);
+    let rows = HELP.len().div_ceil(cols);
+    (0..rows)
+        .map(|row| {
+            let mut s = String::new();
+            for &(name, desc) in HELP.iter().skip(row).step_by(rows) {
+                s += &format!(
+                    "  {name}{}{desc}{}",
+                    " ".repeat(key - name.width()),
+                    " ".repeat(cell - key - 2 - desc.width())
+                );
+            }
+            s.trim_end().to_owned()
+        })
+        .collect()
+}
 #[cfg(test)]
 mod tests {
     use super::*;

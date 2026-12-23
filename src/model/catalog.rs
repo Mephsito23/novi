@@ -7,6 +7,8 @@ use std::path::PathBuf;
 #[derive(Serialize, Deserialize, Default, Clone)]
 pub struct Metadata {
     pub window: Option<u64>,
+    #[serde(default)]
+    pub efforts: Option<Vec<String>>,
     pub image_max_bytes: Option<usize>,
     input: Option<f64>,
     cached: Option<f64>,
@@ -25,6 +27,26 @@ impl Metadata {
                 .or_else(|| number(&row["pricing"][per_token]))
         };
         Self {
+            efforts: [
+                "reasoning_efforts",
+                "supported_reasoning_efforts",
+                "supported_reasoning_levels",
+                "efforts",
+            ]
+            .iter()
+            .find_map(|key| row[*key].as_array())
+            .and_then(|levels| {
+                let found: Vec<_> = crate::config::EFFORTS
+                    .iter()
+                    .filter(|e| {
+                        levels
+                            .iter()
+                            .any(|v| v.as_str().or_else(|| v["effort"].as_str()) == Some(**e))
+                    })
+                    .map(|e| e.to_string())
+                    .collect();
+                (levels.is_empty() || !found.is_empty()).then_some(found)
+            }),
             image_max_bytes: row["image_max_bytes"]
                 .as_u64()
                 .and_then(|n| usize::try_from(n).ok())
@@ -62,23 +84,22 @@ struct Cache {
 fn path() -> Result<PathBuf> {
     Ok(crate::session::home()?.join("models.json"))
 }
+pub fn cached(endpoint: &reqwest::Url) -> Option<BTreeMap<String, Metadata>> {
+    let file = path().ok()?;
+    let meta = file.symlink_metadata().ok()?;
+    if !meta.is_file()
+        || meta.len() > 8_000_000
+        || meta.modified().ok()?.elapsed().ok()?.as_secs() > 86400
+    {
+        return None;
+    }
+    let cache: Cache = serde_json::from_slice(&crate::session::read(&file).ok()??).ok()?;
+    (cache.endpoint == endpoint.as_str()).then_some(cache.models)
+}
 pub fn lookup(endpoint: &reqwest::Url, name: &str) -> Metadata {
-    let load = || -> Option<Metadata> {
-        let file = path().ok()?;
-        let meta = file.symlink_metadata().ok()?;
-        if !meta.is_file()
-            || meta.len() > 8_000_000
-            || meta.modified().ok()?.elapsed().ok()?.as_secs() > 86400
-        {
-            return None;
-        }
-        let mut cache: Cache = serde_json::from_slice(&crate::session::read(&file).ok()??).ok()?;
-        if cache.endpoint != endpoint.as_str() {
-            return None;
-        }
-        cache.models.remove(name)
-    };
-    load().unwrap_or_default()
+    cached(endpoint)
+        .and_then(|mut models| models.remove(name))
+        .unwrap_or_default()
 }
 pub fn store(cfg: &Config, value: Value) -> Result<Vec<String>> {
     let mut models = BTreeMap::new();

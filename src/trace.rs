@@ -2,9 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
-    fs::OpenOptions,
     io::{BufRead, BufReader, Write},
-    os::unix::fs::OpenOptionsExt,
     path::PathBuf,
 };
 fn path(id: &str) -> Result<PathBuf> {
@@ -44,11 +42,9 @@ fn sanitize(v: &mut Value, key: Option<&str>) {
     }
 }
 pub fn record(id: &str, body: &Value, key: Option<&str>) -> Result<()> {
-    let mut file = OpenOptions::new()
+    let mut file = crate::platform::private_file()
         .append(true)
         .create(true)
-        .mode(0o600)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(path(id)?)?;
     let meta = file.metadata()?;
     ensure!(meta.is_file(), "invalid trace file");
@@ -65,9 +61,8 @@ pub fn record(id: &str, body: &Value, key: Option<&str>) -> Result<()> {
 }
 pub fn show(id: &str, number: Option<usize>) -> Result<()> {
     let id = crate::session::Session::open(id)?.info.id;
-    let file = OpenOptions::new()
+    let file = crate::platform::private_file()
         .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(path(&id)?)
         .context("no trace; enable trace_requests in ~/.novi/config.json")?;
     ensure!(file.metadata()?.is_file(), "invalid trace file");

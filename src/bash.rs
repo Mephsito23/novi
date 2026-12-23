@@ -1,4 +1,5 @@
 use anyhow::{Result, bail, ensure};
+#[cfg(unix)]
 use nix::{
     sys::signal::{Signal, killpg},
     unistd::Pid,
@@ -11,7 +12,9 @@ use std::{
     process::Stdio,
     time::{Duration, Instant},
 };
-use tokio::{io::AsyncReadExt, net::unix::pipe, process::Command};
+#[cfg(unix)]
+use tokio::net::unix::pipe;
+use tokio::{io::AsyncReadExt, process::Command};
 
 const OUTPUT_LIMIT: usize = 40_000;
 
@@ -58,8 +61,12 @@ pub async fn invoke(
         return Ok("bash: expected a command and timeout_s in 1..86400; nothing was run".into());
     }
     if crate::tui::active() {
-        crate::tui::action(args.description.as_deref().unwrap_or(&args.command));
-        crate::tui::live_tool(&format!("$ {}", crate::style::single(&args.command)));
+        let mut command = redact_output(&args.command);
+        if let Some(key) = &cfg.key {
+            command = command.replace(key, "[redacted]");
+        }
+        crate::tui::action(command.lines().next().unwrap_or_default());
+        crate::tui::live_tool(&format!("$ {command}"));
     } else if ui.live {
         ui.command(&args.command, args.description.as_deref(), timeout, !yes);
     } else if let Some(description) = args.description {
@@ -120,7 +127,35 @@ pub async fn invoke(
 }
 
 // Ctrl-C drops the task future; kill the whole group, not just the shell.
-pub struct ProcessGroup(pub tokio::process::Child);
+pub struct ProcessGroup(
+    pub tokio::process::Child,
+    // Kept alive until the child scope ends. Closing the last handle kills the job.
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    std::os::windows::io::OwnedHandle,
+);
+impl ProcessGroup {
+    pub fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
+        cmd.kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            Ok(Self(cmd.process_group(0).spawn()?))
+        }
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(0x08000000);
+            for key in ["SystemRoot", "USERPROFILE", "TEMP", "TMP", "PATH"] {
+                if let Some(value) = env::var_os(key) {
+                    cmd.env(key, value);
+                }
+            }
+            let child = cmd.spawn()?;
+            let job = crate::platform::job(&child)?;
+            Ok(Self(child, job))
+        }
+    }
+}
+#[cfg(unix)]
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
         let Some(id) = self.0.id() else { return };
@@ -175,25 +210,35 @@ pub async fn execute(
     key: Option<&str>,
 ) -> Result<String> {
     let start = Instant::now();
-    let (write, mut read) = pipe::pipe()?;
-    let fd = write.into_blocking_fd()?;
-    let child = Command::new("/bin/bash")
-        .args(["--noprofile", "--norc", "-c", command])
-        .env_clear()
-        .envs(env::vars_os().filter(|(k, _)| {
-            matches!(
-                k.to_str(),
-                Some("HOME" | "PATH" | "LANG" | "USER" | "TMPDIR" | "LC_ALL" | "SHELL" | "TZ")
-            )
-        }))
-        .envs(dir.map(|p| ("NOVI_SESSION", p)))
-        .stdin(Stdio::null())
-        .stdout(fd.try_clone()?)
-        .stderr(fd)
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut group = ProcessGroup(child);
+    #[cfg(unix)]
+    let (fd, mut read) = {
+        let (write, read) = pipe::pipe()?;
+        (write.into_blocking_fd()?, read)
+    };
+    #[cfg(windows)]
+    let (fd, mut read) = {
+        let (read, write) = std::io::pipe()?;
+        let handle = std::os::windows::io::OwnedHandle::from(read);
+        (
+            write,
+            tokio::fs::File::from_std(std::fs::File::from(handle)),
+        )
+    };
+    let mut group = ProcessGroup::spawn(
+        Command::new(crate::platform::bash())
+            .args(["--noprofile", "--norc", "-c", command])
+            .env_clear()
+            .envs(env::vars_os().filter(|(k, _)| {
+                matches!(
+                    k.to_str(),
+                    Some("HOME" | "PATH" | "LANG" | "USER" | "TMPDIR" | "LC_ALL" | "SHELL" | "TZ")
+                )
+            }))
+            .envs(dir.map(|p| ("NOVI_SESSION", p)))
+            .stdin(Stdio::null())
+            .stdout(fd.try_clone()?)
+            .stderr(fd),
+    )?;
     let mut output = Vec::new();
     let mut truncated = false;
     let mut last = 0;
@@ -226,8 +271,13 @@ pub async fn execute(
                     safe = safe.replace(secret, "[redacted]");
                 }
                 preview += &safe;
-                if preview.len() > OUTPUT_LIMIT {
-                    let cut = preview.ceil_char_boundary(preview.len() - OUTPUT_LIMIT);
+                let limit = if crate::tui::expanded() {
+                    4_000_000
+                } else {
+                    OUTPUT_LIMIT
+                };
+                if preview.len() > limit {
+                    let cut = preview.ceil_char_boundary(preview.len() - limit);
                     preview.drain(..cut);
                     preview.insert_str(0, "[earlier output omitted]\n");
                 }
@@ -317,7 +367,7 @@ pub fn redact_output(output: &str) -> String {
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
