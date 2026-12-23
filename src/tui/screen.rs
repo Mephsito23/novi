@@ -1,6 +1,9 @@
 //! Full-screen scrollback above a fixed prompt. Reflow on resize, and only
 //! replace changed rows on each frame. Never replay cursor controls from data.
-use crate::style::{clean, fit};
+use crate::style::{
+    Tone::{Dim, Rule, Shell},
+    Ui, clean, fit,
+};
 use crossterm::{
     event::{DisableMouseCapture, EnableMouseCapture},
     queue, terminal,
@@ -18,6 +21,10 @@ const LIMIT: usize = 100_000;
 
 // Only carry renderer SGR and validated web links across soft wraps.
 pub(crate) fn wrap(line: &str, width: usize) -> Vec<String> {
+    wrap_with_indent(line, width, "", 0)
+}
+
+fn wrap_with_indent(line: &str, width: usize, indent: &str, pad: usize) -> Vec<String> {
     let mut rows = Vec::new();
     let mut row = String::new();
     let mut style = "";
@@ -58,11 +65,11 @@ pub(crate) fn wrap(line: &str, width: usize) -> Vec<String> {
                 continue;
             }
             let w = g.width();
-            let avoid = col > 0
+            let avoid = col > pad
                 && glyphs.peek().is_some_and(|next| {
                     crate::markdown::avoid_break(g, next)
                         && col + w + next.width() > width
-                        && w + next.width() <= width
+                        && w + next.width() <= width.saturating_sub(pad)
                 });
             if col + w > width || avoid {
                 if !style.is_empty() {
@@ -72,8 +79,8 @@ pub(crate) fn wrap(line: &str, width: usize) -> Vec<String> {
                     row += "\x1b]8;;\x1b\\";
                 }
                 rows.push(row);
-                row = link.to_owned() + style;
-                col = 0;
+                row = indent.to_owned() + link + style;
+                col = pad;
             }
             row.push_str(g);
             col += w;
@@ -87,16 +94,55 @@ pub(crate) fn wrap(line: &str, width: usize) -> Vec<String> {
     rows
 }
 
+// Only tool groups get hanging indents. Keep soft wraps out of the log so
+// resizing and copying never change the underlying command or its output.
+#[derive(Clone, Copy)]
+struct LogLine<'a> {
+    text: &'a str,
+    tool: Option<Ui>,
+}
+impl LogLine<'_> {
+    fn layout(self, width: usize) -> (Vec<String>, &'static str) {
+        let Some(ui) = self.tool else {
+            return (wrap(self.text, width), "");
+        };
+        let guide = if width < 8 {
+            " │ "
+        } else if self.text.starts_with(&ui.paint(Rule, " │    "))
+            || self
+                .text
+                .strip_prefix(&ui.paint(Rule, " │  "))
+                .is_some_and(|body| body.starts_with(&ui.paint(Shell, "$ ")))
+        {
+            " │    "
+        } else {
+            " │  "
+        };
+        let indent = ui.paint(Rule, guide);
+        let expanded;
+        let text = if width < 10 && self.text.contains('\t') {
+            expanded = self.text.replace('\t', "    ");
+            &expanded
+        } else {
+            self.text
+        };
+        (wrap_with_indent(text, width, &indent, guide.width()), guide)
+    }
+}
+
 pub(super) struct Screen {
     log: VecDeque<String>,
     partial: String,
     rows: VecDeque<String>,
     width: usize,
+    tool_width: usize,
     offset: usize,
     last: Vec<String>,
     held: Option<Vec<String>>,
     cursor: Option<(usize, usize)>,
     groups: VecDeque<super::tools::Group>,
+    buttons: Vec<(usize, std::ops::Range<usize>, usize)>,
+    pressed_group: Option<usize>,
     pub live_tool: String,
     pub preview: String,
     pub summary_preview: String,
@@ -119,6 +165,7 @@ pub(super) struct Screen {
     pub selection: super::select::Selection,
     visible: usize,
     extra: Vec<String>,
+    extra_joins: Vec<Option<usize>>,
     last_first: usize,
 }
 impl Screen {
@@ -128,11 +175,14 @@ impl Screen {
             partial: String::new(),
             rows: VecDeque::new(),
             width: 0,
+            tool_width: crate::style::size().0,
             offset: 0,
             last: Vec::new(),
             held: None,
             cursor: None,
             groups: VecDeque::new(),
+            buttons: Vec::new(),
+            pressed_group: None,
             live_tool: String::new(),
             preview: String::new(),
             summary_preview: String::new(),
@@ -155,10 +205,24 @@ impl Screen {
             selection: Default::default(),
             visible: 0,
             extra: vec![],
+            extra_joins: vec![],
             last_first: 0,
         };
         screen.enter()?;
         Ok(screen)
+    }
+    fn entry(&self, index: usize) -> impl DoubleEndedIterator<Item = LogLine<'_>> {
+        let tool = self
+            .groups
+            .binary_search_by_key(&index, |g| g.at)
+            .ok()
+            .map(|_| self.ui);
+        self.log[index]
+            .split('\n')
+            .map(move |text| LogLine { text, tool })
+    }
+    fn log_lines(&self) -> impl DoubleEndedIterator<Item = LogLine<'_>> {
+        (0..self.log.len()).flat_map(|i| self.entry(i))
     }
     // Only freeze visible rows. The bounded scrollback keeps receiving the
     // original events, so releasing never replays a tool or drops new lines.
@@ -168,11 +232,9 @@ impl Screen {
             // the last frame (which may still show a running command or a preview).
             let width = crate::style::size().0.max(1);
             let mut rows: Vec<_> = self
-                .log
-                .iter()
+                .log_lines()
                 .rev()
-                .flat_map(|entry| entry.rsplit('\n'))
-                .flat_map(|line| wrap(line, width).into_iter().rev())
+                .flat_map(|line| line.layout(width).0.into_iter().rev())
                 .skip(self.offset)
                 .take(self.visible)
                 .collect();
@@ -240,6 +302,8 @@ impl Screen {
         }
         let dropped = self.log.len().saturating_sub(LIMIT);
         if dropped > 0 {
+            self.buttons.clear();
+            self.pressed_group = None;
             self.log.drain(..dropped);
             self.groups.retain(|g| g.at >= dropped);
             for g in &mut self.groups {
@@ -252,10 +316,17 @@ impl Screen {
                 .map(|(i, s)| (i - dropped, s))
                 .collect();
         }
-        while self.rows.len() > LIMIT {
-            self.rows.pop_front();
-        }
+        self.trim_rows();
         self.dirty = true;
+    }
+    fn trim_rows(&mut self) {
+        let dropped = self.rows.len().saturating_sub(LIMIT);
+        if dropped > 0 {
+            self.rows.drain(..dropped);
+            for g in &mut self.groups {
+                g.end_row = g.end_row.saturating_sub(dropped);
+            }
+        }
     }
     pub fn theme(&mut self, ui: crate::style::Ui) {
         self.ui = ui;
@@ -295,7 +366,7 @@ impl Screen {
             if self.offset > 0 {
                 self.offset += self.rows.len().saturating_sub(before + 1);
             }
-            self.rows.drain(..self.rows.len().saturating_sub(LIMIT));
+            self.trim_rows();
         }
         self.log[at] = rendered;
         self.replies.insert(at, raw);
@@ -319,6 +390,8 @@ impl Screen {
         self.log.clear();
         self.partial.clear();
         self.groups.clear();
+        self.buttons.clear();
+        self.pressed_group = None;
         self.rows.clear();
         self.selection = Default::default();
         self.live_tool.clear();
@@ -333,9 +406,15 @@ impl Screen {
         let text = self.live_tool.trim_end_matches('\n');
         let start = text
             .rmatch_indices('\n')
-            .nth(limit.min(4) - 1)
+            .nth(limit.min(2) - 1)
             .map_or(0, |(i, _)| i + 1);
         &text[start.max(text.ceil_char_boundary(text.len().saturating_sub(40000)))..]
+    }
+    pub fn live_expanded(&self) -> bool {
+        self.groups
+            .back()
+            .filter(|g| g.running)
+            .map_or(self.expanded, |g| g.expanded)
     }
     pub fn running(&self) -> bool {
         self.groups.back().is_some_and(|g| g.running)
@@ -344,7 +423,7 @@ impl Screen {
         self.tool(cmd, "", "", None);
         if let Some(g) = self.groups.back_mut() {
             g.running = true;
-            self.log[g.at] = g.render(self.expanded);
+            self.log[g.at] = g.render(self.ui, self.tool_width);
         }
     }
     pub fn tool(
@@ -366,11 +445,12 @@ impl Screen {
             ));
             let mut group = super::tools::Group::default();
             group.at = self.log.len() - 1;
+            group.expanded = self.expanded;
             self.groups.push_back(group);
         }
         if let Some(g) = self.groups.back_mut() {
             g.push(command, output, description, file);
-            self.log[g.at] = g.render(self.expanded);
+            self.log[g.at] = g.render(self.ui, self.tool_width);
         }
         self.width = 0;
         self.dirty = true;
@@ -383,6 +463,9 @@ impl Screen {
             queue!(out, DisableMouseCapture)?;
         }
         self.mouse = enabled;
+        self.pressed_group = None;
+        self.width = 0;
+        self.dirty = true;
         out.flush()
     }
     pub fn find_step(&mut self, older: bool) {
@@ -413,6 +496,34 @@ impl Screen {
     pub fn select(&mut self, m: crossterm::event::MouseEvent) -> Option<String> {
         use crossterm::event::{MouseButton::Left, MouseEventKind as Kind};
         self.dirty = true;
+        let hit = self
+            .buttons
+            .iter()
+            .find(|(y, cols, _)| *y == m.row as usize && cols.contains(&(m.column as usize)))
+            .map(|b| b.2);
+        match m.kind {
+            Kind::Down(Left) if hit.is_some() => {
+                self.pressed_group = hit;
+                self.selection = Default::default();
+                return None;
+            }
+            Kind::Up(Left) if self.pressed_group.is_some() => {
+                if self.pressed_group.take() == hit
+                    && self.width > 0
+                    && let Some(g) = self
+                        .groups
+                        .iter_mut()
+                        .find(|g| Some(g.at) == hit && !g.running)
+                {
+                    g.expanded = !g.expanded;
+                    self.log[g.at] = g.render(self.ui, self.tool_width);
+                    self.width = 0;
+                }
+                return None;
+            }
+            Kind::Down(Left) | Kind::Drag(Left) => self.pressed_group = None,
+            _ => {}
+        }
         let height = self.visible;
         let count = self.rows.len() + self.rendered_preview.len() + self.extra.len();
         if height == 0 || count == 0 {
@@ -448,6 +559,10 @@ impl Screen {
         let lines: Vec<_> = all().skip(a.0).take(b.0 - a.0 + 1).cloned().collect();
         // Only reconstruct wrap boundaries for the selected portion, not every frame.
         let mut joins = vec![None; lines.len()];
+        let extra_start = count - self.extra_joins.len();
+        for i in extra_start.max(a.0)..=b.0 {
+            joins[i - a.0] = self.extra_joins[i - extra_start];
+        }
         let mut end = self.rows.len();
         for (index, entry) in self.log.iter().enumerate().rev() {
             if end <= a.0 {
@@ -462,14 +577,15 @@ impl Screen {
                 });
             }
             let mut number = entry.split('\n').count();
-            for line in entry.rsplit('\n') {
+            for line in self.entry(index).rev() {
                 if end <= a.0 {
                     break;
                 }
                 number -= 1;
-                let start = end.saturating_sub(wrap(line, self.width).len());
+                let (rows, guide) = line.layout(self.width);
+                let start = end.saturating_sub(rows.len());
                 for i in (start + 1).max(a.0)..end.min(b.0 + 1) {
-                    joins[i - a.0] = Some(0);
+                    joins[i - a.0] = Some(guide.width());
                 }
                 if (a.0..=b.0).contains(&start) {
                     joins[start - a.0] = padding.get(&number).copied();
@@ -543,8 +659,9 @@ impl Screen {
             self.live_tool = live;
             self.partial = partial;
         }
-        for g in &self.groups {
-            self.log[g.at] = g.render(self.expanded);
+        for g in &mut self.groups {
+            g.expanded = self.expanded;
+            self.log[g.at] = g.render(self.ui, self.tool_width);
         }
         self.width = 0;
         self.offset = 0;
@@ -576,10 +693,10 @@ impl Screen {
             if self.offset > 0 && self.width > 0 && !self.last.is_empty() {
                 let old = self.width;
                 let mut at = self.last_first;
-                for (index, entry) in self.log.iter().enumerate() {
-                    let count = entry
-                        .split('\n')
-                        .map(|line| wrap(line, old).len())
+                for index in 0..self.log.len() {
+                    let count = self
+                        .entry(index)
+                        .map(|line| line.layout(old).0.len())
                         .sum::<usize>();
                     if at < count {
                         anchor = Some((index, at, count));
@@ -594,13 +711,37 @@ impl Screen {
                 for (&at, raw) in &self.replies {
                     self.log[at] = crate::markdown::render(self.ui, raw, width);
                 }
-                self.rows = self
-                    .log
-                    .iter()
-                    .flat_map(|s| s.split('\n'))
-                    .flat_map(|s| wrap(s, width))
-                    .collect();
-                self.rows.drain(..self.rows.len().saturating_sub(LIMIT));
+                self.rows.clear();
+                let mut groups = self.groups.iter_mut().peekable();
+                let spacer = "\n".to_owned() + &self.ui.paint(Rule, " │");
+                for (i, entry) in self.log.iter_mut().enumerate() {
+                    let mut group = groups.next_if(|g| g.at == i);
+                    if let Some(g) = group.as_mut() {
+                        if !g.expanded && self.tool_width != width {
+                            *entry = g.render(self.ui, width);
+                        }
+                        // Reserve a separate button row only when it cannot sit beside the summary.
+                        if entry.ends_with(&spacer) {
+                            entry.truncate(entry.len() - spacer.len());
+                        }
+                        if self.mouse
+                            && !g.running
+                            && (entry.contains('\n')
+                                || clean(entry).width() + 2 + super::tools::EXPAND.width() > width)
+                        {
+                            *entry += &spacer;
+                        }
+                    }
+                    let tool = group.is_some().then_some(self.ui);
+                    for text in entry.split('\n') {
+                        self.rows.extend(LogLine { text, tool }.layout(width).0);
+                    }
+                    if let Some(g) = group {
+                        g.end_row = self.rows.len();
+                    }
+                }
+                self.tool_width = width;
+                self.trim_rows();
             }
             self.last.clear();
             frame.push_str("\x1b[2J");
@@ -625,35 +766,56 @@ impl Screen {
                 self.preview_len = preview_len;
             }
             let preview = &self.rendered_preview;
-            // Folded output lives below the active command. Search still needs its rows.
-            if self.expanded || self.find.is_some() {
-                let output = if self.expanded {
-                    &self.live_tool
-                } else {
-                    self.live_tail(4)
-                };
-                for line in output.lines() {
-                    extra.extend(wrap(&format!(" │    {line}"), width));
+            // Keep the logical live lines for searches spanning two display rows.
+            let output = if self.live_expanded() {
+                &self.live_tool
+            } else if self.find.is_some() {
+                self.live_tail(2)
+            } else {
+                ""
+            };
+            let indent = self.ui.paint(Rule, " │    ");
+            let mut live = Vec::new();
+            let partial_len = extra.len();
+            let mut extra_joins = vec![None; partial_len];
+            for line in output.lines() {
+                let text = indent.clone() + &self.ui.paint(Dim, line);
+                let (rows, guide) = LogLine {
+                    text: &text,
+                    tool: Some(self.ui),
+                }
+                .layout(width);
+                extra_joins.push(None);
+                extra.extend(rows);
+                extra_joins.resize(extra.len(), Some(guide.width()));
+                if self.find.is_some() {
+                    live.push(text);
                 }
             }
             let len = self.rows.len() + preview.len() + extra.len();
             if let Some((index, within, old_count)) = anchor {
-                let count = |entry: &String| {
-                    entry
-                        .split('\n')
-                        .map(|line| wrap(line, width).len())
+                let count = |i| {
+                    self.entry(i)
+                        .map(|line| line.layout(width).0.len())
                         .sum::<usize>()
                 };
-                let before = self.log.iter().take(index).map(count).sum::<usize>();
-                let at = before + within * count(&self.log[index]) / old_count;
+                let before = (0..index).map(count).sum::<usize>();
+                let at = before + within * count(index) / old_count;
                 self.offset = len.saturating_sub(at + available);
             }
             let mut found = Vec::new();
             if let Some(query) = self.find.as_ref().filter(|q| !q.is_empty()) {
-                let mut matches = search(&self.log, self.rows.len(), width, query);
+                let mut matches = search(self.log_lines(), self.rows.len(), width, query);
                 if !extra.is_empty() || !preview.is_empty() {
-                    let active = preview.iter().chain(&extra).cloned().collect();
-                    let mut live = search(&active, len, width, query);
+                    let active = preview
+                        .iter()
+                        .chain(&extra[..partial_len])
+                        .map(|text| LogLine { text, tool: None });
+                    let active = active.chain(live.iter().map(|text| LogLine {
+                        text,
+                        tool: Some(self.ui),
+                    }));
+                    let mut live = search(active, len, width, query);
                     live.append(&mut matches);
                     matches = live;
                 }
@@ -698,7 +860,7 @@ impl Screen {
                 .collect();
             if !found.is_empty() {
                 let mut spans = vec![Vec::new(); lines.len()];
-                for (i, (row, left, right)) in found.into_iter().enumerate() {
+                for (i, (row, left, right, pad)) in found.into_iter().enumerate() {
                     if row < first || row >= first + lines.len() {
                         continue;
                     }
@@ -714,16 +876,52 @@ impl Screen {
                         if cells == 0 {
                             break;
                         }
-                        start = 0;
+                        start = pad;
                     }
                 }
                 for (line, ranges) in lines.iter_mut().zip(spans) {
                     super::select::mark_matches(line, ranges);
                 }
             }
+            // Overlay controls only on the displayed frame, never in copied or searched text.
+            self.buttons.clear();
+            if self.mouse && self.find.is_none() && self.held.is_none() {
+                for group in self.groups.iter().rev() {
+                    if group.end_row <= first {
+                        break;
+                    }
+                    let y = group.end_row - first - 1;
+                    if group.running
+                        || y >= lines.len()
+                        || (self.offset > 0 && y + 1 == lines.len())
+                    {
+                        continue;
+                    }
+                    let button = if group.expanded {
+                        super::tools::COLLAPSE
+                    } else {
+                        super::tools::EXPAND
+                    };
+                    let start = clean(&lines[y]).width() + 2;
+                    let button = if start + button.width() <= width {
+                        button
+                    } else if group.expanded {
+                        "[-]"
+                    } else {
+                        "[+]"
+                    };
+                    if start + button.width() <= width {
+                        lines[y] += "  ";
+                        lines[y] += &self.ui.paint(crate::style::Tone::Accent, button);
+                        self.buttons
+                            .push((y, start..start + button.width(), group.at));
+                    }
+                }
+            }
             self.last_first = first;
             self.visible = available;
             self.extra = extra;
+            self.extra_joins = extra_joins;
             self.selection.highlight(&mut lines, first);
             if self.offset > 0
                 && !self.selection.dragging()
@@ -771,15 +969,19 @@ impl Drop for Screen {
     fn drop(&mut self) {
         let _ = self.leave();
         let mut out = io::stderr().lock();
-        let lines = self
-            .log
-            .iter()
-            .rev()
-            .flat_map(|line| line.split('\n').rev())
-            .take(EXIT_LINES)
-            .collect::<Vec<_>>();
+        let width = crate::style::size().0.max(5);
+        let lines = self.log_lines().rev().take(EXIT_LINES).collect::<Vec<_>>();
         for line in lines.into_iter().rev() {
-            let _ = writeln!(out, "{}", clean(line));
+            if line.tool.is_some() {
+                if clean(line.text) == " │" {
+                    continue;
+                }
+                for row in line.layout(width).0 {
+                    let _ = writeln!(out, "{}", clean(&row));
+                }
+            } else {
+                let _ = writeln!(out, "{}", clean(line.text));
+            }
         }
         if !self.partial.is_empty() {
             let _ = writeln!(out, "{}", clean(&self.partial));
@@ -789,31 +991,38 @@ impl Drop for Screen {
 
 // Search logical lines so a resize cannot hide a match across a soft wrap.
 // Count back from the bottom because the rendered log has its own row limit.
-fn search(
-    log: &VecDeque<String>,
+fn search<'a>(
+    log: impl DoubleEndedIterator<Item = LogLine<'a>>,
     mut end: usize,
     width: usize,
     query: &str,
-) -> Vec<(usize, usize, usize)> {
+) -> Vec<(usize, usize, usize, usize)> {
     let query = query.to_lowercase();
     let mut hits = vec![];
-    for line in log.iter().rev().flat_map(|s| s.split('\n').rev()) {
+    for line in log.rev() {
         if end == 0 {
             break;
         }
-        let plain = clean(line).replace('\t', "    ").to_lowercase();
-        let rows = wrap(&plain, width);
+        let (rows, guide) = line.layout(width);
+        let pad = guide.width();
+        let plain = clean(line.text).replace('\t', "    ").to_lowercase();
         let mut positions = plain.match_indices(&query).peekable();
         let mut bytes = 0;
         let mut group = vec![];
         for (i, row) in rows.iter().enumerate() {
+            let text = clean(row).to_lowercase();
+            let (row, skip) = if i == 0 {
+                (text.as_str(), 0)
+            } else {
+                (text.strip_prefix(guide).unwrap_or(&text), pad)
+            };
             while let Some(&(at, _)) = positions.peek() {
                 if at >= bytes + row.len() {
                     break;
                 }
                 if let Some(index) = end.checked_sub(rows.len() - i) {
-                    let left = row[..at - bytes].width();
-                    group.push((index, left, left + query.width().saturating_sub(1)));
+                    let left = skip + row[..at - bytes].width();
+                    group.push((index, left, left + query.width().saturating_sub(1), pad));
                 }
                 positions.next();
             }
@@ -829,18 +1038,82 @@ fn search(
 mod tests {
     use super::*;
     #[test]
+    fn ran_continuations_stay_inside_the_guide() {
+        let mut ui = crate::style::Ui::new(crate::style::Theme::Dark);
+        ui.live = true;
+        let mut group = super::super::tools::Group::default();
+        group.push(
+            "echo abcdefghi",
+            "中文abcdefghi\n[exit 1, 0s]",
+            "检查测试结果",
+            None,
+        );
+        for expanded in [false, true] {
+            group.expanded = expanded;
+            let entry = group.render(ui, 12);
+            let rows: Vec<_> = entry
+                .lines()
+                .flat_map(|text| {
+                    LogLine {
+                        text,
+                        tool: Some(ui),
+                    }
+                    .layout(12)
+                    .0
+                })
+                .collect();
+            let plain: Vec<_> = rows.iter().map(|s| clean(s)).collect();
+            assert!(
+                plain[1..]
+                    .iter()
+                    .all(|row| row.starts_with(" │  ") && row.width() <= 12),
+                "{plain:?}"
+            );
+            if !expanded {
+                assert!(plain.iter().any(|s| s == " │  $ echo …"));
+                continue;
+            }
+            assert!(plain.iter().any(|s| s == " │    bcdefg"));
+            assert!(plain.iter().any(|s| s == " │    cdefgh"));
+            assert!(plain.iter().any(|s| s == " │  结果"));
+        }
+    }
+    #[test]
+    fn tool_wraps_preserve_copy_and_search_offsets_on_resize() {
+        let mut ui = Ui::new(Default::default());
+        ui.live = false;
+        let text = " │    中文abcdefghij";
+        let line = LogLine {
+            text,
+            tool: Some(ui),
+        };
+        for width in 5..32 {
+            let (rows, guide) = line.layout(width);
+            assert!(rows.iter().all(|row| row.width() <= width));
+            if width < 6 {
+                continue;
+            }
+            let mut joins = vec![Some(guide.width()); rows.len()];
+            joins[0] = None;
+            assert_eq!(
+                super::super::select::selected(&rows, &joins, (0, 6), (rows.len() - 1, 99)),
+                "中文abcdefghij"
+            );
+        }
+        assert_eq!(search([line].into_iter(), 3, 12, "bcde"), [(0, 11, 14, 6)]);
+        assert_eq!(search([line].into_iter(), 3, 12, "def"), [(1, 7, 9, 6)]);
+        assert_eq!(search([line].into_iter(), 1, 80, "def"), [(0, 13, 15, 6)]);
+    }
+    #[test]
     fn cjk_punctuation() {
         assert_eq!(wrap("你好，今天", 4), ["你", "好，", "今天"]);
     }
     #[test]
     fn find_is_independent_of_soft_wraps_and_styles() {
-        let log = VecDeque::from([
-            "not here".into(),
-            "\x1b[31mEOF (502)\x1b[0m".into(),
-            "end".into(),
-        ]);
-        assert_eq!(search(&log, 5, 6, "502"), [(2, 5, 7)]);
-        assert_eq!(search(&log, 3, 80, "502"), [(1, 5, 7)]);
-        assert!(search(&log, 3, 80, ")end").is_empty());
+        let log = ["not here", "\x1b[31mEOF (502)\x1b[0m", "end"]
+            .map(|text| LogLine { text, tool: None });
+        assert_eq!(search(log.into_iter(), 5, 6, "502"), [(2, 5, 7, 0)]);
+        assert_eq!(search(log.into_iter(), 3, 80, "502"), [(1, 5, 7, 0)]);
+        assert!(search(log.into_iter(), 3, 80, ")end").is_empty());
     }
 }

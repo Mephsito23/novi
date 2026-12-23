@@ -204,6 +204,21 @@ mod tests {
         assert!(!clean(&sparks).trim().is_empty());
     }
     #[test]
+    fn freehand_block_trail_impact_and_sparks() {
+        let s = Slam::new(0.78, 0.16, "editing", "done".into());
+        let mut ui = Ui::new(crate::style::Theme::Dark);
+        ui.live = true;
+        let at = |frame| s.stage(ui, 80, ContextBar::Block, (50, 12), frame);
+        let track = &at(111.)[2];
+        assert_eq!(clean(track), "  context ██████▊█████  56%");
+        assert!(track.contains("38;2;238;233;255") && track.contains("48;2;85;85;92"));
+        for (frame, x) in [(114., 10), (115., 9), (116., 11), (117., 10)] {
+            let track = clean(&at(frame)[2]);
+            assert_eq!(track.chars().position(|c| c == '█'), Some(x));
+        }
+        assert_eq!(clean(&at(118.)[3]), "        ·˙·· ˙   ˙");
+    }
+    #[test]
     fn keyframes_and_resize() {
         let s = Slam::new(0.8, 0.2, "editing", "done".into());
         assert_eq!(s.edge(0.), 0.8);

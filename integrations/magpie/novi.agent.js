@@ -6,6 +6,11 @@ export const agent = {
   bin: "novi",
   dir: "~/.novi",
   config: "~/.novi/config.json",
+  library: {
+    skills: "~/.novi/skills",
+    mcp: "~/.novi/config.json",
+    mcpFormat: "cursor",
+  },
   model: "model",
   merge: ["gateway"],
   ua: ["novi"],

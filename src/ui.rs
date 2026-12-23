@@ -77,7 +77,7 @@ pub struct Footer {
     pub cost: Option<f64>,
 }
 
-fn tokens(n: u64) -> String {
+pub(crate) fn tokens(n: u64) -> String {
     match n {
         0..1000 => n.to_string(),
         1000..1000000 => format!("{:.1}k", n as f64 / 1000.),
@@ -126,20 +126,32 @@ impl Footer {
             .filter(|c| *c > 0.)
             .map(|c| format!("   ${c:.3}"))
             .unwrap_or_default();
-        let level = self.level();
-        let label = match (self.context, level) {
-            (Some(n), Some(p)) => format!(
-                "{}{n} · {}%",
-                if self.estimated { "≈" } else { "" },
-                (p * 100.).round_ties_even() as u64
-            ),
-            _ => String::new(),
-        };
+        let used = self.context.unwrap_or_default();
+        let level = if used == 0 { Some(0.) } else { self.level() };
+        let percent = level.map_or_else(
+            || "—".to_string(),
+            |p| format!("{}%", (p * 100.).round_ties_even() as u64),
+        );
+        let prefix = if self.estimated { "≈" } else { "" };
+        let label = format!("{prefix}{} tokens · {percent}", tokens(used));
         // A temporary message (especially the search count) takes precedence over
         // the rest of the footer. Only drop ordinary hints when space runs out.
         let compact = notice.unwrap_or(if busy { "enter queues" } else { "/help" });
+        let bar_width = self.bar.width(width + 1);
+        // Prefer the shorter hint if it makes room for "context " and 8 cells.
+        let meter_room =
+            room.saturating_sub(model.width() + 5 + price.width() + label.width() + 17);
+        let preferred = if level.is_some()
+            && bar_width > 0
+            && compact.width() <= meter_room
+            && hint.width() > meter_room
+        {
+            compact
+        } else {
+            hint
+        };
         for (hint, cost) in [
-            (hint, price.as_str()),
+            (preferred, price.as_str()),
             (compact, price.as_str()),
             (hint, ""),
             ("", price.as_str()),
@@ -160,22 +172,23 @@ impl Footer {
             let spare = room - fixed;
             let mut right = String::new();
             let mut origin = None;
-            if let Some(ratio) = level {
-                let n = self.bar.width(width + 1).min(spare.saturating_sub(9));
-                if n >= 8 {
-                    let x = width - 2 - cost.width() - label.width() - 1 - n;
-                    origin = Some((x, n));
-                    right += &ui.paint(Dim, "context ");
-                    if staging {
-                        right += &" ".repeat(n + 1 + label.width());
-                    } else {
-                        right += &self.bar.draw(ui, n, ratio);
-                        right.push(' ');
-                        right += &ui.paint(Dim, &label);
-                    }
-                } else if !staging {
+            let n = bar_width.min(spare.saturating_sub(9));
+            if let Some(ratio) = level.filter(|_| n >= 8) {
+                let x = width - 2 - cost.width() - label.width() - 1 - n;
+                origin = Some((x, n));
+                right += &ui.paint(Dim, "context ");
+                if staging {
+                    right += &" ".repeat(n + 1 + label.width());
+                } else {
+                    right += &self.bar.draw(ui, n, ratio);
+                    right.push(' ');
                     right += &ui.paint(Dim, &label);
                 }
+            } else if !staging {
+                if spare >= 8 {
+                    right += &ui.paint(Dim, "context ");
+                }
+                right += &ui.paint(Dim, &label);
             }
             right += &ui.paint(Dim, cost);
             let gap = room - left.width() - clean(&right).width();
@@ -189,6 +202,14 @@ impl Footer {
             .next()
             .filter(|s| s.width() >= 4)
             .unwrap_or(&model);
+        if notice.is_none() && !staging && room >= label.width() + 2 {
+            let left = fit(short, room - label.width() - 2);
+            let gap = room - left.width() - label.width();
+            return (
+                ui.paint(Dim, &format!("  {left}{}{label}", " ".repeat(gap))),
+                None,
+            );
+        }
         (
             ui.paint(Dim, &format!("  {}", fit(notice.unwrap_or(short), room))),
             None,
@@ -830,7 +851,7 @@ mod tests {
         let normal = clean(&normal);
         assert_eq!(normal.split_once('━').unwrap().0.width(), x);
         assert_eq!(normal.matches('━').count(), n);
-        assert!(normal.contains("? for shortcuts") && normal.contains("58000 · 58%"));
+        assert!(normal.contains("? for shortcuts") && normal.contains("58.0k tokens · 58%"));
         assert_eq!(clean(&stage).width(), normal.width());
         assert!(!stage.contains('━') && stage.contains("$0.080"));
         let narrow = clean(&f.layout(ui, 59, false, None, false).0);
@@ -859,8 +880,11 @@ mod tests {
         for width in 5..120 {
             let text = clean(&footer.layout(ui, width, false, None, false).0);
             assert!(text.width() <= width, "{width}: {text}");
+            if width >= 30 {
+                assert!(text.contains("10.0k tokens · 50%"), "{width}: {text}");
+            }
             if width >= 75 {
-                assert!(text.contains("50%") && text.contains("$0.500"));
+                assert!(text.contains("$0.500"));
             }
         }
     }
@@ -879,8 +903,9 @@ mod tests {
             first, second,
             "two different turns produced an identical context meter"
         );
-        assert!(clean(&first).contains("389") && clean(&second).contains("506"));
-        assert!(clean(&first).contains("389 · 0%") && clean(&second).contains("506 · 0%"));
+        assert!(
+            clean(&first).contains("389 tokens · 0%") && clean(&second).contains("506 tokens · 0%")
+        );
         assert!(!first.contains(&ui.paint(Accent, "━")));
     }
     #[test]
@@ -914,7 +939,7 @@ mod tests {
             f.window = Some(window);
             let line = f.layout(ui, 79, false, None, false).0;
             assert!(
-                clean(&line).contains(&format!("{used} · {percent}%")),
+                clean(&line).contains(&format!("{} tokens · {percent}%", tokens(used))),
                 "{line:?}"
             );
             let filled = line
@@ -927,15 +952,25 @@ mod tests {
             }
             assert!(line.contains(&ui.paint(Rule, &"━".repeat(16 - cells))));
         }
-        for (used, window) in [
-            (Some(0), Some(922000)),
-            (None, Some(922000)),
-            (Some(100), None),
+    }
+
+    #[test]
+    fn footer_keeps_context_visible_without_usage_or_window() {
+        let ui = Ui::new(crate::style::Theme::Dark);
+        let mut f = Footer::idle("model");
+        for (used, window, label) in [
+            (None, None, "0 tokens · 0%"),
+            (Some(0), Some(922000), "0 tokens · 0%"),
+            (None, Some(922000), "0 tokens · 0%"),
+            (Some(100), None, "100 tokens · —"),
+            (Some(1_200_000), Some(0), "1.2M tokens · —"),
         ] {
             f.context = used;
             f.window = window;
             let line = f.layout(ui, 79, false, None, false).0;
-            assert!(!line.contains('%') && !line.contains('━'));
+            let text = clean(&line);
+            assert!(text.contains("context ") && text.contains(label), "{text}");
+            assert_eq!(text.contains('━'), used.unwrap_or_default() == 0);
         }
     }
 }

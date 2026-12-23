@@ -52,6 +52,20 @@ fn read(path: &Path, limit: u64) -> Result<Option<String>> {
     }
     Ok(Some(text))
 }
+// Only a user skill may point to its namesake in Magpie's library. Keep the
+// resolved directory so read() still rejects linked files and later redirects.
+fn magpie_skill(link: &Path) -> Option<PathBuf> {
+    let config = match env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
+        Some(dir) if dir.is_absolute() => dir.canonicalize().ok()?,
+        _ => crate::platform::home()
+            .ok()?
+            .canonicalize()
+            .ok()?
+            .join(".config"),
+    };
+    let expected = config.join("magpie/library/skills").join(link.file_name()?);
+    (link.canonicalize().ok()? == expected).then_some(expected)
+}
 fn split(text: &str) -> (&str, &str) {
     text.strip_prefix("---\n")
         .and_then(|s| s.split_once("\n---\n"))
@@ -116,11 +130,11 @@ impl Project {
     pub fn refresh(&mut self) -> Result<()> {
         let mut found = BTreeMap::new();
         for base in &self.bases {
-            Self::scan(&mut found, &base.join("skills"), true)?;
+            self.scan(&mut found, &base.join("skills"), true)?;
         }
         for base in &self.bases {
             if !base.ends_with(".agents") {
-                Self::scan(&mut found, &base.join("commands"), false)?;
+                self.scan(&mut found, &base.join("commands"), false)?;
             }
         }
         let (mode, servers) = crate::config::project_extensions()?;
@@ -188,7 +202,7 @@ impl Project {
         for (name, skill) in &self.commands {
             if skill.skill {
                 lines += &format!(
-                    "/{name}  {}\n    {}\n",
+                    "{name}  {}\n    {}\n",
                     skill.about,
                     single(&skill.path.to_string_lossy())
                 );
@@ -204,6 +218,12 @@ impl Project {
             lines += "Project skills excluded (untrusted directory).\n";
         }
         lines
+    }
+    pub fn custom_command(&self, draft: &crate::tui::Draft) -> bool {
+        draft
+            .command()
+            .and_then(|name| self.commands.get(&name.to_ascii_lowercase()))
+            .is_some_and(|command| !command.skill)
     }
     pub fn message(&self, draft: &crate::tui::Draft) -> Result<Option<String>> {
         let expanded = draft.expanded();
@@ -222,7 +242,12 @@ impl Project {
         }
         Ok(Some(crate::cli::literal_task(task).to_owned()))
     }
-    fn scan(commands: &mut BTreeMap<String, Command>, dir: &Path, skill: bool) -> Result<()> {
+    fn scan(
+        &self,
+        commands: &mut BTreeMap<String, Command>,
+        dir: &Path,
+        skill: bool,
+    ) -> Result<()> {
         if !dir.is_dir() || dir.canonicalize()? != dir {
             return Ok(());
         }
@@ -238,7 +263,19 @@ impl Project {
             if skill && !p.is_dir() {
                 continue;
             }
-            let path = if skill { p.join("SKILL.md") } else { p.clone() };
+            let path = if !skill {
+                p.clone()
+            } else if p.is_symlink() {
+                if dir.parent() != self.bases.first().map(PathBuf::as_path) {
+                    continue;
+                }
+                let Some(folder) = magpie_skill(&p) else {
+                    continue;
+                };
+                folder.join("SKILL.md")
+            } else {
+                p.join("SKILL.md")
+            };
             let Some(text) = read(&path, 8000)? else {
                 continue;
             };

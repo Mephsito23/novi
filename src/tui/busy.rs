@@ -171,6 +171,7 @@ async fn dispatch(task: &str, yes: bool, key: Option<&str>, output_limit: usize)
                 let message = clean(&msg);
                 with(|v| {
                     v.queue.push(Queued {
+                        custom: false,
                         draft: Draft::shared(message.clone()),
                         message,
                     })

@@ -72,6 +72,8 @@ struct Settings {
     stream_idle_timeout_ms: Option<u64>,
     #[serde(default)]
     mcp_servers: crate::extensions::Servers,
+    #[serde(default, rename = "mcpServers")]
+    magpie_servers: crate::extensions::Servers,
     #[serde(default)]
     skill_mode: crate::project::SkillMode,
     #[serde(default)]
@@ -204,7 +206,12 @@ impl Overrides {
     pub fn idle_model(
         &self,
         selected: Option<&str>,
-    ) -> Result<(crate::style::Theme, String, Option<String>)> {
+    ) -> Result<(
+        crate::style::Theme,
+        String,
+        Option<String>,
+        crate::ui::ContextBar,
+    )> {
         let (_, s) = self.settings()?;
         let model = selected.map(str::to_owned).unwrap_or(model_name(s.model)?);
         let effort = self
@@ -218,10 +225,10 @@ impl Overrides {
             .or(s.reasoning_effort)
             .or_else(|| (s.provider.as_deref() != Some("copilot")).then(|| "high".into()))
             .filter(|e| e != "default");
-        Ok((s.theme, model, effort))
+        Ok((s.theme, model, effort, s.context_bar))
     }
     pub fn appearance(&self) -> Result<(crate::style::Theme, String)> {
-        let (theme, model, effort) = self.idle_model(None)?;
+        let (theme, model, effort, _) = self.idle_model(None)?;
         Ok((theme, model_label(&model, effort.as_deref())))
     }
 }
@@ -1238,12 +1245,24 @@ pub fn trusted(root: &std::path::Path) -> Result<bool> {
     Ok(settings()?.1.trusted_projects.iter().any(|p| p == root))
 }
 
+impl Settings {
+    fn servers(mut self) -> Result<crate::extensions::Servers> {
+        for (name, server) in self.magpie_servers {
+            ensure!(
+                !self.mcp_servers.contains_key(&name),
+                "duplicate MCP server {name:?} in mcp_servers and mcpServers; rename one"
+            );
+            self.mcp_servers.insert(name, server);
+        }
+        Ok(self.mcp_servers)
+    }
+}
 pub fn servers() -> Result<crate::extensions::Servers> {
-    Ok(raw_settings()?.1.mcp_servers)
+    raw_settings()?.1.servers()
 }
 pub fn project_extensions() -> Result<(crate::project::SkillMode, Vec<String>)> {
     let s = raw_settings()?.1;
-    Ok((s.skill_mode, s.mcp_servers.into_keys().collect()))
+    Ok((s.skill_mode, s.servers()?.into_keys().collect()))
 }
 pub fn thinking() -> Result<String> {
     let mode = settings()?

@@ -24,9 +24,12 @@ use std::{
     after_help = "Config: ~/.novi/config.json\nEnvironment: OPENAI_API_KEY, OPENAI_BASE_URL, NOVI_MODEL, NOVI_MAX_TURNS\nType /help in a conversation for local commands."
 )]
 struct Cli {
-    /// Allow Bash commands without confirmation (no sandbox)
+    /// Allow unsandboxed Bash even without a terminal (automatic in a terminal)
     #[arg(long)]
     yes: bool,
+    /// Ask before each Bash command instead of automatically running it in a terminal
+    #[arg(long, conflicts_with = "yes")]
+    ask: bool,
     /// Run one non-interactive task (use -p - to read stdin)
     #[arg(short = 'p', long)]
     print: bool,
@@ -846,6 +849,11 @@ impl Console {
             if queued.is_empty() {
                 return Ok(());
             }
+            let display = queued
+                .iter()
+                .map(tui::Queued::display)
+                .collect::<Vec<_>>()
+                .join("\n\n");
             draft = tui::Draft::default();
             let mut lines = vec![];
             for item in queued {
@@ -854,7 +862,7 @@ impl Console {
             }
             draft.queued = true;
             task = lines.join("\n\n");
-            ui.user(&draft.text);
+            ui.user(&display);
             for label in draft.labels() {
                 ui.notice(&label);
             }
@@ -904,6 +912,7 @@ async fn execute(args: Cli) -> Result<()> {
         ensure!(
             !args.print
                 && !args.yes
+                && !args.ask
                 && !args.fork
                 && !args.cont
                 && args.resume.is_none()
@@ -1067,8 +1076,9 @@ async fn conversation(
     ui: Ui,
     label: &str,
 ) -> Result<()> {
+    let yes = args.yes || (terminal && !args.ask);
     if tui::active() {
-        ui.banner(args.yes);
+        ui.banner(yes);
         let connection = if args.cont || args.resume.is_some() {
             Overrides::default().label(args.model.as_deref())?
         } else {
@@ -1095,7 +1105,7 @@ async fn conversation(
         model: args.model,
         effort: None,
         ui,
-        yes: args.yes,
+        yes,
         terminal,
         max_turns,
         active: None,
@@ -1175,15 +1185,20 @@ async fn conversation(
                 tui::session_status(&agent.session.info, &agent.model.config);
                 agent.footer()
             } else {
-                let (_, model, configured) = console
+                let (_, model, configured, bar) = console
                     .overrides
                     .idle_model(console.model.as_deref())
-                    .unwrap_or_else(|_| (Default::default(), label.into(), None));
+                    .unwrap_or_else(|_| {
+                        (Default::default(), label.into(), None, Default::default())
+                    });
                 let effort = console.effort.as_ref().unwrap_or(&configured).as_deref();
                 if let Some(session) = &console.pending {
                     tui::pending_session(&session.info, &model, effort);
                 }
-                Footer::idle(&crate::config::model_label(&model, effort))
+                Footer {
+                    bar,
+                    ..Footer::idle(&crate::config::model_label(&model, effort))
+                }
             };
             let warm = match &console.active {
                 Some(agent) => Some(agent.model.config.clone()),
@@ -1226,37 +1241,12 @@ async fn conversation(
             }
             line.into()
         };
-        if tui::active() && !draft.text.trim().is_empty() {
-            if draft.text.trim_start().starts_with("/login ") {
-                ui.user("/login");
-            } else if draft.command().is_some() {
-                tui::line!(
-                    "  {}",
-                    ui.paint(crate::style::Tone::Dim, &clean(&draft.text))
-                );
-            } else {
-                ui.user(&draft.text);
-                for label in draft.labels() {
-                    ui.notice(&label);
-                }
-            }
-        }
         let line = draft.expanded();
         let slash = draft.command().is_some();
-        if slash && matches!(line.trim(), "/exit" | "/quit") {
-            break;
-        }
         let task = line.trim();
-        if task.is_empty() {
-            continue;
-        }
-        if task.starts_with('!') && draft.text.starts_with('!') {
-            if let Err(err) = tui::work(true, console.shell(task)).await {
-                tui::failed(ui, &err);
-            }
-            continue;
-        }
-        if task.contains('/') {
+        let shell = task.starts_with('!') && draft.text.starts_with('!');
+        let exit = slash && matches!(task, "/exit" | "/quit");
+        if !exit && !shell && task.contains('/') {
             if let Err(err) = console.project.refresh() {
                 ui.notice(&err.to_string());
                 tui::refill(draft);
@@ -1272,6 +1262,36 @@ async fn conversation(
                 continue;
             }
         };
+        if tui::active() && !draft.text.trim().is_empty() {
+            let custom = expanded
+                .as_deref()
+                .filter(|_| console.project.custom_command(&draft));
+            if draft.text.trim_start().starts_with("/login ") {
+                ui.user("/login");
+            } else if slash && custom.is_none() {
+                tui::line!(
+                    "  {}",
+                    ui.paint(crate::style::Tone::Dim, &clean(&draft.text))
+                );
+            } else {
+                ui.user(custom.unwrap_or(&draft.text));
+                for label in draft.labels() {
+                    ui.notice(&label);
+                }
+            }
+        }
+        if exit {
+            break;
+        }
+        if task.is_empty() {
+            continue;
+        }
+        if shell {
+            if let Err(err) = tui::work(true, console.shell(task)).await {
+                tui::failed(ui, &err);
+            }
+            continue;
+        }
         if expanded.is_none() {
             if !tui::builtin(task.split_whitespace().next().unwrap_or_default()) {
                 tui::refill(draft);

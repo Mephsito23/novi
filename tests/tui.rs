@@ -112,6 +112,34 @@ async fn editor_paste_history_completion_and_clean_piped_answers() {
 }
 
 #[tokio::test]
+async fn terminal_bash_runs_without_confirmation_by_default() {
+    let home = tempdir().unwrap();
+    let p = pty();
+    // A regression should deny the command, not leave the test waiting at a prompt.
+    let mut master = fs::File::from(p.master);
+    master.write_all(b"n\n").unwrap();
+    let reader = interact(master.into(), &[]);
+    let (out, _) = run_with(
+        home.path(),
+        &["task"],
+        vec![
+            complete(vec![call("one", "touch marker")]),
+            complete(vec![text("ok")]),
+        ],
+        |cmd| {
+            cmd.env("TERM", "xterm")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success() && !log.contains("[y/N]"), "{log}");
+    assert_eq!(out.stdout, b"ok\n");
+    assert!(home.path().join("marker").exists());
+}
+
+#[tokio::test]
 async fn styled_confirmation_shows_the_entire_command_and_denial_runs_nothing() {
     let home = tempdir().unwrap();
     let p = pty();
@@ -119,7 +147,7 @@ async fn styled_confirmation_shows_the_entire_command_and_denial_runs_nothing() 
     let command = format!("echo {} && touch forbidden", "abc".repeat(60));
     let (out, _) = run_with(
         home.path(),
-        &["task"],
+        &["--ask", "task"],
         vec![complete(vec![call("one", &command)])],
         |cmd| {
             cmd.env("TERM", "xterm-256color")
@@ -419,7 +447,7 @@ async fn failed_turn_cannot_turn_a_paste_into_approval() {
     );
     let (out, _) = run_with(
         home.path(),
-        &[],
+        &["--ask"],
         vec![complete(vec![call("a", "touch forbidden")])],
         |cmd| {
             cmd.env("TERM", "xterm-256color")
@@ -545,7 +573,7 @@ fi
 }
 
 #[tokio::test]
-async fn meter_tracks_last_input_hides_missing_usage_and_survives_resume() {
+async fn meter_shows_zero_tracks_last_input_and_survives_resume() {
     let home = tempdir().unwrap();
     let dir = home.path();
     fs::create_dir(dir.join(".novi")).unwrap();
@@ -558,13 +586,13 @@ async fn meter_tracks_last_input_hides_missing_usage_and_survives_resume() {
     let reader = interact(
         p.master,
         &[
-            ("Ask novi anything", "hi\r"),
-            ("389 · 0%", "second\r"),
-            ("506 · 0%", "no usage\r"),
+            ("0 tokens · 0%", "hi\r"),
+            ("389 tokens · 0%", "second\r"),
+            ("506 tokens · 0%", "no usage\r"),
             ("Done in", ""),
-            ("Ask novi anything", "/status\r"),
+            ("0 tokens · 0%", "/status\r"),
             ("0 tokens of 922000 (0%)", "fourth\r"),
-            ("131300 · 14%", "\x04"),
+            ("131.3k tokens · 14%", "\x04"),
         ],
     );
     let mut responses = Vec::new();
@@ -595,7 +623,7 @@ async fn meter_tracks_last_input_hides_missing_usage_and_survives_resume() {
     let reader = interact(
         p.master,
         &[
-            ("131300 · 14%", "/status\r"),
+            ("131.3k tokens · 14%", "/status\r"),
             ("131300 tokens of 922000", "\x04"),
         ],
     );
@@ -724,16 +752,11 @@ async fn private_shell_never_reaches_session_or_model_and_shared_waits() {
             ("Done in", "\x04"),
         ],
     );
-    let (out, req) = run_with(
-        home.path(),
-        &["--yes"],
-        vec![complete(vec![text("ok")])],
-        |cmd| {
-            cmd.env("TERM", "xterm")
-                .stdin(p.slave.try_clone().unwrap())
-                .stderr(p.slave);
-        },
-    )
+    let (out, req) = run_with(home.path(), &[], vec![complete(vec![text("ok")])], |cmd| {
+        cmd.env("TERM", "xterm")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
     .await;
     let log = reader.join().unwrap();
     assert!(out.status.success(), "{log}");
@@ -797,17 +820,78 @@ async fn history_and_thinking_are_local_across_processes() {
 }
 
 #[tokio::test]
+async fn click_command_tail_toggles_only_that_group_without_rerunning_it() {
+    let home = tempdir().unwrap();
+    fs::write(
+        home.path().join("job"),
+        "echo once >> runs\necho hidden-detail\necho recent-error\necho last-error\nexit 2",
+    )
+    .unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "go\r"),
+            ("Done in", ""),
+            // The last group ends five rows above the editor in this 80x24 PTY.
+            ("Ask novi anything", "\x1b[<0;8;15M\x1b[<0;8;15m"),
+            ("[▾ Collapse]", "\x1b[<0;8;15M\x1b[<0;8;15m"),
+            ("last-error", ""),
+            ("[▸ Expand]", "\x04"),
+        ],
+    );
+    let (out, _) = run_with(
+        home.path(),
+        &["--yes"],
+        vec![
+            complete(vec![call("a", "echo other-command")]),
+            complete(vec![text("next"), call("b", "bash job")]),
+            complete(vec![text("done")]),
+        ],
+        |cmd| {
+            cmd.env("TERM", "xterm-256color")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    let (_, clicks) = log.split_once("Done in").unwrap();
+    assert_eq!(clicks.matches("hidden-detail").count(), 1, "{clicks}");
+    assert!(
+        !clicks.contains("other-command") && !clicks.contains("Copied"),
+        "{clicks}"
+    );
+    assert!(
+        out.status.success() && out.stdout.ends_with(b"done\n"),
+        "{log}"
+    );
+    assert_eq!(
+        fs::read_to_string(home.path().join("runs")).unwrap(),
+        "once\n"
+    );
+}
+
+#[tokio::test]
 async fn tool_batches_expand_and_collapse_together() {
     let home = tempdir().unwrap();
     let p = pty();
     let reader = interact(
         p.master,
         &[
-            ("Ask novi anything", "go\r"),
+            ("Ask novi anything", "/mouse off\r"),
+            ("Mouse off", "go\r"),
             ("Done in", "\x0f"),
             ("second-body", "\x0f\x04"),
         ],
     );
+    let mut failed = call("c", "");
+    failed["arguments"] = serde_json::json!({
+        "command": "set -eu\necho broken\nprintf '%073d续行内容\\n' 0\nexit 3",
+        "description": "检查隔离环境",
+    })
+    .to_string()
+    .into();
     let (out, _) = run_with(
         home.path(),
         &["--yes"],
@@ -815,12 +899,13 @@ async fn tool_batches_expand_and_collapse_together() {
             complete(vec![
                 call("a", "echo first-body"),
                 call("b", "echo second-body"),
-                call("c", "echo broken;exit 3"),
+                failed,
             ]),
             complete(vec![text("done")]),
         ],
         |cmd| {
-            cmd.env("TERM", "xterm")
+            cmd.env("TERM", "xterm-256color")
+                .env("COLORTERM", "truecolor")
                 .stdin(p.slave.try_clone().unwrap())
                 .stderr(p.slave);
         },
@@ -829,9 +914,23 @@ async fn tool_batches_expand_and_collapse_together() {
     let log = reader.join().unwrap();
     assert!(
         out.status.success()
-            && log.contains("Ran 3 commands · 1 failed")
+            && !log.contains("[▸ Expand]")
+            && !log.contains("[▾ Collapse]")
+            && log.contains(concat!(
+                "\x1b[38;2;85;85;92m ├─ \x1b[0m",
+                "\x1b[38;2;156;156;161mRan \x1b[0m",
+                "\x1b[1;38;2;156;156;161m3\x1b[0m",
+                "\x1b[38;2;156;156;161m commands\x1b[0m",
+                "\x1b[38;2;255;107;107m · 1 failed\x1b[0m",
+            ))
             && log.contains("first-body")
-            && log.contains("exit 3"),
+            && log.contains("\x1b[38;2;156;156;161m检查隔离环境\x1b[0m")
+            && log.contains("\x1b[38;2;255;77;141m$ \x1b[0mset -eu")
+            && log.contains("\x1b[38;2;85;85;92m │    \x1b[0mecho broken")
+            && log.contains("\x1b[38;2;156;156;161mbroken\x1b[0m")
+            && log
+                .contains("\x1b[38;2;85;85;92m │    \x1b[0m\x1b[38;2;156;156;161m续行内容\x1b[0m")
+            && log.contains("\x1b[38;2;255;107;107m[exit 3,"),
         "{log}"
     );
 }
@@ -930,13 +1029,15 @@ async fn websocket_steer_waits_for_continuation_and_records_once() {
         r#"{"mid_turn_steering":true}"#,
     )
     .unwrap();
+    fs::create_dir(dir.join(".novi/commands")).unwrap();
+    fs::write(dir.join(".novi/commands/detail.md"), "more $ARGUMENTS").unwrap();
     let p = pty();
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let reader = interact(
         p.master,
         &[
             ("Ask novi anything", "go\r"),
-            ("Write to the model", "follow me\rmore detail\r"),
+            ("Write to the model", "follow me\r/detail detail\r"),
             ("Done in", "\x04"),
         ],
     );
@@ -996,6 +1097,8 @@ async fn websocket_steer_waits_for_continuation_and_records_once() {
     let log = reader.join().unwrap();
     assert!(out.status.success(), "{log}");
     assert_eq!(out.stdout, b"firstsecond\n");
+    let history = log.rsplit_once("\x1b[?1049l").unwrap().1;
+    assert!(history.contains(" › more detail"), "{history}");
     let saved: Value = serde_json::from_slice(&fs::read(transcript_path(dir)).unwrap()).unwrap();
     assert_eq!(saved["items"][2]["role"], "user");
     assert_eq!(saved["items"][2]["content"][0]["text"], "follow me");
@@ -1048,7 +1151,7 @@ async fn folded_command_appears_once_and_keeps_the_newest_output() {
         "printf 'oldest-line\\nsecond-line\\nthird-line\\nfourth-line\\ntail-ready\\n'; sleep 60",
     )
     .unwrap();
-    for (height, first) in [(28, "second-line"), (10, "fourth-line")] {
+    for height in [28, 10] {
         let p = pty();
         rustix::termios::tcsetwinsize(
             &p.slave,
@@ -1091,7 +1194,9 @@ async fn folded_command_appears_once_and_keeps_the_newest_output() {
             assert!(frame.matches("bash preview-job").count() <= 1, "{frame}");
         }
         assert!(
-            updates.contains(first) && !updates.contains("oldest-line"),
+            updates.contains("fourth-line")
+                && !updates.contains("third-line")
+                && !updates.contains("oldest-line"),
             "{updates}"
         );
         assert!(updates.contains("\x1b[1;38;2;164;139;255m"));
@@ -1800,7 +1905,7 @@ async fn busy_shell_has_independent_approval_and_private_output() {
         )]),
         complete(vec![text("ok")]),
     ];
-    let (out, req) = run_with(dir.path(), &[], responses, |cmd| {
+    let (out, req) = run_with(dir.path(), &["--ask"], responses, |cmd| {
         cmd.env("TERM", "xterm")
             .stdin(p.slave.try_clone().unwrap())
             .stderr(p.slave);
@@ -2353,6 +2458,47 @@ async fn first_message_uses_interactive_dispatch() {
 }
 
 #[tokio::test]
+async fn custom_command_echoes_the_composed_message_and_recalls_the_original() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    fs::create_dir_all(dir.join(".novi/commands")).unwrap();
+    fs::write(
+        dir.join(".novi/commands/sync.md"),
+        "---\ndescription: 同步\n---\n同步分支\n默认使用 main",
+    )
+    .unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "/sync feature\r"),
+            ("Done in", "\x1b[A"),
+            ("/sync feature", "\x15\x04"),
+        ],
+    );
+    let (out, requests) = run_with(dir, &[], vec![complete(vec![text("ok")])], |cmd| {
+        cmd.env("TERM", "xterm")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    let history = log.rsplit_once("\x1b[?1049l").unwrap().1;
+    assert!(
+        history.contains(" › 同步分支")
+            && history.contains(" │ 默认使用 main")
+            && history.contains(" │ feature"),
+        "{history}"
+    );
+    assert!(!history.contains("/sync feature"));
+    assert_eq!(
+        common::first_task(&requests[0]),
+        "同步分支\n默认使用 main\n\nfeature"
+    );
+}
+
+#[tokio::test]
 async fn queued_templates_and_skills_are_expanded_once() {
     let home = tempdir().unwrap();
     let p = pty();
@@ -2371,7 +2517,12 @@ async fn queued_templates_and_skills_are_expanded_once() {
             ("Ask novi anything", "start\r"),
             (
                 "Running 1 command",
-                "/init\r\x15/review\r\x15/custom hello\r\x15/fixture arg\r\x15use /fixture now\r\x15!!touch release\r",
+                "/init\r\x15/review\r\x15/custom hello\r",
+            ),
+            ("↳ template=hello", "\x1b[A"),
+            (
+                "/custom hello",
+                "\r\x15/fixture arg\r\x15use /fixture now\r\x15!!touch release\r",
             ),
             ("Done in", "\x04"),
         ],
@@ -2404,6 +2555,9 @@ async fn queued_templates_and_skills_are_expanded_once() {
         assert_eq!(input.matches(needle).count(), 1, "{needle}");
     }
     assert_eq!(input.matches("unique-skill-body").count(), 2);
+    let history = log.rsplit_once("\x1b[?1049l").unwrap().1;
+    assert!(history.contains(" › template=hello"), "{history}");
+    assert!(!history.contains("/custom hello") && !history.contains("unique-skill-body"));
 }
 
 #[tokio::test]
@@ -2603,6 +2757,9 @@ echo 'fresh-skill' > "$HOME/.novi/skills/newskill/SKILL.md"
     .await;
     let log = reader.join().unwrap();
     assert!(out.status.success(), "{log}");
+    let history = log.rsplit_once("\x1b[?1049l").unwrap().1;
+    assert!(history.contains(" › fresh-template task"), "{history}");
+    assert!(!history.contains("/newcmd task") && !history.contains("fresh-skill"));
     assert_eq!(common::first_task(&req[0]), "fresh-template task");
     assert!(req[1]["input"].to_string().contains("fresh-skill"));
     assert!(
@@ -2626,19 +2783,29 @@ async fn compaction_notices_replay_without_requesting_another_summary() {
     .unwrap();
     fs::write(
         dir.join(".novi/config.json"),
-        r#"{"compaction":{"enabled":true,"threshold_tokens":1000,"keep_recent_tokens":0}}"#,
+        r#"{"context_window":40000,"compaction":{"enabled":true,"threshold_tokens":1000,"keep_recent_tokens":0}}"#,
     )
     .unwrap();
-    let (out, _) = common::run(
+    let p = pty();
+    let reader = interact(p.master, &[("Ask novi anything", "continue\r"), ("Done in", "\x04")]);
+    let (out, _) = run_with(
         dir,
-        &["--resume", "test", "continue"],
+        &["--resume", "test"],
         vec![
             complete(vec![text("private summary")]),
             complete(vec![text("ok")]),
         ],
+        |cmd| {
+            cmd.env("TERM", "xterm")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
     )
     .await;
-    assert!(out.status.success());
+    let live = reader.join().unwrap();
+    assert!(out.status.success() && out.stdout == b"ok\n");
+    assert!(!live.contains("type to skip animation") && !live.contains('❮'));
+    assert!(live.contains("Context compacted") && !live.contains("private summary"));
     let p = pty();
     let reader = interact(p.master, &[("Ask novi anything", "\x04")]);
     let (out, _) = run_with(dir, &["-c"], vec![], |cmd| {
@@ -3876,7 +4043,7 @@ async fn edit_animation_holds_following_reply_until_skipped() {
         "idle prompt shown during animation"
     );
     assert!(log.find("release-stage").unwrap() < log.find("after-animation").unwrap());
-    assert!(log.find("Model edited context").unwrap() < log.find("after-animation").unwrap());
+    assert!(log.find("The model edited its own context").unwrap() < log.find("after-animation").unwrap());
 }
 
 #[tokio::test]

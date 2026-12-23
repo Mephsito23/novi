@@ -33,6 +33,44 @@ const START: &str = r#"read init
  read ready; read request
 "#;
 #[test]
+fn magpie_servers_are_available_without_overwriting_local_entries() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    fs::create_dir(dir.join(".novi")).unwrap();
+    let path = dir.join(".novi/config.json");
+    let script = format!(
+        r#"{START}
+        test "$VALUE" = expected || exit 1
+        echo '{{"jsonrpc":"2.0","id":2,"result":{{"tools":[]}}}}'
+    "#
+    );
+    let mut cfg = json!({"mcp_servers":{"local":{"command":"keep"}},
+        "mcpServers":{"remote":{"command":"/bin/sh","args":["-c",script],"env":{"VALUE":"${env:TEST_VALUE}"}}}});
+    fs::write(&path, cfg.to_string()).unwrap();
+    assert_eq!(
+        success(cli(dir).output().unwrap()),
+        json!(["local", "remote"])
+    );
+    let out = cli(dir)
+        .args(["tools", "remote"])
+        .env("TEST_VALUE", "expected")
+        .output()
+        .unwrap();
+    assert_eq!(success(out)["tools"], json!([]));
+    for args in [vec!["add", "remote", "--", "new"], vec!["remove", "remote"]] {
+        let out = cli(dir).args(args).output().unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), cfg.to_string());
+    }
+    cfg["mcp_servers"]["remote"] = json!({"command":"touch","args":["marker"]});
+    fs::write(&path, cfg.to_string()).unwrap();
+    let out = cli(dir).args(["tools", "remote"]).output().unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("duplicate MCP server"));
+    assert!(!dir.join("marker").exists());
+}
+
+#[test]
 fn finds_tools_after_first_page_in_one_session() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path();

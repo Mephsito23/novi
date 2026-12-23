@@ -1,4 +1,11 @@
-use crate::style::{clean, single};
+use crate::style::{
+    Tone::{Dim, DimBold, Error, Rule, Shell},
+    Ui, clean, fit, single,
+};
+
+pub(super) const EXPAND: &str = "[▸ Expand]";
+pub(super) const COLLAPSE: &str = "[▾ Collapse]";
+
 struct Call {
     cmd: String,
     output: String,
@@ -9,6 +16,8 @@ struct Call {
 pub(super) struct Group {
     pub at: usize,
     pub running: bool,
+    pub expanded: bool,
+    pub end_row: usize,
     calls: Vec<Call>,
 }
 impl Group {
@@ -30,11 +39,15 @@ impl Group {
             file,
         });
     }
-    pub fn render(&self, expanded: bool) -> String {
+    pub fn render(&self, ui: Ui, width: usize) -> String {
+        let expanded = self.expanded;
         let mut counts = [0; 4];
         let mut failed = 0;
         let mut stopped = 0;
         let mut details = String::new();
+        let lead = format!("\n{}", ui.paint(Rule, " │  "));
+        let indent = format!("\n{}", ui.paint(Rule, " │    "));
+        let prompt = ui.paint(Shell, "$ ");
         for (
             idx,
             Call {
@@ -53,70 +66,93 @@ impl Group {
             let output = full.as_ref().unwrap_or(output);
             let (kind, n) = classify(cmd);
             counts[kind] += n;
-            if self.running && idx + 1 == self.calls.len() {
-                if expanded {
-                    details += &format!("\n │  $ {}", cmd.replace('\n', "\n │    "));
-                }
-                continue;
-            }
+            let running = self.running && idx + 1 == self.calls.len();
             let interrupted =
                 output.starts_with("[interrupted;") || output.starts_with("[stopped;");
-            if interrupted {
-                stopped += 1;
-            }
             let ok = output
                 .lines()
-                .last()
+                .next_back()
                 .is_some_and(|s| s.starts_with("[exit 0,"));
-            failed += usize::from(!ok && !interrupted);
-            if expanded || !ok && failed <= 3 {
+            stopped += usize::from(interrupted);
+            failed += usize::from(!running && !ok && !interrupted);
+            if !expanded {
+                if running || ok || interrupted && failed > 0 {
+                    continue;
+                }
+                // Keep just the latest failure; counts still cover the whole group.
+                details.clear();
+                details += &lead;
+                details += &prompt;
+                details += &fit(&single(cmd), width.saturating_sub(6));
+            } else {
                 if !description.is_empty() {
-                    details += &format!("\n │  {description}");
+                    details += &lead;
+                    details += &ui.paint(Dim, description);
                 }
-                details += &format!("\n │  $ {}", cmd.replace('\n', "\n │    "));
-                let skip = if expanded {
-                    0
+                details += &lead;
+                details += &prompt;
+                details += &cmd.replace('\n', &indent);
+            }
+            let skip = if expanded {
+                0
+            } else {
+                output.lines().count().saturating_sub(3)
+            };
+            let mut lines = output.lines().skip(skip).peekable();
+            while let Some(line) = lines.next() {
+                let tone = if lines.peek().is_none() && !ok && !interrupted {
+                    Error
                 } else {
-                    output.lines().count().saturating_sub(9)
+                    Dim
                 };
-                if skip > 0 {
-                    details += &format!("\n │    … {skip} earlier lines");
-                }
-                for line in output.lines().skip(skip) {
-                    details += "\n │    ";
-                    details += line;
+                details += &indent;
+                if expanded {
+                    details += &ui.paint(tone, line);
+                } else {
+                    let preview = fit(&line.replace('\t', "    "), width.saturating_sub(6));
+                    details += &ui.paint(tone, &preview);
                 }
             }
         }
-        let mut parts = vec![];
+        let mut summary = ui.paint(Rule, " ├─ ");
+        let mut first = true;
         for (n, (past, present, noun, plural)) in counts.into_iter().zip([
             ("read", "reading", "file", "files"),
             ("searched for", "searching for", "pattern", "patterns"),
             ("listed", "listing", "directory", "directories"),
             ("ran", "running", "command", "commands"),
         ]) {
-            if n > 0 {
-                let verb = if self.running { present } else { past };
-                parts.push(format!("{verb} {n} {}", if n == 1 { noun } else { plural }));
+            if n == 0 {
+                continue;
+            }
+            let verb = if self.running { present } else { past };
+            let lead = if first {
+                first = false;
+                let mut lead = format!("{verb} ");
+                lead[..1].make_ascii_uppercase();
+                lead
+            } else {
+                format!(", {verb} ")
+            };
+            let noun = if n == 1 { noun } else { plural };
+            if self.running {
+                summary += &format!("{lead}{n} {noun}");
+            } else {
+                summary += &ui.paint(Dim, &lead);
+                summary += &ui.paint(DimBold, &n.to_string());
+                summary += &ui.paint(Dim, &format!(" {noun}"));
             }
         }
-        let mut summary = parts.join(", ");
-        if let Some(first) = summary.get_mut(..1) {
-            first.make_ascii_uppercase();
-        }
         if stopped > 0 {
-            summary += &format!(" · {stopped} stopped");
+            summary += &ui.paint(Dim, &format!(" · {stopped} stopped"));
         }
         if self.running {
             summary.push('…');
         }
         if failed > 0 {
-            summary += &format!(" · {failed} failed");
+            summary += &ui.paint(Error, &format!(" · {failed} failed"));
         }
-        if !expanded && failed > 3 {
-            details += &format!("\n │    … and {} more failed", failed - 3);
-        }
-        format!(" ├─ {summary}{details}")
+        summary + &details
     }
 }
 // Presentation only: never infer permission or the actual targets from this classification.
@@ -145,23 +181,72 @@ fn classify(cmd: &str) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn plain() -> Ui {
+        let mut ui = Ui::new(Default::default());
+        ui.live = false;
+        ui
+    }
+    #[test]
+    fn completed_summary_follows_theme_changes() {
+        use crate::style::{Theme, recolor};
+        let mut group = Group::default();
+        for _ in 0..3 {
+            group.push("echo ok", "[exit 0, 0.1s]", "", None);
+        }
+        let mut dark = Ui::new(Theme::Dark);
+        let mut light = Ui::new(Theme::Light);
+        dark.live = true;
+        light.live = true;
+        let mut line = group.render(dark, 80);
+        assert_eq!(clean(&line), " ├─ Ran 3 commands");
+        recolor(&mut line, true);
+        assert_eq!(line, group.render(light, 80));
+        assert!(line.contains(&light.paint(DimBold, "3")));
+    }
     #[test]
     fn running_is_replaced_by_stopped_in_the_same_group() {
         let mut g = Group::default();
         g.push("echo x", "", "", None);
         g.running = true;
-        let folded = g.render(false);
+        let folded = g.render(plain(), 80);
         assert!(
             !folded.contains("echo x"),
             "activity already shows the command: {folded}"
         );
         assert!(folded.contains("Running 1 command…"));
-        assert_eq!(g.render(true).matches("$ echo x").count(), 1);
+        g.expanded = true;
+        assert_eq!(g.render(plain(), 80).matches("$ echo x").count(), 1);
         g.push("echo x", "[interrupted; result unknown]", "", None);
-        let s = g.render(true);
+        let s = g.render(plain(), 80);
         assert!(
             s.contains("1 stopped") && !s.contains("failed") && s.matches("$ echo x").count() == 1
         );
+    }
+    #[test]
+    fn compact_preview_only_keeps_the_latest_failure_and_its_tail() {
+        let mut group = Group::default();
+        group.push("first", "old\n[exit 1, 0s]", "", None);
+        group.push(
+            "second",
+            "hidden\nline two\nline three\n[exit 2, 0s]",
+            "",
+            None,
+        );
+        group.push("third", "ok\n[exit 0, 0s]", "", None);
+        let preview = group.render(plain(), 80);
+        assert!(preview.contains("2 failed") && preview.contains("$ second"));
+        assert!(
+            !preview.contains("first") && !preview.contains("hidden"),
+            "{preview}"
+        );
+        assert!(
+            preview.contains("line two")
+                && preview.contains("line three")
+                && preview.contains("[exit 2,")
+        );
+        group.expanded = true;
+        let full = group.render(plain(), 80);
+        assert!(full.contains("first") && full.contains("hidden") && full.contains("$ third"));
     }
     #[test]
     fn group() {
@@ -170,9 +255,10 @@ mod tests {
             g.push(c, "body\n[exit 0, 0.1s]", "", None);
         }
         g.push("false", "oops\n[exit 1, 0.0s]", "", None);
-        let s = g.render(false);
+        let s = g.render(plain(), 80);
         assert!(s.contains("Read 2 files, searched for 1 pattern, listed 1 directory"));
         assert!(s.contains("1 failed") && s.contains("oops") && !s.contains("body"));
-        assert_eq!(g.render(true).matches("body").count(), 3);
+        g.expanded = true;
+        assert_eq!(g.render(plain(), 80).matches("body").count(), 3);
     }
 }

@@ -777,6 +777,40 @@ async fn skills_can_be_referenced_without_injecting_partial_bodies() {
 }
 
 #[tokio::test]
+async fn herdr_context_reaches_hooks_but_not_model_commands() {
+    let tmp = tempdir().unwrap();
+    let d = tmp.path();
+    let probe = r#"echo "$HERDR_ENV:$HERDR_PANE_ID:$HERDR_BIN_PATH:$HERDR_SOCKET_PATH:$HERDR_SESSION:$HERDR_SECRET:$OPENAI_API_KEY""#;
+    write_config(
+        d,
+        json!({"hooks":{"pre_bash":format!("cat >/dev/null; {probe} > hook")}}),
+    );
+    let (out, _) = run_with(
+        d,
+        &["--yes", "test"],
+        vec![
+            complete(vec![call("t", &format!("{probe} > bash"))]),
+            complete(vec![text("ok")]),
+        ],
+        |cmd| {
+            cmd.env("HERDR_ENV", "1")
+                .env("HERDR_PANE_ID", "w1:p2")
+                .env("HERDR_BIN_PATH", "/bin/herdr")
+                .env("HERDR_SOCKET_PATH", "/tmp/test.sock")
+                .env("HERDR_SESSION", "demo")
+                .env("HERDR_SECRET", "private");
+        },
+    )
+    .await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        fs::read_to_string(d.join("hook")).unwrap(),
+        "1:w1:p2:/bin/herdr:/tmp/test.sock:demo::\n"
+    );
+    assert_eq!(fs::read_to_string(d.join("bash")).unwrap(), "::::::\n");
+}
+
+#[tokio::test]
 async fn hook_payloads_report_actual_process_and_turn_outcomes() {
     let tmp = tempdir().unwrap();
     let d = tmp.path();
@@ -876,6 +910,50 @@ async fn named_gateway_refuses_address_overrides_and_explicit_empty_keys() {
             "{err}"
         );
     }
+}
+
+#[tokio::test]
+async fn magpie_skill_links_are_scoped_to_user_skills_and_the_library() {
+    use std::os::unix::fs::symlink;
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    let repo = dir.join("project");
+    write_config(
+        dir,
+        json!({"mcpServers":{"routed":{"url":"http://127.0.0.1:1/mcp"}}}),
+    );
+    let skills = dir.join(".novi/skills");
+    let library = dir.join(".config/magpie/library/skills");
+    for (base, target, name) in [
+        (&skills, &library, "shared"),
+        (&skills, &repo, "outside"),
+        (&repo.join(".novi/skills"), &library, "projectlink"),
+    ] {
+        fs::create_dir_all(base).unwrap();
+        let folder = target.join(name);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("SKILL.md"), format!("{name} body")).unwrap();
+        symlink(&folder, base.join(name)).unwrap();
+    }
+    let (out, req) = run_with(
+        dir,
+        &["--trust-project", "use /shared /outside /projectlink"],
+        vec![complete(vec![text("ok")])],
+        |cmd| {
+            cmd.current_dir(&repo);
+        },
+    )
+    .await;
+    assert!(out.status.success(), "{out:?}");
+    let task = common::first_task(&req[0]);
+    assert!(
+        req[0]["input"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("<mcp_servers>\n[\"routed\"]")
+    );
+    assert!(task.contains("shared body"), "{task}");
+    assert!(!task.contains("outside body") && !task.contains("projectlink body"));
 }
 
 #[tokio::test]

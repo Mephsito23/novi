@@ -422,20 +422,21 @@ pub fn session_status(info: &crate::session::Info, cfg: &crate::config::Config) 
         "last_context_tokens":info.last_context_tokens,"session":info.id,"input_tokens":info.input_tokens,"output_tokens":info.output_tokens,"cost_usd":info.cost_usd})
     });
 }
-pub fn context_change(before: u64, after: u64, window: u64, doing: &'static str, note: String) {
-    if window == 0 {
+pub fn context_change(before: u64, after: u64, window: u64, by_model: bool, images: i64) {
+    if window == 0 || before == 0 {
         return;
     }
     let a = (before as f64 / window as f64).min(1.);
     let b = (after as f64 / window as f64).min(1.);
-    if (a - b).abs() > 0.005 {
-        with(|v| {
-            if v.slam.is_none() {
-                v.screen.hold(true);
-                v.slam = Some(meter::Slam::new(a, b, doing, note));
-            }
-        });
-    }
+    with(|v| {
+        let note = meter::edit_note(before, after, images);
+        let result = meter::result(v.ui, by_model, &note);
+        if (a - b).abs() > 0.005 && v.slam.is_none() {
+            v.screen.hold(true);
+            v.slam = Some(meter::Slam::new(a, b, by_model, note));
+        }
+        v.screen.append(&format!("{result}\n"));
+    });
 }
 pub fn clear() {
     refresh_footer();
@@ -460,6 +461,12 @@ pub fn steer() -> Option<(usize, String)> {
 }
 pub fn consume_steered(indices: &[usize]) {
     with(|v| {
+        for &index in indices {
+            if let Some(item) = v.queue.get(index).filter(|item| item.custom) {
+                let text = v.ui.user_text(item.display());
+                v.screen.append(&format!("{text}\n"));
+            }
+        }
         // Locked positions cannot be withdrawn. A rejected entry may precede an accepted one.
         for &index in indices.iter().rev() {
             if index < v.queue.len() {
@@ -472,6 +479,17 @@ pub fn consume_steered(indices: &[usize]) {
 pub struct Queued {
     pub draft: Draft,
     pub message: String,
+    // Keep the original draft for withdrawal even if the template changes while queued.
+    custom: bool,
+}
+impl Queued {
+    pub fn display(&self) -> &str {
+        if self.custom {
+            &self.message
+        } else {
+            &self.draft.text
+        }
+    }
 }
 pub fn queued() -> Vec<Queued> {
     with(|v| std::mem::take(&mut v.queue)).unwrap_or_default()
@@ -1306,6 +1324,7 @@ impl View {
             if !task.is_empty() {
                 match self.project.message(&self.editor.draft) {
                     Ok(Some(message)) => self.queue.push(Queued {
+                        custom: self.project.custom_command(&self.editor.draft),
                         draft: self.editor.take(),
                         message,
                     }),
@@ -2067,10 +2086,6 @@ impl View {
                     available -= s.width();
                 }
             };
-            if self.phase == "Compacting context" {
-                let n = (self.phase_time.elapsed().as_millis() / 90 % 12) as usize;
-                extra(&format!("  ❯{}❮", "━".repeat(6 - n.min(12 - n))));
-            }
             if self.chars > 0 {
                 extra(&format!(" · ↓ ~{} tokens", self.chars.div_ceil(4)));
             }
@@ -2090,7 +2105,7 @@ impl View {
                 );
                 if matches!(
                     self.phase,
-                    "Thinking" | "Writing" | "Running Bash" | "Stopping" | "Compacting context"
+                    "Thinking" | "Writing" | "Running Bash" | "Stopping"
                 ) {
                     shimmer(ui, &doing, self.phase_time.elapsed())
                 } else {
@@ -2104,7 +2119,7 @@ impl View {
                     &fit(&tail, width.saturating_sub(3 + clean(&light).width()))
                 )
             ));
-            if self.phase == "Running Bash" && height > 8 && !self.screen.expanded {
+            if self.phase == "Running Bash" && height > 8 && !self.screen.live_expanded() {
                 let clock = format!(" · {}", crate::ui::duration(self.phase_time.elapsed()));
                 let label = fit(&self.action, width.saturating_sub(6 + clock.width()));
                 if !label.is_empty() {
@@ -2122,7 +2137,11 @@ impl View {
                     .lines()
                 {
                     lines.push(
-                        ui.paint(Dim, &format!(" │    {}", fit(row, width.saturating_sub(6)))),
+                        ui.paint(Rule, " │    ")
+                            + &ui.paint(
+                                Dim,
+                                &fit(&row.replace('\t', "    "), width.saturating_sub(6)),
+                            ),
                     );
                 }
             }
@@ -2146,7 +2165,7 @@ impl View {
                     " · next step"
                 };
                 let entry = fit(
-                    &single(&msg.draft.text),
+                    &single(msg.display()),
                     width.saturating_sub(suffix.width() + 4).max(6),
                 );
                 lines.push(ui.paint(Accent, &fit(&format!(" ↳ {entry}{suffix}"), width)));

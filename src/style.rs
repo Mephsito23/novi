@@ -28,6 +28,7 @@ pub struct Ui {
 pub enum Tone {
     Accent,
     Dim,
+    DimBold,
     Rule,
     Success,
     Error,
@@ -77,11 +78,7 @@ impl Ui {
         let (dim, _, peak) = self.animation_colors();
         self.blend(text, dim, peak, t)
     }
-    pub fn flash(self, text: &str, t: f64) -> String {
-        let (_, accent, peak) = self.animation_colors();
-        self.blend(text, accent, peak, t)
-    }
-    fn animation_colors(self) -> ([u8; 3], [u8; 3], [u8; 3]) {
+    pub(crate) fn animation_colors(self) -> ([u8; 3], [u8; 3], [u8; 3]) {
         if self.light() {
             ([102, 102, 107], [107, 63, 242], [11, 11, 12])
         } else {
@@ -118,6 +115,7 @@ pub(crate) fn sgr(tone: Tone, is_light: bool) -> &'static str {
     let (dark, light) = match tone {
         Accent if *TRUE_COLOR => ("1;38;2;164;139;255", "1;38;2;107;63;242"),
         Dim if *TRUE_COLOR => ("38;2;156;156;161", "38;2;102;102;107"),
+        DimBold if *TRUE_COLOR => ("1;38;2;156;156;161", "1;38;2;102;102;107"),
         Rule if *TRUE_COLOR => ("38;2;85;85;92", "38;2;180;180;174"),
         Success if *TRUE_COLOR => ("38;2;92;201;139", "38;2;26;127;55"),
         Error if *TRUE_COLOR => ("38;2;255;107;107", "38;2;207;34;46"),
@@ -127,6 +125,7 @@ pub(crate) fn sgr(tone: Tone, is_light: bool) -> &'static str {
         User if *TRUE_COLOR => ("1;48;2;38;38;43", "1;48;2;235;235;239"),
         Accent => ("1;38;5;141", "1;38;5;62"),
         Dim => ("38;5;247", "38;5;241"),
+        DimBold => ("1;38;5;247", "1;38;5;241"),
         Rule => ("38;5;240", "38;5;250"),
         Success => ("38;5;78", "38;5;28"),
         Error => ("38;5;203", "38;5;160"),
@@ -147,7 +146,9 @@ pub fn recolor(line: &mut String, light: bool) {
     if !line.contains('\x1b') {
         return;
     }
-    for t in [Accent, Dim, Rule, Success, Error, Warn, Shell, Code, User] {
+    for t in [
+        Accent, Dim, DimBold, Rule, Success, Error, Warn, Shell, Code, User,
+    ] {
         let before = color(t, !light);
         if line.contains(&before) {
             *line = line.replace(&before, &color(t, light));

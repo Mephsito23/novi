@@ -107,6 +107,8 @@ fn expand(value: &str, mut secrets: Option<&mut Vec<String>>) -> Result<String> 
     let mut out = String::new();
     while let Some((prefix, tail)) = rest.split_once("${") {
         let (name, next) = tail.split_once('}').context("unfinished MCP variable")?;
+        // Magpie writes Cursor-style ${env:NAME} references.
+        let name = name.strip_prefix("env:").unwrap_or(name);
         ensure!(identifier(name), "invalid MCP variable");
         out += prefix;
         if let Some(list) = &mut secrets {
@@ -245,6 +247,10 @@ impl Mcp {
                 spec.validate()?;
                 crate::config::edit_settings(|cfg| {
                     ensure!(
+                        cfg["mcpServers"].get(&server).is_none(),
+                        "MCP server managed by Magpie"
+                    );
+                    ensure!(
                         cfg["mcp_servers"].get(&server).is_none(),
                         "MCP server already exists · remove it first"
                     );
@@ -279,6 +285,9 @@ impl Mcp {
                     removed = cfg["mcp_servers"]
                         .as_object_mut()
                         .and_then(|m| m.remove(&server));
+                    if removed.is_none() && cfg["mcpServers"].get(&server).is_some() {
+                        bail!("MCP server managed by Magpie; unassign it in the library");
+                    }
                     ensure!(removed.is_some(), "unknown MCP server");
                     Ok(())
                 })?;

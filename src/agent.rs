@@ -264,11 +264,6 @@ impl Agent {
         } else {
             "You edited context"
         };
-        let doing = if by_model {
-            "The model is editing its own context"
-        } else {
-            "Loading your edited context"
-        };
         let mut note = format!("{label} · {} → {} items", old.items, new.items);
         if old.images != new.images {
             note += &format!(" · images {} → {}", old.images, new.images);
@@ -277,12 +272,12 @@ impl Agent {
             .context_estimate
             .or(self.session.info.last_context_tokens)
             .filter(|&n| n > 0);
+        let viewed = if by_model && new.images > 0 && (events::schema_v1() || crate::tui::active()) {
+            self.session.transcript.viewed_images(old.items, new.items)
+        } else {
+            None
+        };
         if events::schema_v1() {
-            let viewed = if by_model && new.images > 0 {
-                self.session.transcript.viewed_images(old.items, new.items)
-            } else {
-                None
-            };
             events::emit(
                 json!({"type":"context_edit","when":if by_model {"mid-turn"}else{"between turns"},
                 "before":old.items,"after":new.items,"bytes_before":old.bytes,"bytes_after":new.bytes,
@@ -290,6 +285,7 @@ impl Agent {
                 "images_before":old.images,"images_after":new.images,"viewed":viewed}),
             )?;
         }
+        let mut displayed = false;
         if let (Some(before), Some(window)) = (before, self.model.config.context_window) {
             let estimate = old.estimate(before, &new);
             note += &format!(
@@ -299,12 +295,15 @@ impl Agent {
             );
             self.context_estimate = Some(estimate);
             crate::tui::usage(self.footer());
-            crate::tui::context_change(before, estimate, window, doing, note.clone());
+            if viewed.is_none() && crate::tui::active() {
+                crate::tui::context_change(before, estimate, window, by_model, new.images as i64 - old.images as i64);
+                displayed = true;
+            }
         }
         if record && let Err(err) = self.session.record_edit(&note) {
             self.ui.notice(&format!("Could not save edit count: {err}"));
         }
-        if self.ui.live {
+        if self.ui.live && !displayed {
             self.ui.notice(&note);
         }
         Ok(())
@@ -395,18 +394,19 @@ impl Agent {
             self.check_budget()?;
             // The next model step, never an unfinished tool batch, receives follow-ups.
             if forced.is_none() && remaining < self.max_turns {
-                for crate::tui::Queued {
-                    draft: mut line,
-                    message,
-                } in crate::tui::queued()
-                {
+                for item in crate::tui::queued() {
+                    self.ui.user(item.display());
+                    let mut line = item.draft;
                     line.queued = true;
-                    self.ui.user(&line.text);
                     for label in line.labels() {
                         self.ui.notice(&label);
                     }
-                    self.session
-                        .start(&self.model.redact(message), &self.model, &line, None)?;
+                    self.session.start(
+                        &self.model.redact(item.message),
+                        &self.model,
+                        &line,
+                        None,
+                    )?;
                 }
             }
             if let Some(note) = self.session.transcript.attach_local_images(limit).await? {
@@ -646,20 +646,10 @@ impl Agent {
                 };
                 self.session.transcript.accept_compaction(items)?;
                 events::compaction_end(None)?;
-                self.session.event(
-                    "compaction",
-                    &format!("Context compacted · ≈{before} → {after} tokens · original archived"),
-                );
-                if used > 0
-                    && let Some(w) = self.model.config.context_window
-                {
-                    crate::tui::context_change(
-                        before,
-                        used,
-                        w,
-                        "Compacting context",
-                        format!("Context compacted · ≈{before} → {used} tokens"),
-                    );
+                let note = format!("Context compacted · ≈{before} → {after} tokens · original archived");
+                self.session.event("compaction", &note);
+                if crate::tui::active() {
+                    self.ui.notice(&note);
                 }
             } else {
                 self.session.transcript.accepted();
@@ -850,9 +840,11 @@ impl Agent {
         } else {
             "window edge"
         };
+        if !crate::tui::active() {
         self.ui.notice(&format!(
             "novi: compacting context ({reason}, ~{before} tokens)"
         ));
+        }
         events::compaction_start(
             before,
             if !force && !policy.enabled {
@@ -872,7 +864,7 @@ impl Agent {
             let mut retries_left = extra;
             let result = self
                 .ui
-                .activity("Compacting context")
+                .activity(if crate::tui::active() { "Thinking" } else { "Compacting context" })
                 .wait(self.model.summarize(prompt.input, cap, &mut retries_left))
                 .await;
             *remaining -= extra - retries_left;
@@ -937,10 +929,12 @@ impl Agent {
             &replacement,
             None,
         );
+        if !crate::tui::active() {
         self.ui.notice(&format!(
             "novi: prepared compacted context (~{after} tokens); original archived at {}",
             archive.display()
         ));
+        }
         events::prepared(
             after,
             self.session.transcript.items().len(),

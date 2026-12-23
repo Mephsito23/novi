@@ -85,11 +85,27 @@ impl Script {
             "invalid hook or timeout"
         );
         timeout(Duration::from_secs(seconds), async {
-            let mut group = ProcessGroup::spawn(
-                program(crate::platform::bash())
-                    .stderr(Stdio::piped())
-                    .args(["--noprofile", "--norc", "-c", line]),
-            )?;
+            let mut cmd = program(crate::platform::bash());
+            // Lifecycle hooks only: neither status lines nor MCP servers need pane access.
+            if payload.get("event").is_some() && env::var("HERDR_ENV").as_deref() == Ok("1") {
+                for key in [
+                    "HERDR_ENV",
+                    "HERDR_PANE_ID",
+                    "HERDR_BIN_PATH",
+                    "HERDR_SOCKET_PATH",
+                    "HERDR_SESSION",
+                ] {
+                    if let Some(value) = env::var_os(key) {
+                        cmd.env(key, value);
+                    }
+                }
+            }
+            let mut group = ProcessGroup::spawn(cmd.stderr(Stdio::piped()).args([
+                "--noprofile",
+                "--norc",
+                "-c",
+                line,
+            ]))?;
             let mut input = group.0.stdin.take().context("hook stdin")?;
             let mut output = group.0.stdout.take().context("hook stdout")?.take(65537);
             let mut stderr = group.0.stderr.take().context("hook stderr")?.take(65537);
