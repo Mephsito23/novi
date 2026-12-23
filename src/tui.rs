@@ -422,9 +422,9 @@ pub fn session_status(info: &crate::session::Info, cfg: &crate::config::Config) 
         "last_context_tokens":info.last_context_tokens,"session":info.id,"input_tokens":info.input_tokens,"output_tokens":info.output_tokens,"cost_usd":info.cost_usd})
     });
 }
-pub fn context_change(before: u64, after: u64, window: u64, by_model: bool, images: i64) {
+pub fn context_change(before: u64, after: u64, window: u64, by_model: bool, images: i64) -> bool {
     if window == 0 || before == 0 {
-        return;
+        return false;
     }
     let a = (before as f64 / window as f64).min(1.);
     let b = (after as f64 / window as f64).min(1.);
@@ -436,7 +436,8 @@ pub fn context_change(before: u64, after: u64, window: u64, by_model: bool, imag
             v.slam = Some(meter::Slam::new(a, b, by_model, note));
         }
         v.screen.append(&format!("{result}\n"));
-    });
+    })
+    .is_some()
 }
 pub fn clear() {
     refresh_footer();
@@ -554,7 +555,7 @@ pub async fn run(ui: Ui, label: &str, app: impl Future<Output = Result<()>>) -> 
     VIEW.scope(RefCell::new(view), async {
         #[cfg(windows)] let mut events = event::EventStream::new();
         #[cfg(unix)] let mut events=events::Events::new()?;
-        let mut tick = tokio::time::interval(Duration::from_millis(17));
+        let mut tick = tokio::time::interval(Duration::from_secs_f64(1. / 60.));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let status_task = refresh_status();
         tokio::pin!(app, status_task);
@@ -997,17 +998,16 @@ impl Editor {
     }
 }
 
+fn sweep(len: usize, seconds: f64) -> impl Fn(usize) -> f64 {
+    let span = len as f64 + 8.;
+    let center = (seconds / (span / 9.).max(3.)).fract() * span - 4.;
+    move |i| 0.9 * (1. - (i as f64 - center).abs() / 5.).max(0.).powf(1.2)
+}
 fn shimmer(ui: Ui, text: &str, elapsed: Duration) -> String {
-    let span = text.graphemes(true).count() as f64 + 8.;
-    let center = (elapsed.as_secs_f64() / (span / 9.).max(3.)).fract() * span - 4.;
+    let lit = sweep(text.graphemes(true).count(), elapsed.as_secs_f64());
     text.graphemes(true)
         .enumerate()
-        .map(|(i, g)| {
-            ui.glint(
-                g,
-                0.9 * (1. - (i as f64 - center).abs() / 5.).max(0.).powf(1.2),
-            )
-        })
+        .map(|(i, g)| ui.glint(g, lit(i)))
         .collect()
 }
 struct View {

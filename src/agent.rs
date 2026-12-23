@@ -272,7 +272,8 @@ impl Agent {
             .context_estimate
             .or(self.session.info.last_context_tokens)
             .filter(|&n| n > 0);
-        let viewed = if by_model && new.images > 0 && (events::schema_v1() || crate::tui::active()) {
+        let inspect_images = events::schema_v1() || crate::tui::active();
+        let viewed = if by_model && new.images > 0 && inspect_images {
             self.session.transcript.viewed_images(old.items, new.items)
         } else {
             None
@@ -295,9 +296,14 @@ impl Agent {
             );
             self.context_estimate = Some(estimate);
             crate::tui::usage(self.footer());
-            if viewed.is_none() && crate::tui::active() {
-                crate::tui::context_change(before, estimate, window, by_model, new.images as i64 - old.images as i64);
-                displayed = true;
+            if viewed.is_none() {
+                displayed = crate::tui::context_change(
+                    before,
+                    estimate,
+                    window,
+                    by_model,
+                    new.images as i64 - old.images as i64,
+                );
             }
         }
         if record && let Err(err) = self.session.record_edit(&note) {
@@ -646,7 +652,8 @@ impl Agent {
                 };
                 self.session.transcript.accept_compaction(items)?;
                 events::compaction_end(None)?;
-                let note = format!("Context compacted · ≈{before} → {after} tokens · original archived");
+                let note =
+                    format!("Context compacted · ≈{before} → {after} tokens · original archived");
                 self.session.event("compaction", &note);
                 if crate::tui::active() {
                     self.ui.notice(&note);
@@ -840,10 +847,12 @@ impl Agent {
         } else {
             "window edge"
         };
-        if !crate::tui::active() {
-        self.ui.notice(&format!(
-            "novi: compacting context ({reason}, ~{before} tokens)"
-        ));
+        // In the TUI only an edit, not an automatic summary, stages the meter.
+        let interactive = crate::tui::active();
+        if !interactive {
+            self.ui.notice(&format!(
+                "novi: compacting context ({reason}, ~{before} tokens)"
+            ));
         }
         events::compaction_start(
             before,
@@ -864,7 +873,11 @@ impl Agent {
             let mut retries_left = extra;
             let result = self
                 .ui
-                .activity(if crate::tui::active() { "Thinking" } else { "Compacting context" })
+                .activity(if interactive {
+                    "Thinking"
+                } else {
+                    "Compacting context"
+                })
                 .wait(self.model.summarize(prompt.input, cap, &mut retries_left))
                 .await;
             *remaining -= extra - retries_left;
@@ -929,11 +942,11 @@ impl Agent {
             &replacement,
             None,
         );
-        if !crate::tui::active() {
-        self.ui.notice(&format!(
-            "novi: prepared compacted context (~{after} tokens); original archived at {}",
-            archive.display()
-        ));
+        if !interactive {
+            self.ui.notice(&format!(
+                "novi: prepared compacted context (~{after} tokens); original archived at {}",
+                archive.display()
+            ));
         }
         events::prepared(
             after,

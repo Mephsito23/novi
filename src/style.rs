@@ -89,15 +89,8 @@ impl Ui {
         if !self.live {
             return text.into();
         }
-        let t = t.clamp(0., 1.);
-        let channel =
-            |i: usize| ((1. - t) * f64::from(start[i]) + t * f64::from(end[i])).round() as u8;
-        format!(
-            "\x1b[38;2;{};{};{}m{text}\x1b[0m",
-            channel(0),
-            channel(1),
-            channel(2)
-        )
+        let [r, g, b] = mix(start, end, t);
+        format!("\x1b[38;2;{r};{g};{b}m{text}\x1b[0m")
     }
     pub fn paint(self, tone: Tone, text: &str) -> String {
         if !self.live || text.is_empty() {
@@ -105,6 +98,13 @@ impl Ui {
         }
         format!("{}{text}\x1b[0m", color(tone, self.light()))
     }
+}
+pub(crate) fn mix(start: [u8; 3], end: [u8; 3], t: f64) -> [u8; 3] {
+    let t = t.clamp(0., 1.);
+    std::array::from_fn(|i| {
+        let a = f64::from(start[i]);
+        (a + (f64::from(end[i]) - a) * t).round_ties_even() as u8
+    })
 }
 static TRUE_COLOR: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
     matches!(env::var("COLORTERM").as_deref(), Ok("truecolor" | "24bit"))

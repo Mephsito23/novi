@@ -1499,7 +1499,11 @@ async fn streaming_table_and_syntax_are_visible_before_completion() {
         .unwrap()
         .unwrap();
     common::read_request(&mut socket, None).await;
-    let delta = serde_json::json!({"type":"response.output_text.delta","delta":"| A | B |\n| --- | --- |\n| 一 | 二 |\n\n```rust\nfn f() {\n    /* test\n       comment */\n}"});
+    let body = format!(
+        "{}预览续行。\n| A | B |\n| --- | --- |\n| 一 | 二 |\n\n```rust\nfn f() {{\n    /* test\n       comment */\n}}",
+        "文".repeat(37)
+    );
+    let delta = serde_json::json!({"type":"response.output_text.delta","delta":body});
     socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {delta}\n\n").as_bytes()).await.unwrap();
     let out = tokio::time::timeout(Duration::from_secs(6), child.wait_with_output())
         .await
@@ -1507,6 +1511,11 @@ async fn streaming_table_and_syntax_are_visible_before_completion() {
         .unwrap();
     let log = reader.join().unwrap();
     assert!(out.status.success() && out.stdout.is_empty(), "{log}");
+    let row = log
+        .split("\x1b[2K")
+        .find(|row| row.contains("预览续行。"))
+        .unwrap();
+    assert!(row.contains(" │  "), "{row:?}");
 }
 
 #[tokio::test]
@@ -1660,6 +1669,48 @@ async fn references_in_code_and_literal_shell_input_do_not_run_or_attach() {
     assert!(out.status.success(), "{log}");
     assert!(!dir.join("forbidden").exists());
     assert_eq!(req[0]["input"][0]["content"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn long_reply_keeps_the_guide_on_screen_and_in_shell_history() {
+    let home = tempdir().unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[("Ask novi anything", "go\r"), ("Done in", "\x04")],
+    );
+    // 80 columns, minus the terminal's last column and the four-cell guide.
+    let answer = format!(
+        "{}写入提交正文。\n```\n{}code-tail\n```",
+        "文".repeat(37),
+        "x".repeat(75)
+    );
+    let (out, _) = run_with(
+        home.path(),
+        &[],
+        vec![complete(vec![text(&answer)])],
+        |cmd| {
+            cmd.env("TERM", "xterm")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, format!("{answer}\n").as_bytes());
+    let (screen, history) = log.rsplit_once("\x1b[?1049l").unwrap();
+    for tail in ["写入提交正文。", "code-tail"] {
+        let row = screen
+            .split("\x1b[2K")
+            .find(|row| row.contains(tail))
+            .unwrap();
+        assert!(row.contains(" │  "), "{row:?}");
+        assert!(
+            history.lines().any(|line| line == format!(" │  {tail}")),
+            "{history:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2787,7 +2838,10 @@ async fn compaction_notices_replay_without_requesting_another_summary() {
     )
     .unwrap();
     let p = pty();
-    let reader = interact(p.master, &[("Ask novi anything", "continue\r"), ("Done in", "\x04")]);
+    let reader = interact(
+        p.master,
+        &[("Ask novi anything", "continue\r"), ("Done in", "\x04")],
+    );
     let (out, _) = run_with(
         dir,
         &["--resume", "test"],
@@ -4043,7 +4097,10 @@ async fn edit_animation_holds_following_reply_until_skipped() {
         "idle prompt shown during animation"
     );
     assert!(log.find("release-stage").unwrap() < log.find("after-animation").unwrap());
-    assert!(log.find("The model edited its own context").unwrap() < log.find("after-animation").unwrap());
+    assert!(
+        log.find("The model edited its own context").unwrap()
+            < log.find("after-animation").unwrap()
+    );
 }
 
 #[tokio::test]

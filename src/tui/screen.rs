@@ -94,29 +94,51 @@ fn wrap_with_indent(line: &str, width: usize, indent: &str, pad: usize) -> Vec<S
     rows
 }
 
-// Only tool groups get hanging indents. Keep soft wraps out of the log so
-// resizing and copying never change the underlying command or its output.
+// Keep soft wraps out of the log so copying and searching see the original text.
+#[derive(Clone, Copy)]
+enum LineKind {
+    Plain,
+    Reply(Ui),
+    Tool(Ui),
+}
+impl LineKind {
+    fn entry(ui: Ui, tool: bool, reply: bool) -> Self {
+        if tool {
+            Self::Tool(ui)
+        } else if reply {
+            Self::Reply(ui)
+        } else {
+            Self::Plain
+        }
+    }
+    fn line(self, text: &str) -> LogLine<'_> {
+        LogLine { text, kind: self }
+    }
+    fn lines(self, entry: &str) -> impl DoubleEndedIterator<Item = LogLine<'_>> {
+        entry.split('\n').map(move |text| self.line(text))
+    }
+}
 #[derive(Clone, Copy)]
 struct LogLine<'a> {
     text: &'a str,
-    tool: Option<Ui>,
+    kind: LineKind,
 }
 impl LogLine<'_> {
     fn layout(self, width: usize) -> (Vec<String>, &'static str) {
-        let Some(ui) = self.tool else {
-            return (wrap(self.text, width), "");
-        };
-        let guide = if width < 8 {
-            " │ "
-        } else if self.text.starts_with(&ui.paint(Rule, " │    "))
-            || self
-                .text
-                .strip_prefix(&ui.paint(Rule, " │  "))
-                .is_some_and(|body| body.starts_with(&ui.paint(Shell, "$ ")))
-        {
-            " │    "
-        } else {
-            " │  "
+        let (ui, guide) = match self.kind {
+            LineKind::Plain => return (wrap(self.text, width), ""),
+            LineKind::Reply(ui) if width < 6 => (ui, " │ "),
+            LineKind::Tool(ui) if width < 8 => (ui, " │ "),
+            LineKind::Tool(ui)
+                if self.text.starts_with(&ui.paint(Rule, " │    "))
+                    || self
+                        .text
+                        .strip_prefix(&ui.paint(Rule, " │  "))
+                        .is_some_and(|body| body.starts_with(&ui.paint(Shell, "$ "))) =>
+            {
+                (ui, " │    ")
+            }
+            LineKind::Reply(ui) | LineKind::Tool(ui) => (ui, " │  "),
         };
         let indent = ui.paint(Rule, guide);
         let expanded;
@@ -146,6 +168,7 @@ pub(super) struct Screen {
     pub live_tool: String,
     pub preview: String,
     pub summary_preview: String,
+    preview_body: String,
     rendered_preview: Vec<String>,
     preview_len: usize,
     replies: std::collections::BTreeMap<usize, String>,
@@ -186,6 +209,7 @@ impl Screen {
             live_tool: String::new(),
             preview: String::new(),
             summary_preview: String::new(),
+            preview_body: String::new(),
             rendered_preview: vec![],
             preview_len: 0,
             replies: Default::default(),
@@ -211,15 +235,12 @@ impl Screen {
         screen.enter()?;
         Ok(screen)
     }
+    fn kind(&self, index: usize) -> LineKind {
+        let tool = self.groups.binary_search_by_key(&index, |g| g.at).is_ok();
+        LineKind::entry(self.ui, tool, self.replies.contains_key(&index))
+    }
     fn entry(&self, index: usize) -> impl DoubleEndedIterator<Item = LogLine<'_>> {
-        let tool = self
-            .groups
-            .binary_search_by_key(&index, |g| g.at)
-            .ok()
-            .map(|_| self.ui);
-        self.log[index]
-            .split('\n')
-            .map(move |text| LogLine { text, tool })
+        self.kind(index).lines(&self.log[index])
     }
     fn log_lines(&self) -> impl DoubleEndedIterator<Item = LogLine<'_>> {
         (0..self.log.len()).flat_map(|i| self.entry(i))
@@ -361,8 +382,11 @@ impl Screen {
         if self.width > 0 {
             self.rows.pop_back();
             let before = self.rows.len();
-            self.rows
-                .extend(rendered.split('\n').flat_map(|s| wrap(s, self.width)));
+            self.rows.extend(
+                LineKind::Reply(self.ui)
+                    .lines(&rendered)
+                    .flat_map(|line| line.layout(self.width).0),
+            );
             if self.offset > 0 {
                 self.offset += self.rows.len().saturating_sub(before + 1);
             }
@@ -371,9 +395,24 @@ impl Screen {
         self.log[at] = rendered;
         self.replies.insert(at, raw);
     }
+    fn preview_lines<'a>(
+        &'a self,
+        separator: &'a str,
+    ) -> impl DoubleEndedIterator<Item = LogLine<'a>> {
+        self.summary_preview
+            .lines()
+            .chain((!self.preview_body.is_empty()).then_some(separator))
+            .map(|text| LineKind::Plain.line(text))
+            .chain(
+                self.preview_body
+                    .lines()
+                    .map(|text| LineKind::Reply(self.ui).line(text)),
+            )
+    }
     pub fn finish_preview(&mut self, keep: bool) {
         let text = std::mem::take(&mut self.preview);
         self.summary_preview.clear();
+        self.preview_body.clear();
         self.rendered_preview.clear();
         self.preview_len = 0;
         if keep {
@@ -563,21 +602,17 @@ impl Screen {
         for i in extra_start.max(a.0)..=b.0 {
             joins[i - a.0] = self.extra_joins[i - extra_start];
         }
-        let mut end = self.rows.len();
-        for (index, entry) in self.log.iter().enumerate().rev() {
-            if end <= a.0 {
-                break;
-            }
+        let mut record = |mut end: usize, entry: &str, kind: LineKind, raw: Option<&String>| {
             let mut padding = std::collections::BTreeMap::new();
             if entry.contains('\n')
-                && let Some(raw) = self.replies.get(&index)
+                && let Some(raw) = raw
             {
                 crate::markdown::layout(self.ui, raw, self.width, |line, pad| {
                     padding.insert(line, pad);
                 });
             }
             let mut number = entry.split('\n').count();
-            for line in self.entry(index).rev() {
+            for line in kind.lines(entry).rev() {
                 if end <= a.0 {
                     break;
                 }
@@ -592,6 +627,22 @@ impl Screen {
                 }
                 end = start;
             }
+            end
+        };
+        if b.0 >= self.rows.len() && a.0 < extra_start && !self.preview_body.is_empty() {
+            record(
+                extra_start,
+                &self.preview_body,
+                LineKind::Reply(self.ui),
+                Some(&self.preview),
+            );
+        }
+        let mut end = self.rows.len();
+        for (index, entry) in self.log.iter().enumerate().rev() {
+            if end <= a.0 {
+                break;
+            }
+            end = record(end, entry, self.kind(index), self.replies.get(&index));
         }
         Some(super::select::selected(
             &lines,
@@ -732,9 +783,10 @@ impl Screen {
                             *entry += &spacer;
                         }
                     }
-                    let tool = group.is_some().then_some(self.ui);
-                    for text in entry.split('\n') {
-                        self.rows.extend(LogLine { text, tool }.layout(width).0);
+                    let kind =
+                        LineKind::entry(self.ui, group.is_some(), self.replies.contains_key(&i));
+                    for line in kind.lines(entry) {
+                        self.rows.extend(line.layout(width).0);
                     }
                     if let Some(g) = group {
                         g.end_row = self.rows.len();
@@ -754,14 +806,11 @@ impl Screen {
             }
             let preview_len = self.preview.len() + self.summary_preview.len();
             if preview_len != self.preview_len {
-                let body = crate::markdown::render(self.ui, &self.preview, width);
-                let separator = self.ui.paint(crate::style::Tone::Rule, " │");
+                self.preview_body = crate::markdown::render(self.ui, &self.preview, width);
+                let separator = self.ui.paint(Rule, " │");
                 self.rendered_preview = self
-                    .summary_preview
-                    .lines()
-                    .chain((!body.is_empty()).then_some(separator.as_str()))
-                    .chain(body.lines())
-                    .flat_map(|s| wrap(s, width))
+                    .preview_lines(&separator)
+                    .flat_map(|line| line.layout(width).0)
                     .collect();
                 self.preview_len = preview_len;
             }
@@ -780,11 +829,7 @@ impl Screen {
             let mut extra_joins = vec![None; partial_len];
             for line in output.lines() {
                 let text = indent.clone() + &self.ui.paint(Dim, line);
-                let (rows, guide) = LogLine {
-                    text: &text,
-                    tool: Some(self.ui),
-                }
-                .layout(width);
+                let (rows, guide) = LineKind::Tool(self.ui).line(&text).layout(width);
                 extra_joins.push(None);
                 extra.extend(rows);
                 extra_joins.resize(extra.len(), Some(guide.width()));
@@ -807,14 +852,15 @@ impl Screen {
             if let Some(query) = self.find.as_ref().filter(|q| !q.is_empty()) {
                 let mut matches = search(self.log_lines(), self.rows.len(), width, query);
                 if !extra.is_empty() || !preview.is_empty() {
-                    let active = preview
-                        .iter()
-                        .chain(&extra[..partial_len])
-                        .map(|text| LogLine { text, tool: None });
-                    let active = active.chain(live.iter().map(|text| LogLine {
-                        text,
-                        tool: Some(self.ui),
-                    }));
+                    let separator = self.ui.paint(Rule, " │");
+                    let active = self
+                        .preview_lines(&separator)
+                        .chain(
+                            extra[..partial_len]
+                                .iter()
+                                .map(|text| LineKind::Plain.line(text)),
+                        )
+                        .chain(live.iter().map(|text| LineKind::Tool(self.ui).line(text)));
                     let mut live = search(active, len, width, query);
                     live.append(&mut matches);
                     matches = live;
@@ -972,7 +1018,7 @@ impl Drop for Screen {
         let width = crate::style::size().0.max(5);
         let lines = self.log_lines().rev().take(EXIT_LINES).collect::<Vec<_>>();
         for line in lines.into_iter().rev() {
-            if line.tool.is_some() {
+            if !matches!(line.kind, LineKind::Plain) {
                 if clean(line.text) == " │" {
                     continue;
                 }
@@ -1051,16 +1097,9 @@ mod tests {
         for expanded in [false, true] {
             group.expanded = expanded;
             let entry = group.render(ui, 12);
-            let rows: Vec<_> = entry
-                .lines()
-                .flat_map(|text| {
-                    LogLine {
-                        text,
-                        tool: Some(ui),
-                    }
-                    .layout(12)
-                    .0
-                })
+            let rows: Vec<_> = LineKind::Tool(ui)
+                .lines(&entry)
+                .flat_map(|line| line.layout(12).0)
                 .collect();
             let plain: Vec<_> = rows.iter().map(|s| clean(s)).collect();
             assert!(
@@ -1083,10 +1122,7 @@ mod tests {
         let mut ui = Ui::new(Default::default());
         ui.live = false;
         let text = " │    中文abcdefghij";
-        let line = LogLine {
-            text,
-            tool: Some(ui),
-        };
+        let line = LineKind::Tool(ui).line(text);
         for width in 5..32 {
             let (rows, guide) = line.layout(width);
             assert!(rows.iter().all(|row| row.width() <= width));
@@ -1105,13 +1141,41 @@ mod tests {
         assert_eq!(search([line].into_iter(), 1, 80, "def"), [(0, 13, 15, 6)]);
     }
     #[test]
+    fn reply_wraps_keep_copy_and_search_aligned_on_resize() {
+        let mut ui = Ui::new(Default::default());
+        ui.live = true;
+        let text = crate::markdown::render(ui, "**注意**：中文 abcdefghij", 80);
+        let line = LineKind::Reply(ui).line(&text);
+        for width in 5..32 {
+            let (rows, guide) = line.layout(width);
+            let mut joins = vec![Some(guide.width()); rows.len()];
+            joins[0] = None;
+            for (i, row) in rows.iter().enumerate() {
+                let plain = clean(row);
+                assert!(plain.width() <= width, "{plain:?}");
+                if i > 0 {
+                    assert!(
+                        plain.starts_with(if width < 6 { " │ " } else { " │  " }),
+                        "{plain:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                super::super::select::selected(&rows, &joins, (0, 0), (rows.len() - 1, 99)),
+                "注意：中文 abcdefghij"
+            );
+        }
+        assert_eq!(search([line].into_iter(), 3, 12, "中文"), [(0, 10, 13, 4)]);
+        assert_eq!(search([line].into_iter(), 3, 12, "abc"), [(1, 7, 9, 4)]);
+    }
+    #[test]
     fn cjk_punctuation() {
         assert_eq!(wrap("你好，今天", 4), ["你", "好，", "今天"]);
     }
     #[test]
     fn find_is_independent_of_soft_wraps_and_styles() {
-        let log = ["not here", "\x1b[31mEOF (502)\x1b[0m", "end"]
-            .map(|text| LogLine { text, tool: None });
+        let log =
+            ["not here", "\x1b[31mEOF (502)\x1b[0m", "end"].map(|text| LineKind::Plain.line(text));
         assert_eq!(search(log.into_iter(), 5, 6, "502"), [(2, 5, 7, 0)]);
         assert_eq!(search(log.into_iter(), 3, 80, "502"), [(1, 5, 7, 0)]);
         assert!(search(log.into_iter(), 3, 80, ")end").is_empty());
