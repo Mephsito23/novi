@@ -166,6 +166,34 @@ async fn styled_confirmation_shows_the_entire_command_and_denial_runs_nothing() 
 }
 
 #[tokio::test]
+async fn native_write_confirmation_shows_the_target_and_body_before_denial() {
+    let home = tempdir().unwrap();
+    let p = pty();
+    let reader = interact(p.master, &[("[y/N]", "n\r")]);
+    let write = serde_json::json!({"type":"function_call","name":"write","call_id":"write-1",
+        "arguments":serde_json::json!({"path":"example.txt","content":"proposed-body"}).to_string()});
+    let (out, _) = run_with(
+        home.path(),
+        &["--ask", "task"],
+        vec![complete(vec![write])],
+        |cmd| {
+            cmd.env("TERM", "xterm-256color")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(
+        log.contains("example.txt")
+            && log.contains("proposed-body")
+            && log.contains("write denied"),
+        "{log}"
+    );
+    assert!(!out.status.success() && !home.path().join("example.txt").exists());
+}
+
+#[tokio::test]
 async fn interrupt_restores_terminal_and_plain_mode_never_paints() {
     for plain in [true, false] {
         let dir = tempdir().unwrap();
@@ -263,7 +291,7 @@ async fn new_session_restores_welcome_and_separates_first_message() {
     assert!(screen.matches("novi  v").count() >= 3, "{history}");
     let (welcome, _) = history.split_once(" › hello").unwrap();
     assert!(welcome.contains("⢀⢆    ⢀⠖⢲") && welcome.contains("⠳⠤⠃   ⠘⠎"));
-    assert!(welcome.contains("Bash · ask before running") && welcome.contains("test-model"));
+    assert!(welcome.contains("Tools · ask before running") && welcome.contains("test-model"));
     assert_eq!(welcome.lines().last(), Some(""), "{welcome}");
 }
 
@@ -856,7 +884,7 @@ async fn history_and_thinking_are_local_across_processes() {
 }
 
 #[tokio::test]
-async fn expand_uses_the_summary_gray_on_a_separate_row_even_without_output() {
+async fn expand_sits_on_the_summary_without_entering_history() {
     let home = tempdir().unwrap();
     let p = pty();
     let reader = interact(
@@ -885,9 +913,10 @@ async fn expand_uses_the_summary_gray_on_a_separate_row_even_without_output() {
         .find(|row| row.contains("Expand"))
         .unwrap();
     assert!(
-        row.contains(" │")
-            && !row.contains("Ran ")
-            && row.contains("\x1b[38;5;247m▸ Expand\x1b[0m"),
+        row.contains(" ├─ ")
+            && row.contains("Ran ")
+            && row.contains(" command")
+            && row.contains("  \x1b[38;5;111m▸ Expand\x1b[0m"),
         "{row:?}"
     );
     assert!(!history.contains("Expand"));
@@ -907,9 +936,9 @@ async fn click_command_tail_toggles_only_that_group_without_rerunning_it() {
         &[
             ("Ask novi anything", "go\r"),
             ("Done in", ""),
-            // The last group ends five rows above the editor in this 80x24 PTY.
-            ("Ask novi anything", "\x1b[<0;8;15M\x1b[<0;8;15m"),
-            ("▾ Collapse", "\x1b[<0;8;15M\x1b[<0;8;15m"),
+            // The control follows the exit status in both states.
+            ("Ask novi anything", "\x1b[<0;25;15M\x1b[<0;25;15m"),
+            ("▾ Collapse", "\x1b[<0;25;15M\x1b[<0;25;15m"),
             ("▸ Expand", "\x04"),
         ],
     );
@@ -943,6 +972,58 @@ async fn click_command_tail_toggles_only_that_group_without_rerunning_it() {
         fs::read_to_string(home.path().join("runs")).unwrap(),
         "once\n"
     );
+}
+
+#[tokio::test]
+async fn native_tools_show_targets_without_shell_prompts_and_replay_the_same() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    fs::write(dir.join("one.txt"), "first-body").unwrap();
+    fs::write(dir.join("two.txt"), "second-body").unwrap();
+    let read = serde_json::json!({"type":"function_call","name":"read","call_id":"native-1",
+        "arguments":serde_json::json!({"files":["one.txt","two.txt"]}).to_string()});
+    let write = serde_json::json!({"type":"function_call","name":"write","call_id":"native-2",
+        "arguments":serde_json::json!({"path":"saved.txt","content":"private-new-body"}).to_string()});
+    for resume in [false, true] {
+        let p = pty();
+        let (args, responses, trigger) = if resume {
+            (vec!["--yes", "-c"], vec![], "Ask novi anything")
+        } else {
+            (
+                vec!["--yes"],
+                vec![
+                    complete(vec![read.clone(), write.clone()]),
+                    complete(vec![text("done")]),
+                ],
+                "Done in",
+            )
+        };
+        let mut script = vec![(trigger, "\x0f"), ("second-body", "\x04")];
+        if !resume {
+            script.insert(0, ("Ask novi anything", "go\r"));
+        }
+        let reader = interact(p.master, &script);
+        let (out, _) = run_with(dir, &args, responses, |cmd| {
+            cmd.env("TERM", "xterm-256color")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        })
+        .await;
+        let log = reader.join().unwrap();
+        assert!(
+            out.status.success() && log.contains("Read 2 files, wrote 1 file"),
+            "{log}"
+        );
+        assert!(
+            log.contains("one.txt")
+                && log.contains("saved.txt")
+                && !log.contains("private-new-body")
+        );
+        assert!(
+            log.contains("› read ") && log.contains("› write ") && !log.contains("[exit 0,"),
+            "{log}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1340,7 +1421,7 @@ async fn local_image_snapshot_is_confirmed_once_and_survives_source_removal() {
     assert!(image.get("path").is_none());
     let journal = fs::read_to_string(old.join("history.jsonl")).unwrap();
     assert_eq!(journal.matches("Viewed 1 image · 1×2").count(), 1);
-    assert!(!req[0].to_string().contains("view_image"));
+    assert!(!req[0]["input"].to_string().contains("view_image"));
     let p = pty();
     let reader = interact(p.master, &[("Viewed 1 image", "\x04")]);
     let (out, _) = run_with(dir, &["--resume", "old"], vec![], |cmd| {
@@ -1538,6 +1619,120 @@ async fn vim_visual_and_double_escape_handle_multiline_drafts() {
 }
 
 #[tokio::test]
+async fn streamed_rows_stay_pinned_until_scrolling_to_the_bottom_or_pressing_end() {
+    use serde_json::json;
+    use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
+    let home = tempdir().unwrap();
+    let p = pty();
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_novi"))
+        .env_clear()
+        .env("TERM", "xterm")
+        .env("HOME", home.path())
+        .env(
+            "OPENAI_BASE_URL",
+            format!("http://{}/v1", server.local_addr().unwrap()),
+        )
+        .current_dir(home.path())
+        .stdin(p.slave.try_clone().unwrap())
+        .stderr(p.slave)
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let reader = std::thread::spawn(move || {
+        let mut terminal = fs::File::from(p.master);
+        let mut buf = [0; 4096];
+        let mut log = Vec::new();
+        for (marker, keys) in [
+            ("Ask novi anything", "go\r"),
+            ("line-39", "\x1b[<64;8;6M"),
+            ("3 newer lines", ""),
+            ("~120 tokens", "\x1b[F"),
+            ("line-59", "\x1b[<64;8;6M"),
+            ("3 newer lines", "\x1b[<65;8;6M"),
+            ("line-59", ""),
+            ("line-64", "\x1b[5~"),
+            ("16 newer lines", ""),
+            ("Ask novi anything", "\x1b[F"),
+            ("line-69", "\x04"),
+        ] {
+            let start = log.len();
+            while !log[start..]
+                .windows(marker.len())
+                .any(|s| s == marker.as_bytes())
+            {
+                let n = terminal.read(&mut buf).unwrap_or(0);
+                assert_ne!(n, 0, "missing {marker}");
+                log.extend_from_slice(&buf[..n]);
+            }
+            if keys.is_empty() {
+                tx.send(()).unwrap();
+            }
+            terminal.write_all(keys.as_bytes()).unwrap();
+        }
+        let _ = terminal.read_to_end(&mut log);
+        String::from_utf8(log).unwrap()
+    });
+    let stream = async {
+        let mut socket = server.accept().await.unwrap().0;
+        common::read_request(&mut socket, None).await;
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut full = String::new();
+        for range in [0..40, 40..60, 60..65, 65..70] {
+            if !full.is_empty() {
+                rx.recv().await.unwrap();
+            }
+            let chunk = range.map(|n| format!("line-{n:02}\n")).collect::<String>();
+            full.push_str(&chunk);
+            let delta = json!({"type":"response.output_text.delta", "delta":chunk});
+            socket
+                .write_all(format!("data: {delta}\n\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        let done = json!({"type":"response.completed", "response":complete(vec![text(&full)])});
+        socket
+            .write_all(format!("data: {done}\n\n").as_bytes())
+            .await
+            .unwrap();
+    };
+    let (out, _) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(child.wait_with_output(), stream)
+    })
+    .await
+    .unwrap();
+    assert!(out.unwrap().status.success());
+    let log = reader.join().unwrap();
+    // The renderer only writes changed rows. No repaint of row 1 while reading.
+    let pinned = log
+        .split_once("3 newer lines")
+        .unwrap()
+        .1
+        .split_once("~120 tokens")
+        .unwrap()
+        .0;
+    assert!(
+        pinned.contains("23 newer lines") && !pinned.contains("\x1b[1;1H"),
+        "{pinned:?}"
+    );
+    let committed = log
+        .split_once("16 newer lines")
+        .unwrap()
+        .1
+        .split_once("Ask novi anything")
+        .unwrap()
+        .0;
+    assert!(!committed.contains("\x1b[1;1H"), "{committed:?}");
+}
+
+#[tokio::test]
 async fn streaming_table_and_syntax_are_visible_before_completion() {
     use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
     let tmp = tempdir().unwrap();
@@ -1589,6 +1784,82 @@ async fn streaming_table_and_syntax_are_visible_before_completion() {
         .find(|row| row.contains("预览续行。"))
         .unwrap();
     assert!(row.contains(" │  "), "{row:?}");
+}
+
+#[tokio::test]
+async fn model_picker_keeps_terminal_reports_out_of_names_and_context_numbers_out_of_rows() {
+    use serde_json::json;
+    let home = tempdir().unwrap();
+    let p = pty();
+    let mut models: Vec<_> = (0..12)
+        .map(|n| json!({"id": format!("other-{n:02}"), "context_window":512000}))
+        .collect();
+    models.push(json!({"id":"test-model", "context_window":512000}));
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "/model\r"),
+            ("other-11", "other-0\x1b[>0;276;0c\x1b[I\x1b[<35;39;21M3\r"),
+            ("Ask novi anything", "\x04"),
+        ],
+    );
+    let (out, _) = run_with(home.path(), &[], vec![json!({"data":models})], |cmd| {
+        cmd.env("TERM", "xterm")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success());
+    assert!(!log.contains("0;276;0c") && log.contains("Model: other-03"));
+    assert!(!log.contains("512000 ctx") && log.contains("13 of 13"));
+    assert!(log.contains("filter: other-03") && log.contains("esc cancel"));
+}
+
+#[tokio::test]
+async fn model_picker_reopens_on_the_custom_name_and_cancel_keeps_it() {
+    use serde_json::json;
+    let home = tempdir().unwrap();
+    let p = pty();
+    rustix::termios::tcsetwinsize(
+        &p.slave,
+        rustix::termios::Winsize {
+            ws_col: 40,
+            ws_row: 8,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )
+    .unwrap();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "/model\r"),
+            ("esc cancel", "自定义/模型\r"),
+            ("Model: 自定义/模型", "\x1bp"),
+            ("esc cancel", "\x1b[A\x1b"),
+            ("Ask novi anything", "\x04"),
+        ],
+    );
+    let (out, _) = run_with(
+        home.path(),
+        &[],
+        vec![json!({"data":[{"id":"model-a"},{"id":"model-b"}]})],
+        |cmd| {
+            cmd.env("TERM", "xterm")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success() && log.contains("Use “自定义/模型”"));
+    assert!(log.contains("❯ 自定义/模型  current"));
+    let saved = fs::read(home.path().join(".novi/config.json")).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&saved).unwrap()["model"],
+        "自定义/模型"
+    );
 }
 
 #[tokio::test]

@@ -155,7 +155,7 @@ pub struct Usage {
 // Only an estimation cache. A changed request or hash implementation is a cache miss.
 fn fingerprint(model: &str, instructions: &str, items: &[Value]) -> u64 {
     let mut hash = DefaultHasher::new();
-    (model, instructions, crate::bash::spec(), items).hash(&mut hash);
+    (model, instructions, crate::agent::tools::specs(), items).hash(&mut hash);
     hash.finish()
 }
 
@@ -183,7 +183,7 @@ pub fn context_tokens(
         return u.tokens.saturating_add(estimate(&items[u.count..]));
     }
     estimate(items)
-        + chars(&crate::bash::spec()).div_ceil(4)
+        + chars(crate::agent::tools::specs()).div_ceil(4)
         + (instructions.chars().count() as u64).div_ceil(4)
 }
 

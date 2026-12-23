@@ -1,7 +1,8 @@
 //! Full-screen scrollback above a fixed prompt. Reflow on resize, and only
 //! replace changed rows on each frame. Never replay cursor controls from data.
+use super::ToolDisplay;
 use crate::style::{
-    Tone::{Dim, Rule, Shell},
+    Tone::{Code, Dim, Rule, Shell},
     Ui, clean, fit,
 };
 use crossterm::{
@@ -150,7 +151,10 @@ impl LogLine<'_> {
                     || self
                         .text
                         .strip_prefix(&ui.paint(Rule, " │  "))
-                        .is_some_and(|body| body.starts_with(&ui.paint(Shell, "$ "))) =>
+                        .is_some_and(|body| {
+                            body.starts_with(&ui.paint(Shell, "$ "))
+                                || body.starts_with(&ui.paint(Code, "› "))
+                        }) =>
             {
                 (ui, " │    ")
             }
@@ -205,7 +209,8 @@ pub(super) struct Screen {
     visible: usize,
     extra: Vec<String>,
     extra_joins: Vec<Option<usize>>,
-    last_first: usize,
+    // Top visual row of the viewport; offset is its distance from the live end.
+    first: usize,
 }
 impl Screen {
     pub fn open(ui: crate::style::Ui) -> io::Result<Self> {
@@ -246,7 +251,7 @@ impl Screen {
             visible: 0,
             extra: vec![],
             extra_joins: vec![],
-            last_first: 0,
+            first: 0,
         };
         screen.enter()?;
         Ok(screen)
@@ -335,12 +340,8 @@ impl Screen {
     fn push(&mut self, text: String, message: Option<Message>) {
         if self.width > 0 {
             let kind = LineKind::entry(self.ui, false, message.as_ref());
-            let before = self.rows.len();
             for line in kind.lines(&text) {
                 self.rows.extend(line.layout(self.width).0);
-            }
-            if self.offset > 0 {
-                self.offset += self.rows.len() - before;
             }
         }
         if let Some(message) = message {
@@ -372,6 +373,7 @@ impl Screen {
         let dropped = self.rows.len().saturating_sub(LIMIT);
         if dropped > 0 {
             self.rows.drain(..dropped);
+            self.first = self.first.saturating_sub(dropped);
             for g in &mut self.groups {
                 g.end_row = g.end_row.saturating_sub(dropped);
             }
@@ -482,23 +484,17 @@ impl Screen {
             .filter(|g| g.running)
             .map_or(self.expanded, |g| g.expanded)
     }
-    pub fn running(&self) -> bool {
-        self.groups.back().is_some_and(|g| g.running)
+    pub fn running_tool(&self) -> Option<&ToolDisplay> {
+        self.groups.back()?.running_tool()
     }
-    pub fn start_tool(&mut self, cmd: &str) {
-        self.tool(cmd, "", "", None);
+    pub fn start_tool(&mut self, display: &ToolDisplay) {
+        self.tool(display.clone(), "", None);
         if let Some(g) = self.groups.back_mut() {
             g.running = true;
             self.log[g.at] = g.render(self.ui, self.tool_width);
         }
     }
-    pub fn tool(
-        &mut self,
-        command: &str,
-        output: &str,
-        description: &str,
-        file: Option<std::path::PathBuf>,
-    ) {
+    pub fn tool(&mut self, display: ToolDisplay, output: &str, file: Option<std::path::PathBuf>) {
         self.live_tool.clear();
         if self
             .groups
@@ -515,7 +511,7 @@ impl Screen {
             self.groups.push_back(group);
         }
         if let Some(g) = self.groups.back_mut() {
-            g.push(command, output, description, file);
+            g.push(display, output, file);
             self.log[g.at] = g.render(self.ui, self.tool_width);
         }
         self.width = 0;
@@ -600,14 +596,13 @@ impl Screen {
             return None;
         }
         if self.selection.dragging() && m.kind == Kind::Drag(Left) {
-            if y == 0 && self.last_first > 0 {
+            if y == 0 && self.first > 0 {
                 self.scroll(1);
             } else if y >= height - 1 && self.offset > 0 {
                 self.scroll(-1);
             }
         }
-        let first = count.saturating_sub(height + self.offset);
-        let row = first + y.min(height - 1);
+        let row = self.first + y.min(height - 1);
         if row >= count && !self.selection.dragging() {
             return None;
         }
@@ -689,19 +684,24 @@ impl Screen {
             .enumerate()
             .filter_map(|(i, s)| clean(s).starts_with(" › ").then_some(i));
         let target = if older {
-            messages.rfind(|i| *i < self.last_first)
+            messages.rfind(|i| *i < self.first)
         } else {
-            messages.into_iter().find(|i| *i > self.last_first)
+            messages.into_iter().find(|i| *i > self.first)
         };
         if let Some(i) = target {
-            self.offset = self.rows.len().saturating_sub(i + self.visible);
+            self.scroll_to(i);
         } else if !older {
             self.offset = 0;
         }
         self.dirty = true;
     }
+    fn scroll_to(&mut self, row: usize) {
+        let bottom = self.first + self.offset;
+        self.first = row.min(bottom);
+        self.offset = bottom - self.first;
+    }
     pub fn scroll(&mut self, delta: i32) {
-        self.offset = self.offset.saturating_add_signed(delta as isize);
+        self.scroll_to(self.first.saturating_add_signed(-(delta as isize)));
         self.dirty = true;
     }
     pub fn scrolled(&self) -> bool {
@@ -772,9 +772,9 @@ impl Screen {
             if self.width != width {
                 self.selection = Default::default();
             }
-            if self.offset > 0 && self.width > 0 && !self.last.is_empty() {
+            if self.offset > 0 && self.width > 0 && self.width != width && !self.last.is_empty() {
                 let old = self.width;
-                let mut at = self.last_first;
+                let mut at = self.first;
                 for index in 0..self.log.len() {
                     let count = self
                         .entry(index)
@@ -797,19 +797,16 @@ impl Screen {
                 }
                 self.rows.clear();
                 let mut groups = self.groups.iter_mut().peekable();
-                let spacer = "\n".to_owned() + &self.ui.paint(Rule, " │");
+                let guide = self.ui.paint(Rule, " │");
+                let spacer = format!("\n{guide}");
                 for (i, entry) in self.log.iter_mut().enumerate() {
                     let mut group = groups.next_if(|g| g.at == i);
                     if let Some(g) = group.as_mut() {
                         if !g.expanded && self.tool_width != width {
                             *entry = g.render(self.ui, width);
                         }
-                        // Keep the control on its own row, including for silent commands.
                         if entry.ends_with(&spacer) {
                             entry.truncate(entry.len() - spacer.len());
-                        }
-                        if self.mouse && !g.running {
-                            *entry += &spacer;
                         }
                     }
                     let kind = LineKind::entry(self.ui, group.is_some(), self.messages.get(&i));
@@ -817,6 +814,17 @@ impl Screen {
                         self.rows.extend(line.layout(width).0);
                     }
                     if let Some(g) = group {
+                        // Reserve a row only if the last visual line can't fit even "  ▸".
+                        if self.mouse
+                            && !g.running
+                            && self
+                                .rows
+                                .back()
+                                .is_some_and(|row| clean(row).width() + 3 > width)
+                        {
+                            *entry += &spacer;
+                            self.rows.push_back(guide.clone());
+                        }
                         g.end_row = self.rows.len();
                     }
                 }
@@ -873,8 +881,12 @@ impl Screen {
                         .sum::<usize>()
                 };
                 let before = (0..index).map(count).sum::<usize>();
-                let at = before + within * count(index) / old_count;
-                self.offset = len.saturating_sub(at + available);
+                self.first = before + within * count(index) / old_count;
+            }
+            // Anchor the first visible row while reading. Preview rows can grow,
+            // become committed history, or disappear between two paints.
+            if self.scrolled() || self.selection.dragging() {
+                self.offset = len.saturating_sub(self.first + available);
             }
             let mut found = Vec::new();
             if let Some(query) = self.find.as_ref().filter(|q| !q.is_empty()) {
@@ -986,13 +998,13 @@ impl Screen {
                     };
                     if start + button.width() <= width {
                         lines[y] += "  ";
-                        lines[y] += &self.ui.paint(Dim, button);
+                        lines[y] += &self.ui.paint(Code, button);
                         self.buttons
                             .push((y, start..start + button.width(), group.at));
                     }
                 }
             }
-            self.last_first = first;
+            self.first = first;
             self.visible = available;
             self.extra = extra;
             self.extra_joins = extra_joins;
@@ -1117,9 +1129,13 @@ mod tests {
         ui.live = true;
         let mut group = super::super::tools::Group::default();
         group.push(
-            "echo abcdefghi",
+            ToolDisplay {
+                name: "bash",
+                command: "echo abcdefghi".into(),
+                description: "检查测试结果".into(),
+                count: 1,
+            },
             "中文abcdefghi\n[exit 1, 0s]",
-            "检查测试结果",
             None,
         );
         for expanded in [false, true] {

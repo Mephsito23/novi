@@ -144,7 +144,7 @@ pub(super) const HELP: &[(&str, &str)] = &[
     ("Ctrl+O", "Expand tool groups"),
     ("Ctrl+F", "Find in conversation"),
     ("Alt or Ctrl + ↑↓", "Jump between messages"),
-    ("PgUp / PgDn", "Scroll"),
+    ("PgUp / PgDn", "Scroll · End follows latest"),
     ("Esc", "Stop active turn"),
     ("Esc Esc", "Clear draft"),
     ("Ctrl+L", "Redraw"),

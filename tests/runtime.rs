@@ -80,7 +80,7 @@ async fn one_text_reply_ends_the_task_without_a_key_or_tool() {
     assert!(prompt.contains(transcript_path(dir.path()).to_str().unwrap()));
     assert!(prompt.contains("an input_image part"));
     assert!(!prompt.contains("{transcript_path}") && !prompt.contains("{image_part}"));
-    assert_eq!(req[0]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(req[0]["tools"].as_array().unwrap().len(), 9);
     assert_eq!(req[0]["tools"][0]["name"], "bash");
 }
 
@@ -264,7 +264,7 @@ async fn rejected_image_edit_rolls_back_without_replaying_the_command() {
 async fn unknown_tool_and_invalid_timeout_are_returned_by_call_id() {
     let dir = tempdir().unwrap();
     let mut unknown = call("unknown", "touch forbidden");
-    unknown["name"] = json!("view_image");
+    unknown["name"] = json!("unknown_tool");
     let mut invalid = call("invalid", "");
     invalid["arguments"] =
         json!(json!({"command":"touch forbidden","timeout_s":"soon"}).to_string());

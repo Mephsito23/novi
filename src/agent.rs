@@ -1,4 +1,5 @@
 pub(crate) mod progress;
+pub(crate) mod tools;
 use crate::{
     bash,
     cli::events,
@@ -99,6 +100,7 @@ pub struct Agent {
     max_turns: usize,
     start: Instant,
     seen: HashSet<String>,
+    versions: tools::Versions,
 }
 
 impl Agent {
@@ -162,6 +164,7 @@ impl Agent {
             max_turns,
             start: Instant::now(),
             seen,
+            versions: tools::Versions::new(),
         };
         crate::tui::session_status(&agent.session.info, &agent.model.config);
         agent.estimate_context(false, false)?;
@@ -233,7 +236,7 @@ impl Agent {
         if crate::tui::active() {
             crate::tui::line!("{}", crate::style::clean(&bash::for_model(out.clone())));
         } else if self.ui.live {
-            self.ui.result(&out);
+            self.ui.result(&out, None);
         } else {
             crate::tui::line!("{}", crate::style::clean(&bash::for_model(out.clone())));
         }
@@ -695,42 +698,20 @@ impl Agent {
                 self.session.checkpoint(&turn.items)?;
                 crate::tui::consume_steered(&steered);
             }
+            let mut images = Vec::new();
             for index in turn.calls {
                 let call = &turn.items[index];
                 events::tool_start(call, &self.model)?;
                 self.session.info.tool_calls = self.session.info.tool_calls.saturating_add(1);
                 crate::tui::session_status(&self.session.info, &self.model.config);
                 events::usage(&self.session.info);
-                let output = bash::invoke(
-                    call,
-                    &mut self.session,
-                    self.yes,
-                    self.terminal,
-                    self.ui,
-                    &self.model,
-                    &mut cache,
-                )
-                .await?;
+                let display = tools::ToolDisplay::new(call, self.model.config.key.as_deref());
+                let output = self.invoke(call, &display, &mut cache, &mut images).await?;
                 let output = self.model.redact(output);
                 if crate::tui::active() {
-                    let args = serde_json::from_str::<Value>(
-                        call["arguments"].as_str().unwrap_or_default(),
-                    )
-                    .unwrap_or_default();
-                    crate::tui::tool(
-                        &self.model.redact(
-                            args["command"]
-                                .as_str()
-                                .unwrap_or("[invalid tool]")
-                                .to_owned(),
-                        ),
-                        &output,
-                        &self
-                            .model
-                            .redact(args["description"].as_str().unwrap_or_default().to_owned()),
-                    );
+                    crate::tui::tool(display, &output);
                 } else {
-                    self.ui.result(&output);
+                    self.ui.result(&output, Some(&display));
                 }
                 let file = bash::archive(&self.session.transcript.dir, &output);
                 let output = bash::truncate_middle(
@@ -750,6 +731,8 @@ impl Agent {
                 turn.items.push(result);
                 self.session.checkpoint(&turn.items)?;
             }
+            // Keep all tool results adjacent, including for Chat and Anthropic.
+            turn.items.extend(images);
             if turn.incomplete {
                 turn.items.push(message(
                     "developer",

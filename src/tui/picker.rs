@@ -1,6 +1,8 @@
 //! A modal has its own input. Neither a draft nor a queued message can accept it.
 use super::*;
 
+const UNLISTED: &str = "a name the service did not list";
+
 #[derive(PartialEq, Eq)]
 enum Mode {
     List,
@@ -30,7 +32,7 @@ async fn open(
     let _guard = DIALOG.lock().await;
     let (tx, rx) = oneshot::channel();
     let selected = rows.iter().position(|r| r.0 == current);
-    if mode == Mode::Fixed
+    if matches!(mode, Mode::Fixed | Mode::Model)
         && let Some(i) = selected
     {
         let desc = &mut rows[i].1;
@@ -84,11 +86,14 @@ pub async fn fixed_pick(
 pub async fn ask(title: &str, prompt: &str, default: &str) -> Result<Option<String>> {
     open(title, prompt, vec![], default, Mode::Input).await
 }
-pub async fn model_picker(rows: Vec<(String, String)>, current: &str) -> Result<Option<String>> {
+pub async fn model_picker(names: Vec<String>, current: &str) -> Result<Option<String>> {
     open(
         "Model",
-        "Type to filter or use a name not listed · saves the default",
-        rows,
+        "Used for this session and new ones · type an unlisted name to use it",
+        names
+            .into_iter()
+            .map(|name| (name, String::new()))
+            .collect(),
         current,
         Mode::Model,
     )
@@ -132,7 +137,12 @@ impl Picker {
         }
     }
     fn matches(&self) -> Vec<(&str, &str)> {
-        let query = self.query.text.to_lowercase();
+        let query = if self.mode == Mode::Model {
+            self.query.text.trim()
+        } else {
+            &self.query.text
+        }
+        .to_lowercase();
         let mut rows: Vec<_> = self
             .rows
             .iter()
@@ -145,7 +155,7 @@ impl Picker {
             .collect();
         let name = self.query.text.trim();
         if self.mode == Mode::Model && !name.is_empty() && !self.rows.iter().any(|r| r.0 == name) {
-            rows.push((name, "use unlisted name"));
+            rows.push((name, UNLISTED));
         }
         rows
     }
@@ -243,7 +253,137 @@ impl Picker {
             .unwrap_or_default();
         None
     }
+    fn field(&self, prefix: &str, w: usize) -> (String, usize) {
+        let mask = |s: &str| {
+            if self.mode == Mode::Secret {
+                "•".repeat(s.graphemes(true).count())
+            } else {
+                s.to_owned()
+            }
+        };
+        let mut before = mask(&self.query.text[..self.query.pos]);
+        let room = w.saturating_sub(prefix.width() + 1);
+        if before.width() > room {
+            let mut width = 0;
+            let start = before
+                .grapheme_indices(true)
+                .rev()
+                .take_while(|(_, g)| {
+                    width += g.width();
+                    width <= room
+                })
+                .last()
+                .map_or(before.len(), |p| p.0);
+            before.drain(..start);
+        }
+        let x = prefix.width() + before.width();
+        let tail = mask(&self.query.text[self.query.pos..]);
+        (fit(&format!("{prefix}{before}{tail}"), w - 1), x)
+    }
+
+    fn model_lines(&self, ui: Ui, w: usize, h: usize) -> (Vec<String>, usize) {
+        let shown = self.matches();
+        let mut lines = Vec::new();
+        if h >= 3 {
+            lines.push(ui.paint(Bold, &fit(&format!(" {}", self.title), w)));
+        }
+        if h >= 7 {
+            let subtitle = if self.subtitle.width() < w {
+                &self.subtitle
+            } else {
+                "Type to filter or use an unlisted name"
+            };
+            lines.push(ui.paint(Dim, &fit(&format!(" {subtitle}"), w)));
+        }
+        let spacious = h >= 18;
+        if spacious {
+            lines.push(String::new());
+        }
+        let count = h
+            .saturating_sub(lines.len() + 2 + usize::from(spacious))
+            .clamp(1, 10)
+            .min(shown.len());
+        let from = self
+            .selected
+            .saturating_sub(count / 2)
+            .min(shown.len() - count);
+        let label = shown
+            .iter()
+            .map(|(name, _)| name.width())
+            .max()
+            .unwrap_or(0);
+        for (i, &(name, detail)) in shown.iter().enumerate().skip(from).take(count) {
+            let selected = i == self.selected;
+            let mut row = if selected { " ❯ " } else { "   " }.to_owned();
+            let name = single(name);
+            if detail == UNLISTED {
+                row += &fit(&format!("Use “{name}”"), w - 3);
+            } else {
+                let reserve = if !detail.is_empty() && w >= 20 {
+                    detail.width() + 2
+                } else {
+                    0
+                };
+                row += &fit(&name, w - 3 - reserve);
+            }
+            if !detail.is_empty() && row.width() + 2 + detail.width() <= w {
+                let col = (label + 5).min(w - detail.width()).max(row.width() + 2);
+                row += &" ".repeat(col - row.width());
+                row += detail;
+            }
+            if selected {
+                row += &" ".repeat(w - row.width());
+                row = ui.paint(User, &ui.paint(Accent, &row));
+            }
+            lines.push(row);
+        }
+        if shown.len() > count && lines.len() + 2 <= h {
+            lines.push(ui.paint(
+                Dim,
+                &fit(&format!("   {} of {}", self.selected + 1, shown.len()), w),
+            ));
+        }
+        if spacious {
+            lines.push(String::new());
+        }
+        let keys = if w >= 55 {
+            " ↑↓ move · enter select · esc cancel"
+        } else {
+            " ↑↓ enter · esc cancel"
+        };
+        if h <= 1 {
+            return (lines, 0);
+        }
+        let (hint, x) = if self.query.text.is_empty() {
+            let hint = format!("{keys} · type to filter");
+            (
+                if hint.width() <= w {
+                    hint
+                } else {
+                    fit(keys, w)
+                },
+                0,
+            )
+        } else {
+            let full = format!("{keys} · filter: ");
+            let prefix = if full.width() + self.query.text.width() < w {
+                &full
+            } else if w >= 32 {
+                " esc cancel · filter: "
+            } else {
+                " › "
+            };
+            self.field(prefix, w)
+        };
+        lines.push(ui.paint(Dim, &hint));
+        (lines, x)
+    }
     pub(super) fn draw(&self, ui: Ui, screen: &mut Screen, w: usize, h: usize) -> io::Result<()> {
+        if self.mode == Mode::Model {
+            let (lines, x) = self.model_lines(ui, w, h);
+            let y = lines.len().saturating_sub(1);
+            return screen.draw(lines, y, x, w, h, None);
+        }
         let mut shown = self.matches();
         if self.mode == Mode::History {
             for (s, _) in &mut shown {
@@ -256,33 +396,10 @@ impl Picker {
         }
         let (mut y, mut x) = (0, 0);
         if self.mode != Mode::Fixed {
-            let secret = self.mode == Mode::Secret;
-            let mask = |s: &str| {
-                if secret {
-                    "•".repeat(s.graphemes(true).count())
-                } else {
-                    s.to_owned()
-                }
-            };
-            let mut before = mask(&self.query.text[..self.query.pos]);
-            let room = w.saturating_sub(4);
-            if before.width() > room {
-                let mut width = 0;
-                let start = before
-                    .grapheme_indices(true)
-                    .rev()
-                    .take_while(|(_, g)| {
-                        width += g.width();
-                        width <= room
-                    })
-                    .last()
-                    .map_or(before.len(), |p| p.0);
-                before.drain(..start);
-            }
+            let (field, cursor) = self.field(" › ", w);
             y = lines.len();
-            x = 3 + before.width();
-            let tail = mask(&self.query.text[self.query.pos..]);
-            lines.push(fit(&format!(" › {before}{tail}"), w - 1));
+            x = cursor;
+            lines.push(field);
         }
         if !matches!(self.mode, Mode::Secret | Mode::Input) {
             let count = h

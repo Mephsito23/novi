@@ -1,13 +1,12 @@
 //! Keep older steps out of Markdown layout until Ctrl+O. Never replay tools.
 use super::*;
 use crate::session::{Session, content_text};
-use serde_json::Value;
 use std::collections::HashMap;
 
 pub(super) enum Step {
     User(String, Vec<String>),
     Reply(String),
-    Tool(String, String, String, Option<std::path::PathBuf>),
+    Tool(ToolDisplay, String, Option<std::path::PathBuf>),
     Summary(String),
     Receipt(String),
     Notice(String),
@@ -23,7 +22,7 @@ impl Step {
             }
             Self::Summary(s) => show_summary(screen, ui, &s),
             Self::Reply(s) => screen.reply(s),
-            Self::Tool(cmd, out, desc, file) => screen.tool(&cmd, &out, &desc, file),
+            Self::Tool(display, out, file) => screen.tool(display, &out, file),
             Self::Notice(note) => screen.append(&format!(" ◇ {}\n", single(&note))),
             Self::Receipt(note) => screen.append(&format!(
                 "{}\n ╰─ {}\n\n",
@@ -41,20 +40,13 @@ pub fn replay(session: &Session) -> Result<()> {
         let id = item["call_id"].as_str().unwrap_or_default();
         match item["type"].as_str() {
             Some("function_call") => {
-                let args =
-                    serde_json::from_str::<Value>(item["arguments"].as_str().unwrap_or_default())
-                        .unwrap_or_default();
-                commands.insert(id.to_owned(), args);
+                commands.insert(id.to_owned(), ToolDisplay::new(item, None));
             }
             Some("function_call_output") => {
-                if let Some(args) = commands.remove(id) {
+                if let Some(display) = commands.remove(id) {
                     steps.push(Step::Tool(
-                        args["command"]
-                            .as_str()
-                            .unwrap_or("[invalid tool request]")
-                            .into(),
+                        display,
                         item["output"].as_str().unwrap_or_default().into(),
-                        args["description"].as_str().unwrap_or_default().into(),
                         item["output_file"]
                             .as_str()
                             .filter(|name| {

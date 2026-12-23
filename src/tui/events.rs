@@ -64,7 +64,12 @@ impl Events {
                         "oversized terminal sequence",
                     ));
                 }
-                if p.starts_with(b"\x1b[?") || p.starts_with(b"\x1b]") {
+                // Consume the whole private CSI reply, including secondary device
+                // attributes (CSI > ... c), before its digits can become keystrokes.
+                if matches!(
+                    p.as_slice(),
+                    [27, b'[', b'?' | b'>' | b'=', ..] | [27, b']', ..]
+                ) {
                     let done = if p[1] == b']' {
                         b == 7 || p.ends_with(b"\x1b\\")
                     } else {

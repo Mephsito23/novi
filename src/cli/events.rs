@@ -158,10 +158,21 @@ pub fn tool_start(call: &Value, model: &Model) -> Result<()> {
         .unwrap_or_default();
     // Never forward malformed argument blobs or arbitrary extra fields.
     if let Some(obj) = args.as_object_mut() {
-        obj.retain(|k, v| match k.as_str() {
-            "command" | "description" => v.is_string(),
-            "timeout_s" => v.is_u64(),
-            _ => false,
+        let spec = crate::agent::tools::definition(&name);
+        obj.retain(|k, v| {
+            let Some(field) = spec.and_then(|tool| tool["parameters"]["properties"].get(k)) else {
+                return false;
+            };
+            // Never put the contents of edits or whole files in tool_start.
+            match field["type"].as_str() {
+                Some("string") => !matches!(k.as_str(), "content" | "old" | "new") && v.is_string(),
+                Some("integer") => v.is_u64(),
+                Some("boolean") => v.is_boolean(),
+                Some("array") if k == "files" => v
+                    .as_array()
+                    .is_some_and(|a| a.len() <= 16 && a.iter().all(Value::is_string)),
+                _ => false,
+            }
         });
         crate::trace::sanitize(&mut args, model.config.key.as_deref());
     } else {

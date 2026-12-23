@@ -1,0 +1,528 @@
+//! The model sees the same tools on every wire protocol. Only this loop authorizes calls.
+mod files;
+mod grammar;
+mod search;
+mod symbols;
+
+use super::Agent;
+use crate::{bash, model::cache::Cache};
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    env,
+    path::PathBuf,
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
+
+pub type Versions = std::collections::HashMap<PathBuf, [u8; 32]>;
+
+pub fn specs() -> &'static Value {
+    static TOOLS: LazyLock<Value> = LazyLock::new(|| {
+        let spec = |name: &str, description: &str, properties: Value, required: &[&str]| {
+            json!({
+                "type":"function", "name":name, "description":description, "strict":false,
+                "parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}
+            })
+        };
+        let string = json!({"type":"string"});
+        let language = json!({"type":"string","enum":["rust","javascript","typescript","tsx","python","go","java","c","cpp","csharp","lua","css","html","json","bash","swift","gdscript"]});
+        let limit = json!({"type":"integer","minimum":1,"maximum":1000});
+        let change = json!({"type":"object","properties":{"old":string,"new":string},"required":["old","new"],"additionalProperties":false});
+        json!([
+            bash::spec(),
+            spec(
+                "search",
+                "Search UTF-8 lines with ripgrep regex. Optional file or directory path, file glob, context lines and match limit (default 100).",
+                json!({
+                    "pattern":string,"path":string,"glob":string,"literal":{"type":"boolean"},"context":{"type":"integer","minimum":0,"maximum":50},"limit":limit,
+                    "mode":{"type":"string","enum":["content","files","count"]}
+                }),
+                &["pattern"]
+            ),
+            spec(
+                "glob",
+                "Find files by glob under path (default project root). Use **/*.rs or a basename. Respects .gitignore.",
+                json!({"pattern":string,"path":string,"limit":limit}),
+                &["pattern"]
+            ),
+            spec(
+                "ast_search",
+                "Match code with ast-grep, e.g. $X.unwrap() or console.log($$$ARGS). Specify language and optional file or directory. Escape uppercase GDScript node paths like \\$HUD.",
+                json!({
+                    "pattern":string,"language":language,"path":string,"glob":string,"limit":limit
+                }),
+                &["language", "pattern"]
+            ),
+            spec(
+                "symbols",
+                "Outline declarations in one file with nesting and inclusive line ranges for read. Language inferred from extension. Offset is a 1-based symbol index, default limit 200.",
+                json!({"path":string,"language":language,"offset":{"type":"integer","minimum":1},"limit":limit}),
+                &["path"]
+            ),
+            spec(
+                "read",
+                "Read numbered UTF-8 lines from path, or files (up to 16 paths). offset starts at 1, limit defaults to 200 lines per file.",
+                json!({
+                    "path":string,"files":{"type":"array","items":string,"minItems":1,"maxItems":16},"offset":{"type":"integer","minimum":1},"limit":limit
+                }),
+                &[]
+            ),
+            spec(
+                "edit",
+                "After read, replace unique exact text. Supply old and new, or ordered edits. All must succeed before saving.",
+                json!({
+                    "path":string,"old":string,"new":string,"edits":{"type":"array","items":change,"minItems":1,"maxItems":100}
+                }),
+                &["path"]
+            ),
+            spec(
+                "write",
+                "Create a UTF-8 file in an existing directory. To replace a file, read it first and set overwrite=true.",
+                json!({
+                    "path":string,"content":string,"overwrite":{"type":"boolean"}
+                }),
+                &["path", "content"]
+            ),
+            spec(
+                "view_image",
+                "Attach a project PNG, JPEG, GIF or WebP to the next model request.",
+                json!({"path":string}),
+                &["path"]
+            )
+        ])
+    });
+    &TOOLS
+}
+
+pub fn definition(name: &str) -> Option<&'static Value> {
+    specs().as_array()?.iter().find(|spec| spec["name"] == name)
+}
+
+// Carry the actual tool identity through live output and replay. In particular,
+// a shell command starting with `read` is not the native read tool.
+#[derive(Clone)]
+pub struct ToolDisplay {
+    pub name: &'static str,
+    pub command: String,
+    pub description: String,
+    pub count: usize,
+}
+
+impl ToolDisplay {
+    pub fn new(call: &Value, key: Option<&str>) -> Self {
+        let args: Value = serde_json::from_str(call["arguments"].as_str().unwrap_or_default())
+            .unwrap_or_default();
+        let name = definition(call["name"].as_str().unwrap_or_default())
+            .and_then(|spec| spec["name"].as_str())
+            .unwrap_or("unknown");
+        let mut command = String::new();
+        let mut description = String::new();
+        let mut count = 1;
+        if name == "bash" {
+            command = args["command"]
+                .as_str()
+                .unwrap_or("[invalid tool request]")
+                .to_owned();
+            description = args["description"].as_str().unwrap_or_default().to_owned();
+        } else {
+            // Never copy edit bodies or file contents into the preview.
+            command.push_str(name);
+            for field in ["language", "pattern", "path", "glob"] {
+                if let Some(value) = args[field].as_str() {
+                    command.push_str(&format!(" {value:?}"));
+                }
+            }
+            if name == "read"
+                && let Some(files) = args["files"].as_array()
+            {
+                count = files.len().max(1);
+                for path in files.iter().take(16).filter_map(Value::as_str) {
+                    command.push_str(&format!(" {path:?}"));
+                }
+            }
+        }
+        let redact = |s: &str| {
+            let safe = bash::redact_output(s);
+            match key {
+                Some(key) => safe.replace(key, "[redacted]"),
+                None => safe,
+            }
+        };
+        Self {
+            name,
+            command: crate::style::clean(&redact(&command)),
+            description: crate::style::single(&redact(&description)),
+            count,
+        }
+    }
+
+    pub fn activity(&self) -> &'static str {
+        match self.name {
+            "bash" => "Running Bash",
+            "read" if self.count > 1 => "Reading files",
+            "read" => "Reading file",
+            "search" => "Searching text",
+            "ast_search" => "Searching syntax trees",
+            "glob" => "Finding files",
+            "symbols" => "Outlining code",
+            "edit" => "Editing file",
+            "write" => "Writing file",
+            "view_image" => "Viewing image",
+            _ => "Unknown tool",
+        }
+    }
+
+    // The transcript retains the original result for model and JSON compatibility.
+    pub fn status<'a>(&self, line: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.name != "bash" {
+            for (prefix, label) in [("[exit 0, ", "Done"), ("[exit 1, ", "Failed")] {
+                if let Some(elapsed) = line.strip_prefix(prefix).and_then(|s| s.strip_suffix(']')) {
+                    return format!("{label} · {elapsed}").into();
+                }
+            }
+        }
+        line.into()
+    }
+
+    pub fn prompt(&self, ui: crate::style::Ui) -> String {
+        use crate::style::Tone;
+        if self.name == "bash" {
+            ui.paint(Tone::Shell, "$ ")
+        } else {
+            ui.paint(Tone::Code, "› ")
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum Request {
+    Bash {
+        command: String,
+        #[serde(rename = "description")]
+        _description: Option<String>,
+        timeout_s: Option<u64>,
+    },
+    Search {
+        pattern: String,
+        path: Option<String>,
+        glob: Option<String>,
+        #[serde(default)]
+        literal: bool,
+        #[serde(default)]
+        context: usize,
+        #[serde(default)]
+        mode: search::Mode,
+        limit: Option<usize>,
+    },
+    Glob {
+        pattern: String,
+        path: Option<String>,
+        limit: Option<usize>,
+    },
+    AstSearch {
+        pattern: String,
+        language: grammar::Grammar,
+        path: Option<String>,
+        glob: Option<String>,
+        limit: Option<usize>,
+    },
+    Symbols {
+        path: String,
+        language: Option<grammar::Grammar>,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    },
+    Read {
+        path: Option<String>,
+        files: Option<Vec<String>>,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    },
+    Edit {
+        path: String,
+        old: Option<String>,
+        new: Option<String>,
+        edits: Option<Vec<files::Edit>>,
+    },
+    Write {
+        path: String,
+        content: String,
+        #[serde(default)]
+        overwrite: bool,
+    },
+    ViewImage {
+        path: String,
+    },
+}
+
+#[derive(Default)]
+struct Output {
+    text: String,
+    image: Option<String>,
+    versions: Versions,
+    change: Option<files::Change>,
+}
+
+impl Request {
+    fn prepare(self, image_limit: usize, stopped: impl Fn() -> bool) -> Result<Output> {
+        let root = env::current_dir()?.canonicalize()?;
+        let text = match self {
+            Self::Symbols {
+                path,
+                language,
+                offset,
+                limit,
+            } => symbols::outline(
+                &root,
+                &path,
+                language,
+                offset.unwrap_or(1),
+                limit.unwrap_or(200),
+                stopped,
+            )?,
+            Self::Read {
+                path,
+                files,
+                offset,
+                limit,
+            } => {
+                return files::read(
+                    &root,
+                    path,
+                    files,
+                    offset.unwrap_or(1),
+                    limit.unwrap_or(200),
+                );
+            }
+            Self::ViewImage { path } => {
+                let target = files::target(&root, &path)?;
+                let url = crate::tui::project_image(&target, image_limit)?;
+                return Ok(Output {
+                    text: format!("{path} · {}", crate::attachments::describe(&url)),
+                    image: Some(url),
+                    ..Output::default()
+                });
+            }
+            Self::Edit {
+                path,
+                old,
+                new,
+                edits,
+            } => {
+                let edits = match (old, new, edits) {
+                    (Some(old), Some(new), None) => vec![files::Edit { old, new }],
+                    (None, None, Some(edits)) => edits,
+                    _ => anyhow::bail!("provide old and new or edits"),
+                };
+                return files::prepare(&root, &path, true, |original| {
+                    files::replace(original, edits)
+                });
+            }
+            Self::Write {
+                path,
+                content,
+                overwrite,
+            } => return files::prepare(&root, &path, overwrite, |_| Ok(content)),
+            Self::Glob {
+                pattern,
+                path,
+                limit,
+            } => search::run(
+                &root,
+                path,
+                Some(pattern),
+                limit,
+                search::Query::Paths,
+                stopped,
+            )?,
+            Self::Search {
+                pattern,
+                path,
+                glob,
+                literal,
+                context,
+                mode,
+                limit,
+            } => search::run(
+                &root,
+                path,
+                glob,
+                limit,
+                search::Query::text(pattern, literal, context, mode)?,
+                stopped,
+            )?,
+            Self::AstSearch {
+                pattern,
+                language,
+                path,
+                glob,
+                limit,
+            } => search::run(
+                &root,
+                path,
+                glob,
+                limit,
+                search::Query::ast(pattern, language)?,
+                stopped,
+            )?,
+            Self::Bash { .. } => anyhow::bail!("expected a native tool"),
+        };
+        Ok(Output {
+            text,
+            ..Output::default()
+        })
+    }
+}
+
+async fn native(request: Request, image_limit: usize, versions: &mut Versions) -> Result<Output> {
+    // Dropping the receiver stops long walks. Only this task can commit a staged change.
+    let (send, recv) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let result = request.prepare(image_limit, || send.is_closed());
+        let _ = send.send(result);
+    });
+    let result = tokio::time::timeout(Duration::from_secs(120), recv)
+        .await
+        .context("native tool timed out")?;
+    let mut output = result.context("native worker stopped")??;
+    if let Some(change) = output.change.take() {
+        change.commit(versions)?;
+    }
+    versions.extend(output.versions.drain());
+    Ok(output)
+}
+
+impl Agent {
+    pub(super) async fn invoke(
+        &mut self,
+        call: &Value,
+        display: &ToolDisplay,
+        cache: &mut Option<Cache>,
+        images: &mut Vec<Value>,
+    ) -> Result<String> {
+        let name = call["name"].as_str().unwrap_or_default();
+        if definition(name).is_none() {
+            return Ok("Unknown tool; nothing was run.".into());
+        }
+        let raw = call["arguments"].as_str().unwrap_or_default();
+        // Decode directly into the enum so duplicate fields are rejected. Only registered
+        // names can reach this point and positional arrays are never valid tool arguments.
+        let request = match serde_json::from_str::<Request>(&format!(r#"{{"{name}":{raw}}}"#)) {
+            Ok(request) if raw.trim_start().starts_with('{') => request,
+            _ => return Ok(format!("{name}: invalid arguments; nothing was run")),
+        };
+        let (command, timeout) = match &request {
+            Request::Bash {
+                command, timeout_s, ..
+            } => {
+                let timeout = timeout_s.unwrap_or(120);
+                if !(1..=86400).contains(&timeout)
+                    || command.trim().is_empty()
+                    || command.contains('\0')
+                {
+                    return Ok(
+                        "bash: expected a command and timeout_s in 1..86400; nothing was run"
+                            .into(),
+                    );
+                }
+                (command.clone(), timeout)
+            }
+            Request::ViewImage { .. } if images.len() >= 8 => {
+                return Ok("view_image: at most 8 images per step".into());
+            }
+            _ => (format!("{name} {raw}"), 120),
+        };
+        let model = &self.model;
+        let cfg = &model.config;
+        let cwd = env::current_dir()?;
+        let label = if name == "bash" { "Bash" } else { name };
+        if !crate::tui::active() && !crate::cli::events::active() {
+            if self.ui.live {
+                self.ui.command(display, timeout);
+            } else if !display.description.is_empty() {
+                eprintln!("bash: {:?}", display.description);
+            }
+        }
+        if !self.yes {
+            ensure!(
+                self.terminal,
+                "{label} requires terminal confirmation or --yes; nothing was run"
+            );
+            let allowed = if name == "bash" {
+                bash::confirm(&command, timeout, true).await?
+            } else {
+                bash::confirm_message(format!("cwd: {cwd:?} · {timeout}s\n{command:?}\nRun native tool and send output to the model? [y/N]")).await?
+            };
+            ensure!(allowed, "{label} denied; command not run");
+        }
+        // Existing blocking policies inspect the full approved operation, never the short preview.
+        let mut payload = if cfg.hooks.pre_bash.is_empty() && cfg.hooks.post_bash.is_empty() {
+            Value::Null
+        } else {
+            json!({"event":"pre_bash","session":self.session.info.id,"cwd":cwd,"command":command,"timeout_s":timeout,"tool":name})
+        };
+        for hook in &cfg.hooks.pre_bash {
+            if let Err(err) = hook.run(&payload).await {
+                let why = model.redact(crate::style::single(&err.to_string()));
+                return Ok(format!(
+                    "pre_bash rejected or failed; command not run · {why}"
+                ));
+            }
+        }
+        crate::tui::start_tool(display);
+        let started = Instant::now();
+        let (output, exit_code) = if let Request::Bash { .. } = request {
+            let dir = self.session.transcript.dir.clone();
+            let run = bash::run_command(&command, Some(&dir), timeout, cfg.key.as_deref());
+            self.ui
+                .activity(display.activity())
+                .wait(Cache::during(cache, model, &mut self.session, run))
+                .await
+                .unwrap_or_else(|e| {
+                    (
+                        format!("bash: {e}; check for partial effects before retrying"),
+                        None,
+                    )
+                })
+        } else {
+            let run = native(request, cfg.image_limit, &mut self.versions);
+            let result = self
+                .ui
+                .activity(display.activity())
+                .wait(Cache::during(cache, model, &mut self.session, run))
+                .await;
+            let (text, code) = match result {
+                Ok(result) => {
+                    if let Some(url) = result.image {
+                        images.push(json!({"type":"message","role":"user","source":"view_image","content":[
+                            {"type":"input_text","text":format!("[harness] view_image result for {}",call["call_id"])},
+                            {"type":"input_image","image_url":url}
+                        ]}));
+                    }
+                    (result.text, 0)
+                }
+                Err(err) => (format!("{name}: {err:#}"), 1),
+            };
+            let safe = bash::redact_output(&text);
+            (
+                format!(
+                    "{}\n[exit {code}, {:.1}s]",
+                    safe.trim_end(),
+                    started.elapsed().as_secs_f64()
+                ),
+                Some(code),
+            )
+        };
+        if !cfg.hooks.post_bash.is_empty() {
+            payload["event"] = json!("post_bash");
+            payload["status"] = json!(output.lines().last());
+            payload["exit_code"] = json!(exit_code);
+            payload["duration_s"] = json!(started.elapsed().as_secs_f64());
+            crate::extensions::notify(&cfg.hooks.post_bash, payload).await;
+        }
+        Ok(output)
+    }
+}

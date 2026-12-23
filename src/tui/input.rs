@@ -657,33 +657,6 @@ impl Index {
             .collect()
     }
 }
-fn safe_name(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    !matches!(
-        n.as_str(),
-        ".git"
-            | ".novi"
-            | ".ssh"
-            | ".aws"
-            | ".gnupg"
-            | ".netrc"
-            | ".npmrc"
-            | "target"
-            | "dist"
-            | "build"
-            | "node_modules"
-            | "vendor"
-            | "id_rsa"
-            | "id_ed25519"
-            | "credentials.json"
-            | ".."
-            | "."
-    ) && !n.starts_with(".env")
-        && !n.ends_with(".pem")
-        && !n.ends_with(".key")
-        && !n.contains('\\')
-        && !n.chars().any(char::is_control)
-}
 async fn git_index(root: &Path) -> Option<Vec<String>> {
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
@@ -739,7 +712,10 @@ async fn git_index(root: &Path) -> Option<Vec<String>> {
         .split_terminator('\0')
         .take(30000)
     {
-        if path.is_empty() || path.starts_with('/') || !path.split('/').all(safe_name) {
+        if path.is_empty()
+            || path.starts_with('/')
+            || !path.split('/').all(crate::project::safe_name)
+        {
             continue;
         }
         if !root
@@ -766,7 +742,9 @@ fn scan(root: &Path) -> Vec<String> {
         .git_global(false)
         .follow_links(false)
         .max_depth(Some(48))
-        .filter_entry(|e| e.depth() == 0 || safe_name(&e.file_name().to_string_lossy()))
+        .filter_entry(|e| {
+            e.depth() == 0 || crate::project::safe_name(&e.file_name().to_string_lossy())
+        })
         .build()
         .take(30000)
         .filter_map(|e| {

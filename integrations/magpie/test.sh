@@ -1,22 +1,29 @@
 #!/bin/sh
 # Run the installed Magpie CLI with a disposable home, catalog and settings.
 set -eu
-plugin=$(cd "$(dirname "$0")" && pwd)/novi.agent.js
+root=$(cd "$(dirname "$0")/../.." && pwd)
 home=$(mktemp -d)
 trap 'rm -rf "$home"' EXIT
+isolated() {
+  env -i HOME="$home" XDG_CONFIG_HOME="$home/.config" MAGPIE_NO_ACCOUNTS=1 MAGPIE_NO_KEYCHAIN=1 PATH="$PATH" "$@"
+}
 mp() {
-  env -i HOME="$home" XDG_CONFIG_HOME="$home/.config" MAGPIE_NO_ACCOUNTS=1 PATH="$PATH" magpie "$@"
+  isolated magpie "$@"
 }
-novi_bin=$(dirname "$plugin")/../../target/debug/novi
 novi() {
-  (cd "$home" && env -i HOME="$home" XDG_CONFIG_HOME="$home/.config" PATH="$PATH" "$novi_bin" "$@")
+  (cd "$home" && isolated "$root/target/debug/novi" "$@")
 }
+# Require an existing CLI: tests must never install a system package.
+mp --version
+(cd "$home" && isolated "$root/scripts/magpie-install.sh")
+[ -d "$home/.novi" ]
 mkdir -p "$home/.novi/skills/demo"
 printf '%s\n' --- 'name: demo' 'description: library test' --- 'demo body' > "$home/.novi/skills/demo/SKILL.md"
 config="$home/.novi/config.json"
 echo '{"model":"original","context_window":1234,"reasoning_effort":"high","mcp_servers":{"local":{"command":"keep"}}}' > "$config"
 cp "$config" "$home/before.json"
-mp plugin add "$plugin"
+isolated "$root/scripts/magpie-install.sh"
+cmp "$home/before.json" "$config"
 mp library skill take-over demo
 mp library skill agents demo none
 [ ! -e "$home/.novi/skills/demo" ]

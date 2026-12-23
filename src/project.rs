@@ -457,3 +457,38 @@ pub fn inline_names(text: &str) -> Vec<String> {
     });
     names
 }
+
+pub(crate) fn safe_name(name: &str) -> bool {
+    allowed_component(name)
+        && !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "target" | "dist" | "build" | "node_modules" | "vendor"
+        )
+}
+
+// Build outputs are omitted from discovery, but an explicit project path can name one.
+pub(crate) fn allowed_component(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    !matches!(
+        n.as_str(),
+        ".git"
+            | ".novi"
+            | ".ssh"
+            | ".aws"
+            | ".gnupg"
+            | ".netrc"
+            | ".npmrc"
+            | "id_dsa"
+            | "id_ecdsa"
+            | "id_rsa"
+            | "id_ed25519"
+            | "credentials.json"
+            | ".."
+            | "."
+    ) && !n.starts_with(".env")
+        && !n.ends_with(".pem")
+        && !n.ends_with(".key")
+        && !n.contains('\\')
+        && !(cfg!(windows) && (n.contains(':') || n.ends_with([' ', '.'])))
+        && !n.chars().any(char::is_control)
+}

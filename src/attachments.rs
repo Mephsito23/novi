@@ -1,5 +1,6 @@
 //! A journal references private image snapshots. An editable transcript never
 //! supplies a filesystem path to the exporter outside the session image folder.
+use crate::agent::tools::ToolDisplay;
 use crate::session::{Session, directory, read};
 use anyhow::{Context, Result, ensure};
 use base64::prelude::*;
@@ -254,25 +255,28 @@ fn tool_text(dir: &Path, item: &Value, status: &str) -> String {
 fn article(
     dir: &Path,
     item: &Value,
-    calls: &mut std::collections::HashMap<String, Value>,
+    calls: &mut std::collections::HashMap<String, ToolDisplay>,
 ) -> Option<String> {
     let id = item["call_id"].as_str().unwrap_or_default();
     let stamp = escape(item["recorded_at"].as_str().unwrap_or_default());
     let mut body = String::new();
     if item["type"] == "function_call" {
-        let args = serde_json::from_str::<Value>(item["arguments"].as_str().unwrap_or_default())
-            .unwrap_or_default();
-        calls.insert(id.to_string(), args);
+        calls.insert(id.to_string(), ToolDisplay::new(item, None));
         return None;
     } else if item["type"] == "function_call_output" {
-        let args = calls.remove(id).unwrap_or_default();
-        let cmd = escape(args["command"].as_str().unwrap_or("[unknown command]"));
-        let desc = escape(
-            args["description"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Bash"),
-        );
+        let display = calls.remove(id);
+        let (cmd, desc) = match &display {
+            Some(d) if d.name == "bash" => (
+                format!("$ {}", escape(&d.command)),
+                if d.description.is_empty() {
+                    "Bash".into()
+                } else {
+                    escape(&d.description)
+                },
+            ),
+            Some(d) => (escape(&d.command), escape(d.name)),
+            None => ("[unknown command]".into(), "Tool".into()),
+        };
         let text = item["output"].as_str().unwrap_or_default();
         let status = text
             .lines()
@@ -280,9 +284,9 @@ fn article(
             .filter(|s| s.starts_with('[') && s.ends_with(']'))
             .unwrap_or_default();
         let output = tool_text(dir, item, status);
-        let status = escape(status);
+        let status = escape(&display.map_or_else(|| status.into(), |d| d.status(status)));
         body += &format!(
-            "<details><summary>{desc} <small>{status}</small></summary><pre><code>$ {cmd}</code></pre><pre>{}</pre></details>",
+            "<details><summary>{desc} <small>{status}</small></summary><pre><code>{cmd}</code></pre><pre>{}</pre></details>",
             escape(&output)
         );
     } else if item["role"] == "assistant" {

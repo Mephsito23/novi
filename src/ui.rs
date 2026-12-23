@@ -325,7 +325,7 @@ impl Ui {
             .map(|p| std::path::Path::new("~").join(p))
             .unwrap_or(path);
         // Two columns of margin, twelve for the N and three before the text.
-        let beside = w >= 17 + "Bash · ask before running".width();
+        let beside = w >= 17 + "Tools · ask before running".width();
         let space = w.saturating_sub(if beside { 17 } else { 2 });
         let logo = self.logo();
         if !beside && w >= 14 && h >= 18 {
@@ -339,10 +339,10 @@ impl Ui {
         {
             folder = format!("…/{}", single(&name.to_string_lossy()));
         }
-        let bash = if yes {
-            self.paint(Warn, "Bash · auto-approved")
+        let tools = if yes {
+            self.paint(Warn, "Tools · auto-approved")
         } else {
-            self.paint(Dim, "Bash · ask before running")
+            self.paint(Dim, "Tools · ask before running")
         };
         // Use the spacer above the connection for the model and provider if needed.
         let connection = single(connection);
@@ -359,7 +359,7 @@ impl Ui {
             self.paint(Dim, &fit(&folder, space)),
             self.paint(Dim, &fit(model, space)),
             self.paint(Dim, &fit(details, space)),
-            bash,
+            tools,
         ];
         for (mark, text) in logo.iter().zip(lines) {
             if beside {
@@ -520,32 +520,26 @@ impl Ui {
         );
     }
 
-    pub fn command(self, command: &str, desc: Option<&str>, timeout: u64, confirm: bool) {
-        if let Some(s) = desc {
+    pub fn command(self, display: &crate::agent::tools::ToolDisplay, timeout: u64) {
+        if !display.description.is_empty() {
             crate::tui::line!(
                 "{}{}",
                 self.paint(Rule, " ├─ "),
-                self.paint(Dim, &fit(&single(s), size().0.saturating_sub(5)))
+                self.paint(Dim, &fit(&display.description, size().0.saturating_sub(5)))
             );
         }
-        let lead = self.paint(Shell, "$ ");
-        if confirm {
-            // Do not crop, interpret or hide any part of the command at the permission boundary.
-            crate::tui::line!("{}{}{:?}", self.paint(Rule, " │  "), lead, command);
-        } else {
-            crate::tui::line!(
-                "{}{}{}",
-                self.paint(Rule, " ├─ "),
-                lead,
-                fit(&single(command), size().0.saturating_sub(7))
-            );
-        }
+        crate::tui::line!(
+            "{}{}{}",
+            self.paint(Rule, " ├─ "),
+            display.prompt(self),
+            fit(&single(&display.command), size().0.saturating_sub(7))
+        );
         if timeout != 120 {
             crate::tui::line!("{}", self.paint(Dim, &format!(" │    timeout {timeout}s")));
         }
     }
 
-    pub fn result(self, output: &str) {
+    pub fn result(self, output: &str, display: Option<&crate::agent::tools::ToolDisplay>) {
         if !self.live {
             return;
         }
@@ -578,7 +572,7 @@ impl Ui {
             );
         }
         let tone = if ok { Success } else { Error };
-        let status = single(tail);
+        let status = single(&display.map_or_else(|| tail.into(), |d| d.status(tail)));
         crate::tui::line!(
             "{}{}",
             self.paint(Rule, " │  ╰ "),

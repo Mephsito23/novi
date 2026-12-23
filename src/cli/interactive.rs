@@ -250,25 +250,22 @@ impl Console {
     }
     pub(super) async fn choose_model(&mut self, arg: &str) -> Result<()> {
         let mut cfg = self.current_config()?;
-        let mut known = crate::model::catalog::available(&cfg).unwrap_or_default();
-        if let Some(service) = cfg.service.as_ref().filter(|c| !c.models.is_empty()) {
-            known = service
-                .models
-                .iter()
-                .map(|name| {
-                    (
-                        name.clone(),
-                        crate::model::catalog::lookup(&cfg.catalog_scope, &cfg.endpoint, name),
-                    )
-                })
-                .collect();
-        }
+        let mut known = match &cfg.service {
+            Some(service) if !service.models.is_empty() => service.models.clone(),
+            _ => crate::model::catalog::available(&cfg)
+                .unwrap_or_default()
+                .into_keys()
+                .collect(),
+        };
         if !arg.is_empty() && arg != cfg.model && cfg.prefetch && tui::active() && known.is_empty()
         {
             let mut unavailable = false;
             tui::work(true, async {
                 tui::phase("Checking model name");
-                unavailable = crate::model::catalog(&cfg).await.is_err();
+                match crate::model::catalog(&cfg).await {
+                    Ok(models) => known = models,
+                    Err(_) => unavailable = true,
+                }
                 Ok(())
             })
             .await?;
@@ -281,49 +278,39 @@ impl Console {
             {
                 return Ok(());
             }
-            known = crate::model::catalog::available(&cfg).unwrap_or_default();
         }
         let model = if arg.is_empty() {
             if known.is_empty() {
                 tui::work(true, async {
                     tui::phase("Loading models");
-                    crate::model::catalog(&cfg).await?;
+                    known = crate::model::catalog(&cfg).await?;
                     Ok(())
                 })
                 .await?;
-                known = crate::model::catalog::cached(&cfg).context("model list unavailable")?;
             }
             if !tui::active() {
-                for name in known.keys() {
+                for name in known {
                     tui::line!("  {name}");
                 }
                 return Ok(());
             }
-            let rows = known
-                .into_iter()
-                .map(|(name, meta)| {
-                    let mut desc = if name == cfg.model {
-                        "current".to_string()
-                    } else {
-                        String::new()
-                    };
-                    if let Some(window) = meta.window {
-                        desc += &format!(" {window} ctx");
-                    }
-                    (name, desc)
-                })
-                .collect();
-            let Some(name) = tui::model_picker(rows, &cfg.model).await? else {
+            // Keep a custom choice selected when the picker is reopened.
+            if self.model.is_some() && !known.contains(&cfg.model) {
+                known.push(cfg.model.clone());
+            }
+            let Some(name) = tui::model_picker(known, &cfg.model).await? else {
                 return Ok(());
             };
             name
-        } else if tui::active() && !known.is_empty() && !known.contains_key(arg) && arg != cfg.model
+        } else if tui::active()
+            && !known.is_empty()
+            && !known.iter().any(|name| name == arg)
+            && arg != cfg.model
         {
-            let mut names: Vec<_> = known.into_keys().collect();
-            names.sort_by_cached_key(|n| tui::distance(arg, n));
+            known.sort_by_cached_key(|n| tui::distance(arg, n));
             let mut rows = vec![(cfg.model.clone(), "keep current".to_string())];
             rows.extend(
-                names
+                known
                     .into_iter()
                     .filter(|n| *n != cfg.model)
                     .take(3)

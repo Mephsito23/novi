@@ -4,12 +4,15 @@
 
 ## 安装
 
-在 novi 项目根目录运行以下命令。若还没有 `~/.novi`，先执行 `mkdir -p ~/.novi`，以便 Magpie 检测到开发中的 novi。
+在 novi 项目根目录运行：
 
 ```sh
-magpie plugin add "$PWD/integrations/magpie/novi.agent.js"
-magpie agents | grep novi
+./scripts/magpie-install.sh
 ```
+
+脚本优先使用已安装的 Magpie，在 macOS 上也会查找应用内的 CLI。若尚未安装，macOS 会通过 `brew install --cask magpie` 安装；没有 Homebrew 或使用 Linux 时，请先[安装 Magpie](https://usemagpie.ai/)。脚本会创建缺失的 `~/.novi`、注册本地插件并显示 Agent 状态，不会切换模型。
+
+如果终端找不到 `magpie`，可在当前终端执行 `export PATH="$PATH:$HOME/.local/bin:/Applications/magpie.app/Contents/MacOS:$HOME/Applications/magpie.app/Contents/MacOS"`，再运行下文的命令。
 
 Magpie 按绝对路径加载本地插件，请保留该文件。移动仓库前先断开连接并移除旧插件，移动后按新路径安装。
 
@@ -61,4 +64,4 @@ magpie plugin rm "$PWD/integrations/magpie/novi.agent.js"
 
 ## 隔离测试
 
-从仓库根目录执行 `cargo build && ./integrations/magpie/test.sh`。需要 Magpie CLI 和 Python 3。脚本使用临时用户目录和手动指定的测试模型，检查技能接管与分发、MCP 直连与路由、模型切换、推理强度、未知窗口和断开恢复。示例供应商地址指向本机未监听的端口，自动获取模型列表可能显示连接失败；测试使用显式提供的模型名，无需真实账户。
+从仓库根目录执行 `cargo build && ./integrations/magpie/test.sh`。需要 Magpie CLI 和 Python 3。脚本使用临时用户目录和手动指定的测试模型，检查首次安装、重复安装时保留配置、技能接管与分发、MCP 直连与路由、模型切换、推理强度、未知窗口和断开恢复。示例供应商地址指向本机未监听的端口，自动获取模型列表可能显示连接失败；测试使用显式提供的模型名，无需真实账户。

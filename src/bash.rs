@@ -1,10 +1,9 @@
-use anyhow::{Result, bail, ensure};
+use anyhow::Result;
 #[cfg(unix)]
 use nix::{
     sys::signal::{Signal, killpg},
     unistd::Pid,
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     env,
@@ -30,117 +29,6 @@ pub fn spec() -> Value {
     })
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Bash {
-    command: String,
-    description: Option<String>,
-    timeout_s: Option<u64>,
-}
-
-pub async fn invoke(
-    call: &Value,
-    session: &mut crate::session::Session,
-    yes: bool,
-    terminal: bool,
-    ui: crate::style::Ui,
-    model: &crate::model::Model,
-    cache: &mut Option<crate::model::cache::Cache>,
-) -> Result<String> {
-    let cfg = &model.config;
-    if call["name"] != "bash" {
-        return Ok("Unknown tool. Only bash is available; nothing was run.".into());
-    }
-    let args = call["arguments"].as_str().unwrap_or("");
-    let Ok(args) = serde_json::from_str::<Bash>(args) else {
-        return Ok("bash: invalid arguments; nothing was run".into());
-    };
-    let timeout = args.timeout_s.unwrap_or(120);
-    if !(1..=86400).contains(&timeout)
-        || args.command.trim().is_empty()
-        || args.command.contains('\0')
-    {
-        return Ok("bash: expected a command and timeout_s in 1..86400; nothing was run".into());
-    }
-    if crate::tui::active() {
-        let mut command = redact_output(&args.command);
-        if let Some(key) = &cfg.key {
-            command = command.replace(key, "[redacted]");
-        }
-        crate::tui::action(&command);
-    } else if !crate::cli::events::active() {
-        if ui.live {
-            ui.command(&args.command, args.description.as_deref(), timeout, !yes);
-        } else if let Some(description) = args.description {
-            eprintln!("bash: {description:?}");
-        }
-    }
-    if !yes {
-        ensure!(
-            terminal,
-            "Bash requires terminal confirmation or --yes; nothing was run"
-        );
-        let allowed = if crate::tui::active() {
-            confirm(&args.command, timeout, true).await?
-        } else {
-            if ui.live {
-                eprintln!(" │  cwd: {:?}", env::current_dir()?);
-                eprint!(
-                    "{} ",
-                    ui.paint(
-                        crate::style::Tone::Warn,
-                        " ├─ Run without sandbox and send output to the model? [y/N]"
-                    )
-                );
-            } else {
-                eprint!(
-                    "cwd: {:?}\ncommand: {:?}\nRun without sandbox and send output to the model? [y/N] ",
-                    env::current_dir()?,
-                    args.command
-                );
-            }
-            matches!(crate::read_input(false).await?.trim(), "y" | "Y" | "yes")
-        };
-        if !allowed {
-            bail!("Bash denied; command not run");
-        }
-    }
-    let cwd = env::current_dir()?;
-    // A local policy hook must inspect the exact command it is asked to allow.
-    let hook_command = &args.command;
-    let payload = json!({"event":"pre_bash","session":session.info.id,"cwd":cwd,"command":hook_command,"timeout_s":timeout});
-    for hook in &cfg.hooks.pre_bash {
-        if let Err(err) = hook.run(&payload).await {
-            let why = model.redact(crate::style::single(&err.to_string()));
-            return Ok(format!(
-                "pre_bash rejected or failed; command not run · {why}"
-            ));
-        }
-    }
-    crate::tui::start_tool();
-    let dir = session.transcript.dir.clone();
-    let started = Instant::now();
-    let command = run_command(&args.command, Some(&dir), timeout, cfg.key.as_deref());
-    let (output, exit_code) = ui
-        .activity("Running Bash")
-        .wait(crate::model::cache::Cache::during(
-            cache, model, session, command,
-        ))
-        .await
-        .unwrap_or_else(|e| {
-            (
-                format!("bash: {e}; check for partial effects before retrying"),
-                None,
-            )
-        });
-    crate::extensions::notify(
-        &cfg.hooks.post_bash,
-        json!({"event":"post_bash","session":session.info.id,"cwd":cwd,"command":hook_command,"status":output.lines().last(),"exit_code":exit_code,"duration_s":started.elapsed().as_secs_f64()}),
-    )
-    .await;
-    Ok(output)
-}
-
 // Ctrl-C drops the task future; kill the whole group, not just the shell.
 pub struct ProcessGroup(
     pub tokio::process::Child,
@@ -154,7 +42,16 @@ impl ProcessGroup {
         cmd.kill_on_drop(true);
         #[cfg(unix)]
         {
-            Ok(Self(cmd.process_group(0).spawn()?))
+            // A process group alone lets interactive shells claim Novi's controlling tty.
+            // setsid also creates the process group used by Drop.
+            // SAFETY: the child only calls async-signal-safe setsid and converts errno.
+            unsafe {
+                cmd.pre_exec(|| {
+                    nix::unistd::setsid()?;
+                    Ok(())
+                });
+            }
+            Ok(Self(cmd.spawn()?))
         }
         #[cfg(windows)]
         {
@@ -199,6 +96,10 @@ pub async fn confirm(command: &str, timeout: u64, share: bool) -> Result<bool> {
             " privately"
         }
     );
+    confirm_message(msg).await
+}
+
+pub(crate) async fn confirm_message(msg: String) -> Result<bool> {
     if crate::tui::active() {
         let (w, h) = crate::style::size();
         if unicode_width::UnicodeWidthStr::width(msg.as_str()) / w.max(1) + 8 >= h {
@@ -226,7 +127,7 @@ pub async fn execute(
 ) -> Result<String> {
     Ok(run_command(command, dir, seconds, key).await?.0)
 }
-async fn run_command(
+pub(crate) async fn run_command(
     command: &str,
     dir: Option<&Path>,
     seconds: u64,
@@ -470,7 +371,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn cancelling_during_fork_stops_the_process_group() {
+    async fn detached_command_still_stops_its_process_group_on_cancel() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("pid");
         let mut command = Command::new("/bin/bash");
@@ -478,16 +379,15 @@ mod tests {
             .env_clear()
             .env("HOME", dir.path())
             .current_dir(dir.path())
-            .args(["-c", "echo $$ > pid; /bin/sleep 10; exit 0"])
-            .process_group(0)
-            .kill_on_drop(true);
-        let group = ProcessGroup(command.spawn().unwrap());
+            .args(["-c", "echo $$ > pid; /bin/sleep 10; exit 0"]);
+        let group = ProcessGroup::spawn(&mut command).unwrap();
         let pid = Pid::from_raw(group.0.id().unwrap() as i32);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !pid_file.exists() {
             assert!(Instant::now() < deadline);
             tokio::task::yield_now().await;
         }
+        assert_eq!(nix::unistd::getsid(Some(pid)).unwrap(), pid);
         drop(group);
         assert_eq!(killpg(pid, None), Err(nix::errno::Errno::ESRCH));
     }

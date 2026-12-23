@@ -24,10 +24,10 @@ use std::{
     after_help = "Config: ~/.novi/config.json\nEnvironment: OPENAI_API_KEY, OPENAI_BASE_URL, NOVI_MODEL, NOVI_MAX_TURNS\nType /help in a conversation for local commands."
 )]
 struct Cli {
-    /// Allow unsandboxed Bash even without a terminal (automatic in a terminal)
+    /// Allow native tools and unsandboxed Bash even without a terminal (automatic in a terminal)
     #[arg(long)]
     yes: bool,
-    /// Ask before each Bash command instead of automatically running it in a terminal
+    /// Ask before each tool call, including Bash
     #[arg(long, conflicts_with = "yes")]
     ask: bool,
     /// Run one non-interactive task (use -p - to read stdin)

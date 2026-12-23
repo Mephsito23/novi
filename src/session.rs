@@ -702,7 +702,21 @@ impl Session {
     fn append_record(&mut self, mut items: Vec<Value>, entry: Option<Value>) -> Result<()> {
         let mut journal = self.journal()?;
         for item in &mut items {
-            record(&mut journal, entry.as_ref().unwrap_or(item))?;
+            if item["source"] == "view_image" {
+                // Use the attachment store for exports, without recording a synthetic user prompt.
+                let url = item["content"][1]["image_url"]
+                    .as_str()
+                    .context("missing tool image")?;
+                let name = crate::attachments::snapshot(&self.transcript.dir, url)?;
+                let label = crate::attachments::describe(url);
+                record(
+                    &mut journal,
+                    &json!({"type":"view_image","note":format!("Viewed image · {label}"),
+                    "content":[{"type":"input_image","snapshot":name,"label":label}]}),
+                )?;
+            } else {
+                record(&mut journal, entry.as_ref().unwrap_or(item))?;
+            }
             if item["role"] == "user"
                 && let Some(obj) = item.as_object_mut()
             {
@@ -858,11 +872,15 @@ pub(crate) fn render(out: &mut String, item: &Value) {
         };
         out.push_str(&format!("## {role}\n\n{}\n\n", text(item).trim()));
     } else if item["type"] == "function_call" {
-        let args = serde_json::from_str::<Value>(item["arguments"].as_str().unwrap_or_default())
-            .unwrap_or_default();
+        let display = crate::agent::tools::ToolDisplay::new(item, None);
         out.push_str(&format!(
-            "````bash\n{}\n````\n\n",
-            args["command"].as_str().unwrap_or("[invalid tool request]")
+            "````{}\n{}\n````\n\n",
+            if item["name"] == "bash" {
+                "bash"
+            } else {
+                "text"
+            },
+            display.command
         ));
     } else if let Some(output) = item["output"].as_str() {
         out.push_str(&format!("````text\n{output}\n````\n\n"));

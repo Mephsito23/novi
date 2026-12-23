@@ -212,7 +212,7 @@ pub fn request(body: &Value, provider: Provider) -> Result<Value> {
             }] = body["max_output_tokens"].clone();
         }
     }
-    if let Some(t) = body["tools"].get(0) {
+    if let Some(tools) = body["tools"].as_array().filter(|ts| !ts.is_empty()) {
         if body["parallel_tool_calls"] == false {
             if anth {
                 req["tool_choice"] = json!({"type":"auto","disable_parallel_tool_use":true});
@@ -220,11 +220,11 @@ pub fn request(body: &Value, provider: Provider) -> Result<Value> {
                 req["parallel_tool_calls"] = false.into();
             }
         }
-        req["tools"] = if anth {
-            json!([{"name":t["name"],"description":t["description"],"input_schema":t["parameters"]}])
+        req["tools"] = tools.iter().map(|t| if anth {
+            json!({"name":t["name"],"description":t["description"],"input_schema":t["parameters"]})
         } else {
-            json!([{"type":"function","function":{"name":t["name"],"description":t["description"],"parameters":t["parameters"]}}])
-        };
+            json!({"type":"function","function":{"name":t["name"],"description":t["description"],"parameters":t["parameters"]}})
+        }).collect();
     }
     Ok(req)
 }
@@ -756,6 +756,24 @@ mod effort_tests {
             json!({"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"a"}]}]});
         continue_tools(&mut a, "api.anthropic.com", &ongoing);
         assert_eq!(a["messages"][0]["content"][0]["signature"], "sig");
+    }
+    #[test]
+    fn all_tool_schemas_reach_chat_and_anthropic() {
+        let tools = crate::agent::tools::specs();
+        let body = json!({"input":[],"tools":tools});
+        for provider in [Provider::Chat, Provider::Anthropic] {
+            let req = request(&body, provider).unwrap();
+            for (i, tool) in tools.as_array().unwrap().iter().enumerate() {
+                let wire = &req["tools"][i];
+                if provider == Provider::Chat {
+                    assert_eq!(wire["function"]["name"], tool["name"]);
+                    assert_eq!(wire["function"]["parameters"], tool["parameters"]);
+                } else {
+                    assert_eq!(wire["name"], tool["name"]);
+                    assert_eq!(wire["input_schema"], tool["parameters"]);
+                }
+            }
+        }
     }
     #[test]
     fn claude_request_defaults_and_tool_policy() {

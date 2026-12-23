@@ -17,6 +17,7 @@ mod select;
 mod summary;
 use summary::show_summary;
 mod tools;
+use crate::agent::tools::ToolDisplay;
 use crate::style::{Tone::*, Ui, clean, fit, single, size};
 use crate::ui::Footer;
 use anyhow::{Context, Result, ensure};
@@ -236,9 +237,6 @@ pub fn phase(label: &'static str) -> bool {
             v.partial.clear();
             v.summaries.clear();
         }
-        if label != "Running Bash" {
-            v.action.clear();
-        }
         v.phase = label;
         v.phase_time = Instant::now();
     })
@@ -367,8 +365,8 @@ pub fn end_preview(keep: bool) {
 pub fn reply(text: &str) {
     with(|v| v.screen.reply(text.to_owned()));
 }
-pub fn tool(command: &str, output: &str, description: &str) {
-    with(|v| v.screen.tool(command, output, description, None));
+pub fn tool(display: ToolDisplay, output: &str) {
+    with(|v| v.screen.tool(display, output, None));
 }
 pub fn login_url(url: String, hint: &str) {
     with(|v| {
@@ -379,11 +377,8 @@ pub fn login_url(url: String, hint: &str) {
 pub fn login_hint(hint: String) {
     with(|v| v.login_hint = Some(hint));
 }
-pub fn action(text: &str) {
-    with(|v| v.action = clean(text));
-}
-pub fn start_tool() {
-    with(|v| v.screen.start_tool(&v.action));
+pub fn start_tool(display: &ToolDisplay) {
+    with(|v| v.screen.start_tool(display));
 }
 pub fn live_tool(text: &str, replace_last: bool, clear: bool) {
     if busy::preview(text, replace_last, clear) {
@@ -440,7 +435,7 @@ pub fn context_change(before: u64, after: u64, window: u64, by_model: bool, imag
     with(|v| {
         let note = meter::edit_note(before, after, images);
         let result = meter::result(v.ui, by_model, &note);
-        if (a - b).abs() > 0.005 && v.slam.is_none() {
+        if (a - b).abs() > 0.005 && v.slam.is_none() && !v.screen.scrolled() {
             v.screen.hold(true);
             v.slam = Some(meter::Slam::new(a, b, by_model, note));
         }
@@ -793,12 +788,11 @@ pub async fn work(local: bool, f: impl Future<Output = Result<()>>) -> Result<()
         _ = rx => {
             with(|v| {
                 v.stopped = std::mem::take(&mut v.partial);
-                let running=v.screen.running();
                 v.phase="Stopping";
                 // Show the transition before dropping the future kills its process group.
                 let _=v.draw();
-                if running {
-                    v.screen.tool(&v.action,"[stopped; result unknown · check for partial changes]","",None);
+                if let Some(display)=v.screen.running_tool().cloned() {
+                    v.screen.tool(display,"[stopped; result unknown · check for partial changes]",None);
                 }
             });
             Err(anyhow::anyhow!("Interrupted · check any changes before retrying"))
@@ -818,7 +812,6 @@ pub async fn work(local: bool, f: impl Future<Output = Result<()>>) -> Result<()
     with(|v| {
         refresh_footer();
         v.phase = "idle";
-        v.action.clear();
         v.screen.live_tool.clear();
         v.screen.dirty = true;
         v.steering = 0;
@@ -1054,7 +1047,6 @@ struct View {
     summaries: Vec<String>,
     partial: String,
     stopped: String,
-    action: String,
     login_hint: Option<String>,
     login_url: Option<String>,
     phase: &'static str,
@@ -1119,7 +1111,6 @@ impl View {
             summaries: vec![],
             partial: String::new(),
             stopped: String::new(),
-            action: String::new(),
             login_hint: None,
             login_url: None,
             phase: "",
@@ -1554,9 +1545,9 @@ impl View {
             Key::Char('o') if ctrl && self.question.is_none() => {
                 self.screen.toggle_output();
                 self.flash(if self.screen.expanded {
-                    "Showing every step and command · Ctrl+O to fold"
+                    "Showing every step and tool call · Ctrl+O to fold"
                 } else {
-                    "Commands folded · Ctrl+O to expand"
+                    "Tool calls folded · Ctrl+O to expand"
                 });
                 return;
             }
@@ -2077,6 +2068,7 @@ impl View {
                         * (self.started.elapsed().as_secs_f64() * std::f64::consts::TAU / 2.6)
                             .sin(),
             );
+            let tool = self.screen.running_tool();
             let wait;
             let label = if matches!(self.phase, "Thinking" | "Retrying") && !self.title.is_empty() {
                 &self.title
@@ -2114,7 +2106,8 @@ impl View {
                 if matches!(
                     self.phase,
                     "Thinking" | "Writing" | "Running Bash" | "Stopping"
-                ) {
+                ) || tool.is_some()
+                {
                     shimmer(ui, &doing, self.phase_time.elapsed())
                 } else {
                     ui.paint(Dim, &doing)
@@ -2127,18 +2120,26 @@ impl View {
                     &fit(&tail, width.saturating_sub(3 + clean(&light).width()))
                 )
             ));
-            if self.phase == "Running Bash" && height > 8 && !self.screen.live_expanded() {
-                let clock = format!(" · {}", crate::ui::duration(self.phase_time.elapsed()));
-                let label =
-                    tools::command_preview(&self.action, width.saturating_sub(6 + clock.width()));
-                if !label.is_empty() {
-                    lines.push(format!(
-                        "{}{}{}{}",
-                        ui.paint(Rule, " │  "),
-                        ui.paint(Shell, "$ "),
-                        label,
-                        ui.paint(Dim, &clock)
-                    ));
+            if (tool.is_some() || self.phase == "Running Bash")
+                && self.phase != "Stopping"
+                && height > 8
+                && !self.screen.live_expanded()
+            {
+                if let Some(display) = tool {
+                    let clock = format!(" · {}", crate::ui::duration(self.phase_time.elapsed()));
+                    let label = tools::command_preview(
+                        &display.command,
+                        width.saturating_sub(6 + clock.width()),
+                    );
+                    if !label.is_empty() {
+                        lines.push(format!(
+                            "{}{}{}{}",
+                            ui.paint(Rule, " │  "),
+                            display.prompt(ui),
+                            label,
+                            ui.paint(Dim, &clock)
+                        ));
+                    }
                 }
                 for row in self
                     .screen

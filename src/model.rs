@@ -134,7 +134,7 @@ impl Model {
         let mut body = json!({
             "model": self.config.model, "instructions": self.instructions, "input": items,
             "include": ["reasoning.encrypted_content"],
-            "parallel_tool_calls": self.config.parallel_tool_calls, "tools": [crate::bash::spec()]
+            "parallel_tool_calls": self.config.parallel_tool_calls, "tools": crate::agent::tools::specs()
         });
         // Keep provider IDs on disk. With store=false, replay the content and
         // the tool pairing key (call_id) without provider-side item references.
