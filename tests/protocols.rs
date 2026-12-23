@@ -342,13 +342,13 @@ async fn anthropic_keepalive_reuses_prefix_and_never_generates_output() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     fs::create_dir(root.join(".novi")).unwrap();
-    fs::write(root.join(".novi/config.json"),json!({"provider":"anthropic","model":"mock","cache_keepalive_s":0.001,"cache_keepalive_max":1}).to_string()).unwrap();
-    fs::write(root.join(".novi/models.json"),json!({"endpoint":format!("{base}/messages"),"models":{"mock":{"cached":0.000001,"input":0.00001,"write":0.00002,"output":0.00003}}}).to_string()).unwrap();
+    fs::write(root.join(".novi/config.json"),json!({"provider":"anthropic","model":"mock","gateway":{"api_base":base,"api_key_env":"SOURCE_A"},"cache_keepalive_s":0.001,"cache_keepalive_max":1}).to_string()).unwrap();
+    let (seed,_)=probe(root,&listener,&["models"],vec![(200,json!({"data":[{"id":"mock","cost":{"cache_read":1,"input":10,"cache_write":20,"output":30}}]}))]).await;
+    assert!(seed.status.success(), "{seed:?}");
     let child = Command::new(env!("CARGO_BIN_EXE_novi"))
         .env_clear()
         .env("HOME", root)
-        .env("ANTHROPIC_API_KEY", "mock-test")
-        .env("ANTHROPIC_BASE_URL", &base)
+        .env("SOURCE_A", "token-a")
         .current_dir(root)
         .args(["--yes", "-p", "run"])
         .kill_on_drop(true)
@@ -528,86 +528,372 @@ async fn cli_connection_overrides_are_request_scoped() {
 
 // A single loopback endpoint across processes lets two credential sources
 // advertise different metadata without using a real account or key store.
-async fn probe(root:&std::path::Path,listener:&TcpListener,args:&[&str],replies:Vec<(u16,Value)>)->(std::process::Output,Vec<Value>){
-    let child=Command::new(env!("CARGO_BIN_EXE_novi")).args(args).current_dir(root).env_clear().env("HOME",root).env("SOURCE_A","token-a").env("SOURCE_B","token-b").stdin(Stdio::null()).kill_on_drop(true).output();
-    let mut requests=vec![];
-    let serve=async {
+async fn probe(
+    root: &std::path::Path,
+    listener: &TcpListener,
+    args: &[&str],
+    replies: Vec<(u16, Value)>,
+) -> (std::process::Output, Vec<Value>) {
+    let child = Command::new(env!("CARGO_BIN_EXE_novi"))
+        .args(args)
+        .current_dir(root)
+        .env_clear()
+        .env("HOME", root)
+        .env("SOURCE_A", "token-a")
+        .env("SOURCE_B", "token-b")
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let mut requests = vec![];
+    let serve = async {
         loop {
-            let mut socket=BufReader::new(listener.accept().await.unwrap().0);
-            let mut headers=String::new();
-            while !headers.ends_with("\r\n\r\n") { assert!(socket.read_line(&mut headers).await.unwrap()>0); }
-            let entry=if headers.starts_with("GET /v1/models "){json!("list")} else {
+            let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert!(socket.read_line(&mut headers).await.unwrap() > 0);
+            }
+            let entry = if headers.starts_with("GET /v1/models ") {
+                json!("list")
+            } else {
                 assert!(headers.starts_with("POST /v1/"));
-                let len=headers.lines().find_map(|s|s.strip_prefix("content-length: ")).unwrap().parse().unwrap();
-                let mut buf=vec![0;len];socket.read_exact(&mut buf).await.unwrap();serde_json::from_slice(&buf).unwrap()
+                let len = headers
+                    .lines()
+                    .find_map(|s| s.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let mut buf = vec![0; len];
+                socket.read_exact(&mut buf).await.unwrap();
+                serde_json::from_slice(&buf).unwrap()
             };
-            let (status,body)=&replies[requests.len()];requests.push(entry);
-            let (mime,body)=if let Some(s)=body.as_str(){("text/event-stream",s.to_string())}else{("application/json",body.to_string())};
+            let (status, body) = &replies[requests.len()];
+            requests.push(entry);
+            let (mime, body) = if let Some(s) = body.as_str() {
+                ("text/event-stream", s.to_string())
+            } else {
+                ("application/json", body.to_string())
+            };
             socket.get_mut().write_all(format!("HTTP/1.1 {status} Mock\r\nConnection: close\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
         }
     };
-    let out=tokio::select!{out=child=>out.unwrap(),_=serve=>unreachable!(),_=tokio::time::sleep(Duration::from_secs(8))=>panic!("probe stalled")};
-    (out,requests)
+    let out = tokio::select! {out=child=>out.unwrap(),_=serve=>unreachable!(),_=tokio::time::sleep(Duration::from_secs(8))=>panic!("probe stalled")};
+    (out, requests)
 }
-fn probe_cfg(root:&std::path::Path,listener:&TcpListener,source:&str,provider:&str,model:&str){
+fn probe_cfg(
+    root: &std::path::Path,
+    listener: &TcpListener,
+    source: &str,
+    provider: &str,
+    model: &str,
+) {
     fs::create_dir_all(root.join(".novi")).unwrap();
-    let base=format!("http://{}/v1",listener.local_addr().unwrap());
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
     fs::write(root.join(".novi/config.json"),json!({"provider":provider,"model":model,"gateway":{"api_base":base,"api_key_env":source},"model_options":{(model):{"max_output_tokens":777}}}).to_string()).unwrap();
 }
-fn probe_answer()->Value {json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":10,"output_tokens":2}})}
+fn probe_answer() -> Value {
+    json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":10,"output_tokens":2}})
+}
 #[tokio::test]
 async fn catalogs_are_isolated_and_retained_per_credential_source() {
-    let home=tempfile::tempdir().unwrap();let d=home.path();let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
-    for (key,price,effort) in [("SOURCE_A",1.,"low"),("SOURCE_B",2.,"medium")] {
-        probe_cfg(d,&listener,key,"openai-responses","demo");
+    let home = tempfile::tempdir().unwrap();
+    let d = home.path();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    for (key, price, effort) in [("SOURCE_A", 1., "low"), ("SOURCE_B", 2., "medium")] {
+        probe_cfg(d, &listener, key, "openai-responses", "demo");
         let (out,_)=probe(d,&listener,&["models"],vec![(200,json!({"data":[{"id":"demo","reasoning_efforts":[effort],"pricing":{"prompt":price,"completion":price}}]}))]).await;
-        assert!(out.status.success(),"{out:?}");
+        assert!(out.status.success(), "{out:?}");
     }
-    for (key,price,effort) in [("SOURCE_A",12.,"low"),("SOURCE_B",24.,"medium")] {
-        probe_cfg(d,&listener,key,"openai-responses","demo");
-        let (out,req)=probe(d,&listener,&["--json","-p","test"],vec![(200,probe_answer())]).await;
-        let result:Value=serde_json::from_str(String::from_utf8_lossy(&out.stdout).lines().last().unwrap()).unwrap();
-        assert_eq!(result["usage"]["cost_usd"],price);assert_eq!(req[0]["reasoning"]["effort"],effort);
+    for (key, price, effort) in [("SOURCE_A", 12., "low"), ("SOURCE_B", 24., "medium")] {
+        probe_cfg(d, &listener, key, "openai-responses", "demo");
+        let (out, req) = probe(
+            d,
+            &listener,
+            &["--json", "-p", "test"],
+            vec![(200, probe_answer())],
+        )
+        .await;
+        let result: Value =
+            serde_json::from_str(String::from_utf8_lossy(&out.stdout).lines().last().unwrap())
+                .unwrap();
+        assert_eq!(result["usage"]["cost_usd"], price);
+        assert_eq!(req[0]["reasoning"]["effort"], effort);
     }
 }
 #[tokio::test]
 async fn chat_token_cap_uses_model_family() {
-    let home=tempfile::tempdir().unwrap();let d=home.path();let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
-    for (model,modern) in [("vendor/mistral-small",false),("o3-mini",true),("vendor/gpt-6.1-sol",true),("deepseek-chat",false)] {
-        probe_cfg(d,&listener,"SOURCE_A","openai-chat",model);
-        let (out,req)=probe(d,&listener,&["-p","test"],vec![(200,json!({"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}))]).await;
+    let home = tempfile::tempdir().unwrap();
+    let d = home.path();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    for (model, modern) in [
+        ("vendor/mistral-small", false),
+        ("o3-mini", true),
+        ("vendor/gpt-6.1-sol", true),
+        ("deepseek-chat", false),
+    ] {
+        probe_cfg(d, &listener, "SOURCE_A", "openai-chat", model);
+        let (out, req) = probe(
+            d,
+            &listener,
+            &["-p", "test"],
+            vec![(
+                200,
+                json!({"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}),
+            )],
+        )
+        .await;
         assert!(out.status.success());
-        assert_eq!(req[0][if modern{"max_completion_tokens"}else{"max_tokens"}],777);
-        assert!(req[0][if modern{"max_tokens"}else{"max_completion_tokens"}].is_null());
+        assert_eq!(
+            req[0][if modern {
+                "max_completion_tokens"
+            } else {
+                "max_tokens"
+            }],
+            777
+        );
+        assert!(
+            req[0][if modern {
+                "max_tokens"
+            } else {
+                "max_completion_tokens"
+            }]
+            .is_null()
+        );
     }
 }
 #[tokio::test]
 async fn chat_retries_only_an_explicit_stream_options_rejection_once() {
-    let home=tempfile::tempdir().unwrap();let d=home.path();let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
-    probe_cfg(d,&listener,"SOURCE_A","openai-chat","test");
-    let reject=json!({"error":{"message":"unsupported parameter","param":"stream_options.include_usage"}});
-    let answer=json!({"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]});
-    let (out,mut req)=probe(d,&listener,&["-p","test"],vec![(400,reject.clone()),(200,answer)]).await;
-    assert!(out.status.success(),"{out:?}");assert_eq!(req.len(),2);
-    assert_eq!(req[0].as_object_mut().unwrap().remove("stream_options").unwrap()["include_usage"],true);assert_eq!(req[0],req[1]);
-    let (out,req)=probe(d,&listener,&["-p","test"],vec![(400,reject.clone()),(400,reject)]).await;
-    assert!(!out.status.success());assert_eq!(req.len(),2);
-    let (out,req)=probe(d,&listener,&["-p","test"],vec![(400,json!({"error":{"message":"unknown model"}}))]).await;
-    assert!(!out.status.success());assert_eq!(req.len(),1);
+    let home = tempfile::tempdir().unwrap();
+    let d = home.path();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    probe_cfg(d, &listener, "SOURCE_A", "openai-chat", "test");
+    let reject =
+        json!({"error":{"message":"unsupported parameter","param":"stream_options.include_usage"}});
+    let answer = json!({"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]});
+    let (out, mut req) = probe(
+        d,
+        &listener,
+        &["-p", "test"],
+        vec![(400, reject.clone()), (200, answer)],
+    )
+    .await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(req.len(), 2);
+    assert_eq!(
+        req[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("stream_options")
+            .unwrap()["include_usage"],
+        true
+    );
+    assert_eq!(req[0], req[1]);
+    let (out, req) = probe(
+        d,
+        &listener,
+        &["-p", "test"],
+        vec![(400, reject.clone()), (400, reject)],
+    )
+    .await;
+    assert!(!out.status.success());
+    assert_eq!(req.len(), 2);
+    let (out, req) = probe(
+        d,
+        &listener,
+        &["-p", "test"],
+        vec![(400, json!({"error":{"message":"unknown model"}}))],
+    )
+    .await;
+    assert!(!out.status.success());
+    assert_eq!(req.len(), 1);
 }
 #[tokio::test]
 async fn check_validates_a_tool_round_trip_without_running_model_commands() {
-    let home=tempfile::tempdir().unwrap();let d=home.path();let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
-    probe_cfg(d,&listener,"SOURCE_A","openai-responses","test");
-    let list=json!({"data":[{"id":"test"}]});
-    let frame=|r:Value|json!(format!("data: {}\n\n",json!({"type":"response.completed","response":r})));
-    let tool=|cmd:&str|json!({"status":"completed","output":[{"type":"function_call","name":"bash","call_id":"check-call","arguments":json!({"command":cmd}).to_string()}]});
-    let (out,req)=probe(d,&listener,&["check"],vec![(200,list.clone()),(200,frame(tool("printf novi-check"))),(200,frame(probe_answer()))]).await;
-    assert_eq!(req.len(),3,"{out:?}");assert!(out.status.success(),"{out:?}");
+    let home = tempfile::tempdir().unwrap();
+    let d = home.path();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    probe_cfg(d, &listener, "SOURCE_A", "openai-responses", "test");
+    let list = json!({"data":[{"id":"test"}]});
+    let frame = |r: Value| {
+        json!(format!(
+            "data: {}\n\n",
+            json!({"type":"response.completed","response":r})
+        ))
+    };
+    let tool = |cmd: &str| json!({"status":"completed","output":[{"type":"function_call","name":"bash","call_id":"check-call","arguments":json!({"command":cmd}).to_string()}]});
+    let (out, req) = probe(
+        d,
+        &listener,
+        &["check"],
+        vec![
+            (200, list.clone()),
+            (200, frame(tool("printf novi-check"))),
+            (200, frame(probe_answer())),
+        ],
+    )
+    .await;
+    assert_eq!(req.len(), 3, "{out:?}");
+    assert!(out.status.success(), "{out:?}");
     assert!(!req[1].to_string().contains(d.to_str().unwrap()));
-    assert!(req[2]["input"].as_array().unwrap().iter().any(|v|v["type"]=="function_call_output" && v["call_id"]=="check-call"));
-    let (out,req)=probe(d,&listener,&["check"],vec![(200,list.clone()),(200,frame(tool("touch forbidden")))]).await;
-    assert!(!out.status.success()&&!d.join("forbidden").exists());assert_eq!(req.len(),2);
-    let (out,req)=probe(d,&listener,&["check","--list-only"],vec![(200,list)]).await;
-    assert!(out.status.success());assert_eq!(req,[json!("list")]);assert!(!d.join(".novi/sessions").exists());
+    assert!(
+        req[2]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["type"] == "function_call_output" && v["call_id"] == "check-call")
+    );
+    let (out, req) = probe(
+        d,
+        &listener,
+        &["check"],
+        vec![(200, list.clone()), (200, frame(tool("touch forbidden")))],
+    )
+    .await;
+    assert!(!out.status.success() && !d.join("forbidden").exists());
+    assert_eq!(req.len(), 2);
+    let config = d.join(".novi/config.json");
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    cfg["max_cost_usd"] = json!(0.25);
+    fs::write(&config, cfg.to_string()).unwrap();
+    for cost in [Value::Null, json!(0.25)] {
+        let mut first = tool("printf novi-check");
+        first["usage"] = json!({"cost_usd":cost});
+        let (out, req) = probe(
+            d,
+            &listener,
+            &["check"],
+            vec![(200, list.clone()), (200, frame(first))],
+        )
+        .await;
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("max_cost_usd"));
+        assert_eq!(req.len(), 2);
+    }
+    let (out, req) = probe(d, &listener, &["check", "--list-only"], vec![(200, list)]).await;
+    assert!(out.status.success());
+    assert_eq!(req, [json!("list")]);
+    assert!(!d.join(".novi/sessions").exists());
+}
+
+#[tokio::test]
+async fn chat_remembers_rejected_usage_option_without_replaying_tools() {
+    let home = tempfile::tempdir().unwrap();
+    let d = home.path();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    probe_cfg(d, &listener, "SOURCE_A", "openai-chat", "demo");
+    let rejection = json!({"error":{"message":"stream_options not supported"}});
+    let tool = json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{
+        "id":"probe-one","type":"function","function":{"name":"bash","arguments":json!({"command":"echo once >> marker"}).to_string()}
+    }]}}]});
+    let done = json!({"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]});
+    let (out, req) = probe(
+        d,
+        &listener,
+        &["-p", "test", "--yes", "--json"],
+        vec![(400, rejection), (200, tool), (200, done)],
+    )
+    .await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(req.len(), 3);
+    assert!(req[0]["stream_options"].is_object());
+    assert!(req[1].get("stream_options").is_none() && req[2].get("stream_options").is_none());
+    assert_eq!(fs::read_to_string(d.join("marker")).unwrap(), "once\n");
+    let events: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.iter().filter(|v| v["type"] == "retry").count(), 1);
+    assert_eq!(events.last().unwrap()["usage"]["model_calls"], 2);
+}
+
+#[tokio::test]
+async fn models_sync_applies_prices_and_keeps_previous_on_failure() {
+    let home = tempfile::tempdir().unwrap();
+    let d = home.path();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    probe_cfg(d, &listener, "SOURCE_A", "openai-responses", "test");
+    let url = format!("http://{}/v1/models", listener.local_addr().unwrap());
+    let args = ["models", "--sync", "--catalog-url", &url];
+    let public = json!({"example":{"api":url,"models":{"test":{"limit":{"context":32000,"output":5000},"reasoning_options":[{"type":"effort","values":["low"]}],"cost":{"input":1000000,"output":1000000}}}}});
+    let (out, _) = probe(d, &listener, &args, vec![(200, public)]).await;
+    assert!(out.status.success(), "{out:?}");
+    let (out, _) = probe(d, &listener, &args, vec![(200, json!({"invalid":true}))]).await;
+    assert!(!out.status.success());
+    let (out, req) = probe(
+        d,
+        &listener,
+        &["-p", "test", "--json"],
+        vec![(200, probe_answer())],
+    )
+    .await;
+    assert_eq!(req[0]["reasoning"]["effort"], "low");
+    let result: Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).lines().last().unwrap()).unwrap();
+    assert_eq!(result["usage"]["cost_usd"], 12.0);
+}
+#[tokio::test]
+async fn models_provider_and_check_service() {
+    let home = tempfile::tempdir().unwrap();
+    let d = home.path();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    for args in [
+        vec!["models", "--provider", "openai-chat", "--api-base", &base],
+        vec!["check", "deepseek", "--api-base", &base, "--list-only"],
+    ] {
+        let (out, req) = probe(
+            d,
+            &listener,
+            &args,
+            vec![(200, json!({"data":[{"id":"dummy"}]}))],
+        )
+        .await;
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(req, [json!("list")]);
+    }
+}
+#[tokio::test]
+async fn mistral_maps_both_sides_without_collision() {
+    let home = tempfile::tempdir().unwrap();
+    let d = home.path();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    probe_cfg(d, &listener, "SOURCE_A", "openai-chat", "mistral-small");
+    let tool = |id: &str| json!({"id":id,"type":"function","function":{"name":"bash","arguments":json!({"command":"printf ok"}).to_string()}});
+    let first = json!({"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[tool("call_1234567890"),tool("call_1234567891")]}}]});
+    let done = json!({"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]});
+    let (out, req) = probe(
+        d,
+        &listener,
+        &["-p", "--yes", "test"],
+        vec![(200, first), (200, done)],
+    )
+    .await;
+    assert!(out.status.success(), "{out:?}");
+    let msgs = req[1]["messages"].as_array().unwrap();
+    let calls = &msgs.iter().find(|m| m["role"] == "assistant").unwrap()["tool_calls"];
+    assert_ne!(calls[0]["id"], calls[1]["id"]);
+    for (i, m) in msgs.iter().filter(|m| m["role"] == "tool").enumerate() {
+        let id = m["tool_call_id"].as_str().unwrap();
+        assert_eq!(id, calls[i]["id"]);
+        assert!(id.len() == 9 && id.bytes().all(|b| b.is_ascii_alphanumeric()));
+    }
+}
+
+#[tokio::test]
+async fn static_credentials_never_retry_unauthorized_requests() {
+    let home = tempfile::tempdir().unwrap();
+    let d = home.path();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    probe_cfg(d, &listener, "SOURCE_A", "openai-responses", "demo");
+    for args in [vec!["models"], vec!["-p", "hi"]] {
+        let (out, req) = probe(
+            d,
+            &listener,
+            &args,
+            vec![(401, json!({"error":{"message":"unauthorized token-a"}}))],
+        )
+        .await;
+        assert!(!out.status.success());
+        assert_eq!(req.len(), 1);
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("token-a"));
+    }
 }

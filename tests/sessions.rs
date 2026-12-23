@@ -414,7 +414,14 @@ fn gc_requires_apply_and_never_follows_links_or_removes_active_history() {
     ok(local(dir, &["sessions", "rm", "old", "-y"]));
     let trash = dir.join(".novi/trash/old");
     assert!(trash.is_dir());
+    let scoped = dir
+        .join(".novi")
+        .join(format!("models-{}.json", "a".repeat(64)));
+    let other = dir.join(".novi/models-custom.json");
+    fs::write(&scoped, "{}").unwrap();
+    fs::write(&other, "keep").unwrap();
     let preview = ok(local(dir, &["gc", "--days", "0"]));
+    assert!(scoped.exists() && preview.contains("models-aaa"));
     assert!(
         preview.contains("trash/old")
             && preview.contains("output-demo.txt")
@@ -423,6 +430,7 @@ fn gc_requires_apply_and_never_follows_links_or_removes_active_history() {
     assert!(trash.exists() && live.join("output-demo.txt").exists());
     ok(local(dir, &["gc", "--days", "0", "--apply"]));
     assert!(!trash.exists() && !live.join("output-demo.txt").exists());
+    assert!(!scoped.exists() && other.exists());
     assert!(retained.exists() && live.join("transcript.json").exists());
     fails(
         local(dir, &["update", "--rev", &"1".repeat(40)]),
@@ -704,11 +712,143 @@ async fn html_reads_safe_command_archive_and_falls_back_to_journal() {
 
 #[tokio::test]
 async fn retry_does_not_inflate_html_model_call_count() {
-    let home=tempdir().unwrap();
-    let (out,_)=run(home.path(), &["-p","--json","test"],vec![json!({"mock_http":429,"error":{"code":"rate_limit_error","message":"busy"}}),complete(vec![text("ok")])]).await;
-    let result:Value=serde_json::from_str(String::from_utf8_lossy(&out.stdout).lines().last().unwrap()).unwrap();
-    assert_eq!(result["usage"]["model_calls"],1);
-    let row=&list(home.path())[0];assert_eq!(row["turns"],2);
-    let html=ok(local(home.path(),&["sessions","export",row["id"].as_str().unwrap(),"--html"]));
+    let home = tempdir().unwrap();
+    let (out, _) = run(
+        home.path(),
+        &["-p", "--json", "test"],
+        vec![
+            json!({"mock_http":429,"error":{"code":"rate_limit_error","message":"busy"}}),
+            complete(vec![text("ok")]),
+        ],
+    )
+    .await;
+    let result: Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).lines().last().unwrap()).unwrap();
+    assert_eq!(result["usage"]["model_calls"], 1);
+    let row = &list(home.path())[0];
+    assert_eq!(row["turns"], 2);
+    let html = ok(local(
+        home.path(),
+        &["sessions", "export", row["id"].as_str().unwrap(), "--html"],
+    ));
     assert!(html.contains("· 1 model calls ·"));
+}
+
+#[tokio::test]
+async fn trace_verify_and_export_never_clobber() {
+    let home = tempdir().unwrap();
+    let d = home.path();
+    fs::create_dir(d.join(".novi")).unwrap();
+    fs::write(d.join(".novi/config.json"), r#"{"trace_requests":true}"#).unwrap();
+    let (out, _) = run(d, &["-p", "hello"], vec![complete(vec![text("ok")])]).await;
+    assert!(out.status.success());
+    assert!(ok(local(d, &["trace", "--verify"])).contains("1 of 1"));
+    let args = ["trace", "--request", "1", "-o", "probe.json"];
+    ok(local(d, &args));
+    let req = fs::read_to_string(d.join("probe.json")).unwrap();
+    assert!(!req.contains("unit-secret") && req.contains("hello"));
+    assert!(!local(d, &args).status.success());
+    let path = d.join(format!(
+        ".novi/trace-{}.jsonl",
+        list(d)[0]["id"].as_str().unwrap()
+    ));
+    let raw = fs::read_to_string(&path).unwrap();
+    fs::write(&path, raw.replace("hello", "tampered")).unwrap();
+    assert!(!local(d, &["trace", "--verify"]).status.success());
+    fs::write(path, "{\"request\":{}}\n").unwrap();
+    assert!(!local(d, &["trace", "--verify"]).status.success());
+}
+#[tokio::test]
+async fn stats_per_call_split_models_and_exclude_forked_history() {
+    let home = tempdir().unwrap();
+    let d = home.path();
+    for (args, model) in [
+        (vec!["-p", "a"], "first"),
+        (vec!["-p", "-c", "b"], "second"),
+    ] {
+        let (out, _) = run_with(d, &args, vec![complete(vec![text("ok")])], |c| {
+            c.env("NOVI_MODEL", model);
+        })
+        .await;
+        assert!(out.status.success(), "{out:?}");
+    }
+    let id = list(d)[0]["id"].as_str().unwrap().to_owned();
+    ok(local(d, &["sessions", "fork", &id]));
+    let report = ok(local(d, &["stats", "--days", "7", "--by-model"]));
+    for model in ["first", "second"] {
+        assert!(
+            report
+                .lines()
+                .any(|l| l.contains(model) && l.contains("30 input")),
+            "{report}"
+        );
+    }
+    assert!(report.contains("60 input"));
+    let ledger = d.join(".novi/sessions").join(id).join("usage.jsonl");
+    let data = fs::read_to_string(&ledger).unwrap();
+    let mut rows: Vec<Value> = data
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    rows[0]["at"] = json!("2001-01-01T00:00:00Z");
+    fs::write(ledger, format!("{}\n{}\n", rows[0], rows[1])).unwrap();
+    let recent = ok(local(d, &["stats", "--days", "0.5", "--by-model"]));
+    assert!(!recent.contains("first") && recent.contains("second") && !recent.contains("60 input"));
+    assert!(!local(d, &["stats", "--days", "NaN"]).status.success());
+}
+#[tokio::test]
+async fn export_home_stats_and_no_overwrite() {
+    let home = tempdir().unwrap();
+    let d = home.path();
+    let (out, _) = run(
+        d,
+        &["--yes", "-p", "test"],
+        vec![
+            complete(vec![call("a", "echo test")]),
+            complete(vec![text("ok")]),
+        ],
+    )
+    .await;
+    assert!(out.status.success());
+    let id = list(d)[0]["id"].as_str().unwrap().to_owned();
+    let args = ["sessions", "export", &id, "-o", "~/report.html"];
+    ok(local(d, &args));
+    let report = fs::read_to_string(d.join("report.html")).unwrap();
+    for expected in [
+        "Tool calls",
+        "Cached",
+        "$0.0200",
+        "Context edits",
+        "test-model",
+    ] {
+        assert!(report.contains(expected), "{expected}");
+    }
+    assert!(!local(d, &args).status.success());
+}
+
+#[tokio::test]
+async fn stats_preserve_old_model_and_timestamp_when_resuming_legacy_totals() {
+    let home = tempdir().unwrap();
+    let d = home.path();
+    let (out, _) = run(d, &["-p", "old"], vec![complete(vec![text("ok")])]).await;
+    assert!(out.status.success());
+    let path = transcript_path(d).with_file_name("session.json");
+    let mut info: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    info["updated_at"] = json!("2001-01-01T00:00:00Z");
+    fs::write(&path, info.to_string()).unwrap();
+    fs::remove_file(path.with_file_name("usage.jsonl")).unwrap();
+    let (out, _) = run(
+        d,
+        &["-p", "-c", "--model", "different", "new"],
+        vec![complete(vec![text("ok")])],
+    )
+    .await;
+    assert!(out.status.success(), "{out:?}");
+    let report = ok(local(d, &["stats", "--by-model"]));
+    assert!(
+        report.contains("test-model · 30 input") && report.contains("different · 30 input"),
+        "{report}"
+    );
+    let recent = ok(local(d, &["stats", "--days", "7"]));
+    assert!(recent.contains("30 input"), "{recent}");
 }

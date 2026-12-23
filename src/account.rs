@@ -53,11 +53,13 @@ impl Login {
     pub async fn logout(
         service: Option<String>,
         profile: Option<String>,
+        key_env: Option<String>,
         terminal: bool,
     ) -> Result<()> {
         Self {
             service,
             profile,
+            key_env,
             ..Self::default()
         }
         .run(false, terminal)
@@ -95,10 +97,64 @@ pub async fn change(arg: &str, login: bool) -> Result<()> {
     dispatch(arg, login, &Default::default()).await
 }
 
+async fn forget_variable(name: &str) -> Result<()> {
+    use crate::{config, tui};
+    config::validate_key_env(name)?;
+    let mut keys = std::collections::BTreeMap::new();
+    for c in config::connections()?
+        .into_values()
+        .chain(config::connection()?)
+    {
+        if !c.keychain || c.name == "chatgpt" {
+            continue;
+        }
+        let (spec, base) = c.resolve()?;
+        if spec.key_env() == name {
+            keys.insert(c.credential_id()?, format!("{} · {base}", c.label()));
+        }
+    }
+    if let Some(id) = match name {
+        "OPENAI_API_KEY" => Some("openai"),
+        "ANTHROPIC_API_KEY" => Some("anthropic"),
+        _ => None,
+    } {
+        keys.entry(id.into())
+            .or_insert_with(|| format!("{id} · direct API"));
+    }
+    ensure!(
+        !keys.is_empty(),
+        "no saved API credential configured for {name}"
+    );
+    let id = if keys.len() == 1 {
+        keys.keys().next().cloned()
+    } else {
+        tui::fixed_pick(
+            "Remove which credential?",
+            name,
+            keys.iter()
+                .map(|(id, label)| (id.clone(), label.clone()))
+                .collect(),
+            "",
+        )
+        .await?
+    }
+    .ok_or_else(|| anyhow::anyhow!("cancelled"))?;
+    let label = keys
+        .get(&id)
+        .ok_or_else(|| anyhow::anyhow!("unknown credential"))?;
+    ensure!(tui::confirm(format!("Delete saved {name} for {label} from the system credential store? Connection settings and environment stay unchanged. [y/N]")).await?,"cancelled");
+    remove_key(&id)?;
+    tui::line!("  Saved {name} removed · environment unchanged");
+    Ok(())
+}
+
 async fn dispatch(arg: &str, login: bool, options: &Login) -> Result<()> {
     use crate::{config, tui};
     use anyhow::Context;
     ensure!(tui::active(), "requires an interactive TUI");
+    if !login && let Some(name) = options.key_env.as_deref() {
+        return forget_variable(name).await;
+    }
     let chosen;
     let arg = if arg.is_empty() {
         let mut rows = vec![

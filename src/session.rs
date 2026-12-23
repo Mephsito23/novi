@@ -208,7 +208,7 @@ impl Info {
         Ok(meta)
     }
 
-    pub fn calls(&self)->u64 {
+    pub fn calls(&self) -> u64 {
         self.model_calls.unwrap_or(self.turns)
     }
     pub fn picker_label(&self, n: usize, width: usize) -> String {
@@ -284,6 +284,116 @@ pub fn list(all: bool, trash: bool) -> Result<Vec<Info>> {
     }
     rows.sort_by_key(|i| std::cmp::Reverse(i.updated_at));
     Ok(rows)
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct UsageRow {
+    at: DateTime<Utc>,
+    model: String,
+    input: u64,
+    cached: u64,
+    output: u64,
+}
+#[derive(Default)]
+struct Total {
+    input: u128,
+    cached: u128,
+    output: u128,
+}
+impl Total {
+    fn add(&mut self, row: &UsageRow) {
+        self.input += row.input as u128;
+        self.cached += row.cached as u128;
+        self.output += row.output as u128;
+    }
+    fn print(&self, label: &str) {
+        println!(
+            "{label} · {} input · {} cached · {} output",
+            self.input, self.cached, self.output
+        );
+    }
+}
+
+impl Info {
+    fn aggregate(&self) -> UsageRow {
+        UsageRow {
+            at: self.updated_at,
+            model: self.model.clone(),
+            input: self.input_tokens,
+            cached: self.cached_tokens,
+            output: self.output_tokens,
+        }
+    }
+    // Usage is local to one branch. Unlike conversation history this ledger
+    // is not copied into a fork, which would bill the same calls twice.
+    pub fn record_usage(&self, model: &str, input: u64, cached: u64, output: u64) -> Result<()> {
+        let mut file = crate::platform::private_file()
+            .create(true)
+            .append(true)
+            .open(root(false)?.join(&self.id).join("usage.jsonl"))?;
+        ensure!(file.metadata()?.is_file(), "invalid usage file");
+        let row = UsageRow {
+            at: Utc::now(),
+            model: model.to_owned(),
+            input,
+            cached,
+            output,
+        };
+        writeln!(file, "{}", serde_json::to_string(&row)?)?;
+        Ok(())
+    }
+}
+
+pub fn stats(all: bool, days: Option<f64>, by_model: bool) -> Result<()> {
+    let since = days
+        .map(|days| -> Result<_> {
+            ensure!(
+                days.is_finite() && days > 0.,
+                "days must be positive and finite"
+            );
+            let duration = std::time::Duration::try_from_secs_f64(days * 86400.)?;
+            Utc::now()
+                .checked_sub_signed(chrono::Duration::from_std(duration)?)
+                .context("days out of range")
+        })
+        .transpose()?;
+    let mut total = Total::default();
+    let mut groups = std::collections::BTreeMap::<String, Total>::new();
+    let mut sessions = 0;
+    for info in list(all, false)? {
+        let mut included = false;
+        let mut count = |row: UsageRow| {
+            if since.is_some_and(|t| row.at < t) {
+                return;
+            }
+            included = true;
+            total.add(&row);
+            if by_model {
+                groups.entry(row.model.clone()).or_default().add(&row);
+            }
+        };
+        let file = root(false)?.join(&info.id).join("usage.jsonl");
+        match crate::platform::private_file().read(true).open(&file) {
+            Ok(file) => {
+                ensure!(file.metadata()?.is_file(), "invalid usage file");
+                for line in BufReader::new(file).lines() {
+                    count(serde_json::from_str(&line?).context("invalid usage record")?);
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if info.parent.is_none() {
+                    count(info.aggregate());
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+        sessions += usize::from(included);
+    }
+    for (name, row) in groups {
+        row.print(&crate::style::single(&name));
+    }
+    total.print(&format!("{sessions} sessions"));
+    Ok(())
 }
 
 fn find(id: &str, trash: bool) -> Result<PathBuf> {
@@ -527,6 +637,19 @@ impl Session {
     ) -> Result<()> {
         let model = &service.config.model;
         self.check_cwd()?;
+        // Seed old totals before changing either the model or the timestamp.
+        // Forks inherit their parent's totals but never its usage ledger.
+        let ledger = self.transcript.dir.join("usage.jsonl");
+        if self.info.parent.is_none()
+            && (self.info.input_tokens != 0 || self.info.output_tokens != 0)
+            && matches!(ledger.symlink_metadata(),Err(e) if e.kind()==ErrorKind::NotFound)
+        {
+            let mut file = crate::platform::private_file()
+                .write(true)
+                .create_new(true)
+                .open(ledger)?;
+            writeln!(file, "{}", serde_json::to_string(&self.info.aggregate())?)?;
+        }
         self.info.cwd = Some(env::current_dir()?);
         if self.info.title.is_empty() {
             self.info.title = title(task);
@@ -917,12 +1040,22 @@ pub fn gc(days: u32, apply: bool) -> Result<()> {
             }
         }
     }
-    let cache = home()?.join("models.json");
-    if old(&cache) {
-        count += 1;
-        println!("models.json");
-        if apply {
-            fs::remove_file(cache)?;
+    for entry in fs::read_dir(home()?)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let scoped = name
+            .strip_prefix("models-")
+            .and_then(|n| n.strip_suffix(".json"))
+            .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+        if (scoped || name == "models.json") && old(&entry.path()) {
+            count += 1;
+            println!("{name}");
+            if apply {
+                fs::remove_file(entry.path())?;
+            }
         }
     }
     println!(

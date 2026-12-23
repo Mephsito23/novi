@@ -70,16 +70,31 @@ impl Ui {
     }
 
     pub fn tint(self, text: &str, t: f64) -> String {
+        let (dim, accent, _) = self.animation_colors();
+        self.blend(text, dim, accent, t)
+    }
+    pub fn glint(self, text: &str, t: f64) -> String {
+        let (dim, _, peak) = self.animation_colors();
+        self.blend(text, dim, peak, t)
+    }
+    pub fn flash(self, text: &str, t: f64) -> String {
+        let (_, accent, peak) = self.animation_colors();
+        self.blend(text, accent, peak, t)
+    }
+    fn animation_colors(self) -> ([u8; 3], [u8; 3], [u8; 3]) {
+        if self.light() {
+            ([102, 102, 107], [107, 63, 242], [11, 11, 12])
+        } else {
+            ([156, 156, 161], [164, 139, 255], [255; 3])
+        }
+    }
+    pub(crate) fn blend(self, text: &str, start: [u8; 3], end: [u8; 3], t: f64) -> String {
         if !self.live {
             return text.into();
         }
-        let (start, end) = if self.light() {
-            ([104., 113., 129.], [79., 39., 163.])
-        } else {
-            ([131., 142., 157.], [218., 198., 255.])
-        };
+        let t = t.clamp(0., 1.);
         let channel =
-            |i: usize| ((1. - t.clamp(0., 1.)) * start[i] + t.clamp(0., 1.) * end[i]).round() as u8;
+            |i: usize| ((1. - t) * f64::from(start[i]) + t * f64::from(end[i])).round() as u8;
         format!(
             "\x1b[38;2;{};{};{}m{text}\x1b[0m",
             channel(0),
@@ -94,9 +109,22 @@ impl Ui {
         format!("{}{text}\x1b[0m", color(tone, self.light()))
     }
 }
-fn color(tone: Tone, is_light: bool) -> String {
+static TRUE_COLOR: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    matches!(env::var("COLORTERM").as_deref(), Ok("truecolor" | "24bit"))
+});
+
+pub(crate) fn sgr(tone: Tone, is_light: bool) -> &'static str {
     use Tone::*;
     let (dark, light) = match tone {
+        Accent if *TRUE_COLOR => ("1;38;2;164;139;255", "1;38;2;107;63;242"),
+        Dim if *TRUE_COLOR => ("38;2;156;156;161", "38;2;102;102;107"),
+        Rule if *TRUE_COLOR => ("38;2;85;85;92", "38;2;180;180;174"),
+        Success if *TRUE_COLOR => ("38;2;92;201;139", "38;2;26;127;55"),
+        Error if *TRUE_COLOR => ("38;2;255;107;107", "38;2;207;34;46"),
+        Warn if *TRUE_COLOR => ("38;2;242;184;75", "38;2;143;95;0"),
+        Shell if *TRUE_COLOR => ("38;2;255;77;141", "38;2;217;42;94"),
+        Code if *TRUE_COLOR => ("38;2;143;182;255", "38;2;42;95;209"),
+        User if *TRUE_COLOR => ("1;48;2;38;38;43", "1;48;2;235;235;239"),
         Accent => ("1;38;5;141", "1;38;5;62"),
         Dim => ("38;5;247", "38;5;241"),
         Rule => ("38;5;240", "38;5;250"),
@@ -108,7 +136,10 @@ fn color(tone: Tone, is_light: bool) -> String {
         Bold => ("1", "1"),
         User => ("1;48;5;236", "1;48;5;254"),
     };
-    format!("\x1b[{}m", if is_light { light } else { dark })
+    if is_light { light } else { dark }
+}
+fn color(tone: Tone, light: bool) -> String {
+    format!("\x1b[{}m", sgr(tone, light))
 }
 // Recolour only the SGR sequences emitted by Ui::paint. Replies are reparsed separately.
 pub fn recolor(line: &mut String, light: bool) {

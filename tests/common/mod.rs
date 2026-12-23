@@ -93,7 +93,17 @@ pub async fn run_with(
             let response = responses
                 .get(requests.len())
                 .expect("unexpected extra model request");
-            requests.push(read_request(&mut socket, auth.as_deref()).await);
+            if response["data"].is_array() {
+                let mut reader = BufReader::new(&mut socket);
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut head).await.unwrap(), 0);
+                }
+                assert!(head.starts_with("GET /v1/models "));
+                requests.push(Value::Null);
+            } else {
+                requests.push(read_request(&mut socket, auth.as_deref()).await);
+            }
             let status = match response.get("mock_http").and_then(Value::as_u64) {
                 Some(422) => "422 Unprocessable Entity",
                 Some(429) => "429 Too Many Requests",

@@ -34,6 +34,8 @@ struct Settings {
     #[serde(default)]
     model_options: std::collections::BTreeMap<String, ModelOptions>,
     catalog_prefetch: Option<bool>,
+    #[serde(default = "default_catalog_url")]
+    model_catalog_url: Option<String>,
     provider: Option<String>,
     notify: Option<String>,
     image_max_bytes: Option<std::num::NonZeroUsize>,
@@ -121,6 +123,24 @@ pub struct Overrides {
     api_key_env: Option<String>,
 }
 impl Overrides {
+    pub fn check_service(&mut self, name: &str) -> Result<Option<String>> {
+        let spec = crate::account::services::preset(name)?;
+        ensure!(
+            name != "chatgpt",
+            "use check with the selected ChatGPT profile"
+        );
+        if self.api_base.is_none() {
+            self.api_base = Some(
+                spec.address("")
+                    .context("regional service needs --api-base and --api-key-env")?,
+            );
+            if self.api_key_env.is_none() {
+                self.api_key_env = Some(spec.key_env().to_owned());
+            }
+        }
+        self.provider.get_or_insert(spec.provider);
+        Ok(spec.model)
+    }
     pub fn connection(&self) -> bool {
         self.provider.is_some() || self.api_base.is_some() || self.api_key_env.is_some()
     }
@@ -179,15 +199,30 @@ impl Overrides {
     pub fn label(&self, model: Option<&str>) -> Result<String> {
         connection_label(self, model)
     }
-    pub fn appearance(&self) -> Result<(crate::style::Theme, String)> {
+    // The idle view cannot resolve credentials. Keep the ID and effort
+    // separate so a display label never becomes the model in status JSON.
+    pub fn idle_model(
+        &self,
+        selected: Option<&str>,
+    ) -> Result<(crate::style::Theme, String, Option<String>)> {
         let (_, s) = self.settings()?;
-        Ok((
-            s.theme,
-            model_label(
-                &model_name(s.model)?,
-                self.effort.as_deref().or(s.reasoning_effort.as_deref()),
-            ),
-        ))
+        let model = selected.map(str::to_owned).unwrap_or(model_name(s.model)?);
+        let effort = self
+            .effort
+            .clone()
+            .or_else(|| {
+                s.model_options
+                    .get(&model)
+                    .and_then(|o| o.reasoning_effort.clone())
+            })
+            .or(s.reasoning_effort)
+            .or_else(|| (s.provider.as_deref() != Some("copilot")).then(|| "high".into()))
+            .filter(|e| e != "default");
+        Ok((s.theme, model, effort))
+    }
+    pub fn appearance(&self) -> Result<(crate::style::Theme, String)> {
+        let (theme, model, effort) = self.idle_model(None)?;
+        Ok((theme, model_label(&model, effort.as_deref())))
     }
 }
 
@@ -232,6 +267,7 @@ pub struct Config {
     pub parallel_tool_calls: bool,
     pub credential: String,
     pub binding: String,
+    pub catalog_scope: String,
     pub prefetch: bool,
     pub max_output_tokens: Option<u64>,
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -305,6 +341,17 @@ fn variable(name: &str) -> Result<Option<String>> {
     }
 }
 
+fn default_catalog_url() -> Option<String> {
+    Some("https://models.dev/api.json".into())
+}
+pub fn catalog_url() -> Result<Option<String>> {
+    let (path, s) = raw_settings()?;
+    Ok(if path.exists() {
+        s.model_catalog_url
+    } else {
+        default_catalog_url()
+    })
+}
 fn raw_settings() -> Result<(PathBuf, Settings)> {
     let path = crate::session::home()?.join("config.json");
     let settings = match crate::session::read(&path)? {
@@ -563,6 +610,14 @@ pub fn claude_efforts(model: &str) -> &'static [&'static str] {
     }
     &["none", "low", "medium", "high", "xhigh", "max"]
 }
+fn initial_effort(provider: Provider, setting: Option<String>) -> Option<String> {
+    match setting.as_deref() {
+        Some("default") => None,
+        None if provider != Provider::Copilot => Some("high".into()),
+        _ => setting,
+    }
+}
+
 impl Config {
     // Only the wire model changes. Display, pricing and the saved session use the logical ID.
     pub fn deployment(&self) -> Option<String> {
@@ -579,6 +634,16 @@ impl Config {
         ))
     }
     pub async fn authorize(&mut self) -> Result<()> {
+        self.obtain_token(false).await
+    }
+    pub async fn refresh_unauthorized(&mut self) -> Result<bool> {
+        if !self.google_adc && !self.chatgpt {
+            return Ok(false);
+        }
+        self.obtain_token(true).await?;
+        Ok(true)
+    }
+    async fn obtain_token(&mut self, force: bool) -> Result<()> {
         if self.google_adc {
             ensure!(
                 self.endpoint.host_str() == Some("aiplatform.googleapis.com")
@@ -593,7 +658,13 @@ impl Config {
                     && self.provider == Provider::Responses,
                 "ChatGPT sign-in is only available for OpenAI Responses"
             );
-            self.key = Some(crate::account::chatgpt::token(&self.profile).await?);
+            self.key = Some(
+                crate::account::chatgpt::token(
+                    &self.profile,
+                    if force { self.key.as_deref() } else { None },
+                )
+                .await?,
+            );
         }
         Ok(())
     }
@@ -615,7 +686,10 @@ impl Config {
             .collect()
     }
     fn options(&mut self, opts: Option<&ModelOptions>) -> Result<()> {
-        self.max_output_tokens = opts.and_then(|o| o.max_output_tokens).map(NonZeroU64::get);
+        self.max_output_tokens = opts
+            .and_then(|o| o.max_output_tokens)
+            .map(NonZeroU64::get)
+            .or(self.metadata.output_limit);
         self.extra.clear();
         if let Some(opts) = opts {
             if let Some(e) = &opts.reasoning_effort {
@@ -694,7 +768,7 @@ impl Config {
                 .get(&self.model)
                 .is_some_and(|o| o.reasoning_effort.is_some())
         {
-            self.reasoning_effort = if self.service.is_some() {
+            let default = if self.service.is_some() {
                 self.service
                     .as_ref()
                     .and_then(|s| s.reasoning_effort.clone())
@@ -704,6 +778,7 @@ impl Config {
                     .clone()
                     .filter(|default| Some(default) != self.reasoning_effort.as_ref())
             };
+            self.reasoning_effort = initial_effort(self.provider, default);
         }
         if self.service.is_some() {
             settings.context_window = None;
@@ -723,7 +798,13 @@ impl Config {
         } else {
             (self.provider, self.endpoint.clone())
         };
-        let metadata = crate::model::catalog::lookup(&endpoint, model);
+        let catalog_scope = crate::model::catalog::scope(
+            &self.binding,
+            self.service.as_ref(),
+            provider,
+            &endpoint,
+        )?;
+        let metadata = crate::model::catalog::lookup(&catalog_scope, &endpoint, model);
         let window = if model == self.model {
             self.context_window
         } else if settings.model.as_deref() == Some(model) {
@@ -747,6 +828,7 @@ impl Config {
         );
         self.provider = provider;
         self.endpoint = endpoint;
+        self.catalog_scope = catalog_scope;
         self.metadata = metadata;
         self.context_window = window;
         self.model = model.into();
@@ -1006,7 +1088,32 @@ impl Config {
             key.is_some() || local || chatgpt || copilot || google_adc,
             MissingCredential(key_env.clone())
         );
-        let metadata = crate::model::catalog::lookup(&endpoint, &model);
+        // Match the configured destination, never resolve a URL from a journal.
+        // A routed gateway can change protocol without changing its base.
+        use sha2::{Digest, Sha256};
+        let route_base = routed
+            .then(|| Url::parse(&format!("{}/", base.trim_end_matches('/'))))
+            .transpose()?;
+        let identity = (
+            route_base.as_ref().unwrap_or(&endpoint).as_str(),
+            routed,
+            key_env,
+            &credential,
+        );
+        // Keep existing fingerprints for configurations without additional routes.
+        let identity = if accounts.is_empty() && anthropic_endpoint.is_none() {
+            serde_json::to_vec(&identity)?
+        } else {
+            serde_json::to_vec(&(
+                identity,
+                &accounts,
+                anthropic_endpoint.as_ref().map(Url::as_str),
+            ))?
+        };
+        let binding = format!("{:x}", Sha256::digest(identity));
+        let catalog_scope =
+            crate::model::catalog::scope(&binding, service.as_ref(), provider, &endpoint)?;
+        let metadata = crate::model::catalog::lookup(&catalog_scope, &endpoint, &model);
         let context_window = settings
             .context_window
             .map(NonZeroU64::get)
@@ -1039,31 +1146,9 @@ impl Config {
             "stream_idle_timeout_ms must be positive"
         );
         let options = settings.model_options.get(&model);
-        // Match the configured destination, never resolve a URL from a journal.
-        // A routed gateway can change protocol without changing its base.
-        use sha2::{Digest, Sha256};
-        let route_base = routed
-            .then(|| Url::parse(&format!("{}/", base.trim_end_matches('/'))))
-            .transpose()?;
-        let identity = (
-            route_base.as_ref().unwrap_or(&endpoint).as_str(),
-            routed,
-            key_env,
-            &credential,
-        );
-        // Keep existing fingerprints for configurations without additional routes.
-        let identity = if accounts.is_empty() && anthropic_endpoint.is_none() {
-            serde_json::to_vec(&identity)?
-        } else {
-            serde_json::to_vec(&(
-                identity,
-                &accounts,
-                anthropic_endpoint.as_ref().map(Url::as_str),
-            ))?
-        };
-        let binding = format!("{:x}", Sha256::digest(identity));
         let mut cfg = Self {
             binding,
+            catalog_scope,
             accounts,
             anthropic_endpoint,
             parallel_tool_calls: settings.parallel_tool_calls.unwrap_or(true),
@@ -1122,8 +1207,8 @@ impl Config {
             endpoint,
             key,
             model,
-            stream: settings.stream.unwrap_or(true),
-            reasoning_effort: settings.reasoning_effort,
+            stream: chatgpt || settings.stream.unwrap_or(true),
+            reasoning_effort: initial_effort(provider, settings.reasoning_effort),
             context_window,
             context_bar: settings.context_bar,
         };
@@ -1412,7 +1497,11 @@ fn save_service_options(cfg: &Config) -> Result<bool> {
         selected.models.push(cfg.model.clone());
     }
     selected.model = cfg.model.clone();
-    selected.reasoning_effort = cfg.reasoning_effort.clone();
+    selected.reasoning_effort = Some(
+        cfg.reasoning_effort
+            .clone()
+            .unwrap_or_else(|| "default".into()),
+    );
     if active {
         save_preference("service", serde_json::to_value(selected)?)?;
     } else {

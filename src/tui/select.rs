@@ -145,12 +145,15 @@ pub(super) fn selected(lines: &[String], joins: &[Option<usize>], a: Point, b: P
     let mut out = String::new();
     for (row, line) in lines.iter().enumerate().take(b.0 + 1).skip(a.0) {
         let plain = clean(line);
+        if plain == " │" {
+            continue;
+        }
         let mut left = if row == a.0 { a.1 } else { 0 };
         let right = if row == b.0 { b.1 } else { usize::MAX };
         if let Some(Some(skip)) = joins.get(row) {
             left = left.max(*skip);
         } else {
-            if row > a.0 {
+            if row > a.0 && !out.is_empty() {
                 out.push('\n');
             }
             for prefix in [" ├─ ", " │  ", " › ", " │ "] {
@@ -222,6 +225,16 @@ mod tests {
             selected(&lines, &joins, (0, 0), (lines.len() - 1, 99)),
             "▌ • one two three four five\n▌ next row"
         );
+    }
+    #[test]
+    fn thread_dividers_are_not_copied() {
+        let rows = [
+            " │".into(),
+            " ├─ first".into(),
+            " │".into(),
+            " ├─ next".into(),
+        ];
+        assert_eq!(selected(&rows, &[None; 4], (0, 0), (3, 20)), "first\nnext");
     }
     #[test]
     fn copies_cells() {

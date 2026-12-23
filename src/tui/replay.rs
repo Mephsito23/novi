@@ -25,7 +25,11 @@ impl Step {
             Self::Reply(s) => screen.reply(s),
             Self::Tool(cmd, out, desc, file) => screen.tool(&cmd, &out, &desc, file),
             Self::Notice(note) => screen.append(&format!(" ◇ {}\n", single(&note))),
-            Self::Receipt(note) => screen.append(&format!(" ╰─ {}\n", single(&note))),
+            Self::Receipt(note) => screen.append(&format!(
+                "{}\n ╰─ {}\n\n",
+                ui.paint(Rule, " │"),
+                single(&note)
+            )),
         }
     }
 }

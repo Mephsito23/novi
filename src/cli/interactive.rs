@@ -187,8 +187,8 @@ impl Console {
     }
     pub(super) async fn effort(&mut self, arg: &str) -> Result<()> {
         let mut cfg = self.current_config()?;
-        if let Some(meta) = crate::model::catalog::cached(&cfg.endpoint)
-            .and_then(|mut rows| rows.remove(&cfg.model))
+        if let Some(meta) =
+            crate::model::catalog::cached(&cfg).and_then(|mut rows| rows.remove(&cfg.model))
         {
             cfg.metadata = meta;
         }
@@ -250,7 +250,7 @@ impl Console {
     }
     pub(super) async fn choose_model(&mut self, arg: &str) -> Result<()> {
         let mut cfg = self.current_config()?;
-        let mut known = crate::model::catalog::available(&cfg.endpoint).unwrap_or_default();
+        let mut known = crate::model::catalog::available(&cfg).unwrap_or_default();
         if let Some(service) = cfg.service.as_ref().filter(|c| !c.models.is_empty()) {
             known = service
                 .models
@@ -258,7 +258,7 @@ impl Console {
                 .map(|name| {
                     (
                         name.clone(),
-                        crate::model::catalog::lookup(&cfg.endpoint, name),
+                        crate::model::catalog::lookup(&cfg.catalog_scope, &cfg.endpoint, name),
                     )
                 })
                 .collect();
@@ -281,7 +281,7 @@ impl Console {
             {
                 return Ok(());
             }
-            known = crate::model::catalog::available(&cfg.endpoint).unwrap_or_default();
+            known = crate::model::catalog::available(&cfg).unwrap_or_default();
         }
         let model = if arg.is_empty() {
             if known.is_empty() {
@@ -291,8 +291,7 @@ impl Console {
                     Ok(())
                 })
                 .await?;
-                known = crate::model::catalog::cached(&cfg.endpoint)
-                    .context("model list unavailable")?;
+                known = crate::model::catalog::cached(&cfg).context("model list unavailable")?;
             }
             if !tui::active() {
                 for name in known.keys() {

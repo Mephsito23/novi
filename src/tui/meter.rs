@@ -42,76 +42,141 @@ impl Slam {
             (self.to + 0.026 * (-t / 5.).exp() * (t * 0.8).sin()).clamp(0., 1.)
         }
     }
-    pub fn stage(&self, ui: Ui, width: usize, bar: ContextBar, frame: f64) -> [String; 4] {
+    pub fn stage(
+        &self,
+        ui: Ui,
+        width: usize,
+        bar: ContextBar,
+        origin: (usize, usize),
+        frame: f64,
+    ) -> [String; 4] {
         let f = frame - TRAVEL - WAIT;
         let impact = f - HIT;
         let ratio = self.edge(f);
-        let n = bar.width(width + 1).max(8).min(width.saturating_sub(18));
+        let n = origin.1.min(width.saturating_sub(18));
         let travel = (frame.min(TOTAL - frame) / TRAVEL).clamp(0., 1.);
         let ease = travel * travel * (3. - 2. * travel);
-        let origin = width.saturating_sub(n + 16) as f64;
-        let mut x = (origin + (10. - origin) * ease).round() as usize;
-        if (0.0..5.0).contains(&impact) {
-            x += usize::from((impact as usize).is_multiple_of(2));
-        }
-        let tip = x + (n as f64 * ratio).round() as usize;
+        let start = origin.0.min(width.saturating_sub(n + 5)) as f64;
+        let x = (start + (10. - start) * ease).round() as usize;
+        let shake = if (0.0..6.0).contains(&impact) {
+            if (impact as usize).is_multiple_of(2) {
+                1
+            } else {
+                -1
+            }
+        } else {
+            0
+        };
+        let x = x.saturating_add_signed(shake);
+        let tip = x as f64 + n as f64 * self.to;
         let sparks = |side: f64| {
-            let mut row = vec![' '; width];
+            let mut row = vec![(0., ' '); width];
             if (0.0..30.0).contains(&impact) {
                 for k in 0..24 {
                     let angle = k as f64 * 2.4;
                     let t = impact - (k % 4) as f64;
-                    if t < 0. || t > 15. + (k % 15) as f64 {
-                        continue;
-                    }
-                    let distance = (1. - 0.86_f64.powf(t)) / 0.14;
-                    let y = angle.sin() * distance * 0.32 + 0.006 * t * t;
-                    if (y - side).abs() < 0.62 {
-                        let col = (tip as f64 + angle.cos() * distance * 1.8).round();
+                    let life = 15. + (k % 15) as f64;
+                    for (lag, opacity) in [(0., 1.), (1., 0.5), (2., 0.22)] {
+                        if t < lag || t > life {
+                            continue;
+                        }
+                        let u = t - lag;
+                        let distance = (1. - 0.86_f64.powf(u)) / 0.14;
+                        let y = angle.sin() * distance * 0.32 + 0.006 * u * u;
+                        if (y - side).abs() >= 0.55 {
+                            continue;
+                        }
+                        let col = (tip + angle.cos() * distance * 1.8).round();
                         if col >= 0. && col < width as f64 {
-                            row[col as usize] = if t < 9. { '˙' } else { '·' };
+                            let cell = &mut row[col as usize];
+                            let light = (1. - t / life) * opacity;
+                            if cell.0 < light {
+                                *cell = (
+                                    light,
+                                    if y < side - 0.15 {
+                                        '˙'
+                                    } else if y > side + 0.15 {
+                                        '.'
+                                    } else {
+                                        '·'
+                                    },
+                                );
+                            }
                         }
                     }
                 }
             }
-            ui.paint(
-                if impact < 10. { Accent } else { Dim },
-                &row.into_iter().collect::<String>(),
-            )
+            let mut out = String::new();
+            for (light, ch) in row {
+                if ch == ' ' {
+                    out.push(ch);
+                } else if light > 0.5 {
+                    out += &ui.flash(&ch.to_string(), 2. * light - 1.);
+                } else {
+                    out += &ui.tint(&ch.to_string(), 2. * light);
+                }
+            }
+            out.truncate(out.trim_end().len());
+            out
         };
+        let indent = 1usize.saturating_add_signed(shake);
         let label = if f < HIT {
-            let pulse = ui.tint("◆", 0.5 + 0.5 * (frame * std::f64::consts::TAU / 36.).sin());
+            let pulse = 0.5 - 0.5 * (frame * std::f64::consts::TAU / 36.).cos();
+            let mark = ["◇", "◈", "◆"][(pulse * 3.).min(2.) as usize];
             format!(
-                " {} {}",
-                pulse,
+                "{}{} {}",
+                " ".repeat(indent),
+                ui.glint(mark, 0.2 + 0.8 * pulse),
                 shimmer(
                     ui,
-                    &fit(self.doing, width.saturating_sub(4)),
-                    self.start.elapsed()
+                    &fit(self.doing, width.saturating_sub(indent + 2)),
+                    Duration::from_secs_f64(frame / 30.)
                 )
             )
         } else {
-            ui.paint(Bold, &fit(&format!(" ◆ {}", self.note), width))
+            format!(
+                "{}{} {}",
+                " ".repeat(indent),
+                ui.flash("◆", (-impact / 4.).exp()),
+                ui.paint(Bold, &fit(&self.note, width.saturating_sub(indent + 2)))
+            )
         };
         let mut track = " ".repeat(x.saturating_sub(8)) + &ui.paint(Dim, "context ");
-        let glow = (self.edge(f - 1.) - ratio).abs() * n as f64;
-        if glow > 0.25 || (0.0..7.0).contains(&impact) {
-            let fill = (n as f64 * ratio).round() as usize;
-            track += &bar.draw(ui, fill.saturating_sub(1), 1.);
-            if fill > 0 {
-                track += &ui.paint(Bold, "━");
+        let speed = (self.edge(f - 1.) - ratio).abs() * n as f64;
+        if (16.0..82.0).contains(&f) {
+            // The moving edge lights the cells it vacates. The impact flash fades
+            // faster than the residual colour, including on a growing meter.
+            let block = matches!(bar, ContextBar::Block);
+            let glyph = if block { "█" } else { "━" };
+            let edge = ratio * n as f64;
+            let heat = if impact >= 0. {
+                (-impact / 10.).exp()
+            } else {
+                (speed / 3.).min(1.)
+            };
+            for i in 0..n {
+                let d = i as f64 + 0.5 - edge;
+                let flash = if impact >= 0. {
+                    (-impact / 2.2).exp() * (1. - d.abs() / 4.).max(0.)
+                } else {
+                    0.
+                };
+                if d <= 0. || flash > 0.04 {
+                    track += &ui.flash(glyph, flash.max(heat / (1. + d.abs())));
+                } else if impact < 0. && d < speed * 2. {
+                    track += &ui.flash(glyph, 1. - d / (speed * 2.));
+                } else if impact < 0. && f >= 30. && (i as f64) < self.from * n as f64 {
+                    track += &ui.tint(glyph, 0.35 / (1. + d / 5.));
+                } else {
+                    track += &ui.paint(Rule, glyph);
+                }
             }
-            let trail = (glow.ceil() as usize).min(n - fill);
-            for i in 0..trail {
-                track += &ui.tint("━", 1. - i as f64 / trail as f64);
-            }
-            track += &ui.paint(Rule, &"━".repeat(n - fill - trail));
         } else {
             track += &bar.draw(ui, n, ratio);
         }
-        track += &ui.paint(
-            if impact.abs() < 6. { Bold } else { Dim },
+        track += &ui.glint(
             &format!(" {:3.0}%", ratio * 100.),
+            (-impact.abs() / 6.).exp(),
         );
         [sparks(-2.), label, track, sparks(1.)]
     }
@@ -119,6 +184,25 @@ impl Slam {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stage_uses_the_shortened_bar_and_animates_the_diamond() {
+        let s = Slam::new(0.8, 0.2, "editing", "done".into());
+        let mut ui = Ui::new(crate::style::Theme::Dark);
+        ui.live = true;
+        for (frame, mark) in [(0., "◇"), (9., "◈"), (18., "◆")] {
+            let [_, label, track, _] = s.stage(ui, 99, ContextBar::Wide, (51, 22), frame);
+            assert!(clean(&label).contains(mark));
+            let track = clean(&track);
+            assert_eq!(track.matches('━').count(), 22);
+            if frame == 0. {
+                assert_eq!(track.find('━'), Some(51));
+            }
+        }
+        let [_, label, track, sparks] = s.stage(ui, 99, ContextBar::Block, (51, 22), 120.);
+        assert!(clean(&label).contains("done"));
+        assert_eq!(clean(&track).matches('█').count(), 22);
+        assert!(!clean(&sparks).trim().is_empty());
+    }
     #[test]
     fn keyframes_and_resize() {
         let s = Slam::new(0.8, 0.2, "editing", "done".into());
@@ -128,7 +212,13 @@ mod tests {
         assert!((s.edge(90.) - 0.2).abs() < 0.0001);
         for width in [26, 50, 79, 120] {
             for frame in [0., 20., 110., 114., 117., 210., 215.] {
-                for line in s.stage(Ui::new(Default::default()), width, ContextBar::Wide, frame) {
+                for line in s.stage(
+                    Ui::new(Default::default()),
+                    width,
+                    ContextBar::Wide,
+                    (45, 24),
+                    frame,
+                ) {
                     assert!(clean(&line).width() <= width);
                 }
             }

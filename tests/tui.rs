@@ -367,7 +367,7 @@ async fn stopping_a_running_command_keeps_the_editor_and_does_not_replay_it() {
         p.master,
         &[
             ("Ask novi anything", "first\r"),
-            ("Running Bash", "\x1b"),
+            ("Running 1 command", "\x1b"),
             ("Interrupted", ""),
             ("Ask novi anything", "continue\r"),
             ("Done in", ""),
@@ -1039,6 +1039,64 @@ async fn status_line_unknown_command_and_picker_management_are_local() {
 }
 
 #[tokio::test]
+async fn folded_command_appears_once_and_keeps_the_newest_output() {
+    let home = tempdir().unwrap();
+    fs::write(
+        home.path().join("preview-job"),
+        "printf 'oldest-line\\nsecond-line\\nthird-line\\nfourth-line\\ntail-ready\\n'; sleep 60",
+    )
+    .unwrap();
+    for (height, first) in [(28, "second-line"), (10, "fourth-line")] {
+        let p = pty();
+        rustix::termios::tcsetwinsize(
+            &p.slave,
+            rustix::termios::Winsize {
+                ws_col: 100,
+                ws_row: height,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )
+        .unwrap();
+        let reader = interact(
+            p.master,
+            &[
+                ("Ask novi anything", "go\r"),
+                ("tail-ready", "\x1b"),
+                ("Interrupted", "\x04"),
+            ],
+        );
+        let (out, _) = run_with(
+            home.path(),
+            &["--yes"],
+            vec![complete(vec![call("preview", "bash preview-job")])],
+            |cmd| {
+                cmd.env("TERM", "xterm-256color")
+                    .env("COLORTERM", "truecolor")
+                    .stdin(p.slave.try_clone().unwrap())
+                    .stderr(p.slave);
+            },
+        )
+        .await;
+        let log = reader.join().unwrap();
+        assert!(out.status.success() && out.stdout.is_empty(), "{log}");
+        let updates = log.split_once("tail-ready").unwrap().0;
+        let before_command = updates.split_once("bash preview-job").unwrap().0;
+        assert!(before_command.contains("Running 1 command"));
+        // Growing the output tail moves the command to another row. Count it
+        // once per paint, not across successive screen updates.
+        for frame in updates.split("\x1b[?25l") {
+            assert!(frame.matches("bash preview-job").count() <= 1, "{frame}");
+        }
+        assert!(
+            updates.contains(first) && !updates.contains("oldest-line"),
+            "{updates}"
+        );
+        assert!(updates.contains("\x1b[1;38;2;164;139;255m"));
+    }
+}
+
+#[tokio::test]
 async fn live_tail_after_capture_limit_can_be_cancelled_before_exit() {
     let tmp = tempdir().unwrap();
     let home = tmp.path();
@@ -1228,6 +1286,17 @@ async fn osc_theme_help_and_saved_editor_preferences() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path();
     let p = pty();
+    // Force the compact shortcut sheet to paginate even with no active turn.
+    rustix::termios::tcsetwinsize(
+        &p.slave,
+        rustix::termios::Winsize {
+            ws_col: 80,
+            ws_row: 12,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )
+    .unwrap();
     let reader = interact(
         p.master,
         &[
@@ -1553,7 +1622,7 @@ async fn busy_editor_keeps_draft_then_double_ctrl_d_stops_process_group() {
         p.master,
         &[
             ("Ask novi anything", "go\r"),
-            ("Running Bash", "draft\x07"),
+            ("Running 1 command", "draft\x07"),
             ("draft-edited", "\x15\x04"),
             ("again stops the turn", "\x04"),
         ],
@@ -1711,7 +1780,7 @@ async fn busy_shell_has_independent_approval_and_private_output() {
         &[
             ("Ask novi anything", "task\r"),
             ("[y/N]", "y\r"),
-            ("Running Bash", "!touch denied\r"),
+            ("Running 1 command", "!touch denied\r"),
             ("[y/N]", "n\r"),
             ("Bash denied", "!!echo hidden-value\r"),
             ("[y/N]", "y\r"),
@@ -1753,7 +1822,7 @@ async fn pickers_search_copy_and_default_html_are_local() {
         p.master,
         &[
             ("Ask novi anything", "/effort\r"),
-            ("Reasoning effort", "\x0e\x0e\x0e\r"),
+            ("Reasoning effort", "\x10\x10\r"),
             ("Effort: low", "/thinking\r"),
             ("Reasoning summaries", "\x0e\r"),
             ("Thinking · full", "one\r"),
@@ -1971,6 +2040,8 @@ async fn gateway_switch(split: bool) {
             ("Effort: high", "second\r"),
         ]);
     }
+    // Scrolling the transcript repaints the previous receipt before the second reply.
+    steps.push(("done", ""));
     steps.push(("Done in", "\x04"));
     let reader = interact(p.master, &steps);
     let child = Command::new(env!("CARGO_BIN_EXE_novi"))
@@ -2112,11 +2183,15 @@ async fn catalog_guards_model_typos_and_preserves_other_settings() {
             ("Done in", "\x04"),
         ],
     );
-    let (out,req)=run_with(dir,&[],vec![complete(vec![text("ok")])],|cmd|{
-        let url=cmd.as_std().get_envs().find(|(k,_)| *k=="OPENAI_BASE_URL").unwrap().1.unwrap().to_string_lossy();
-        fs::write(dir.join(".novi/models.json"),serde_json::json!({"endpoint":format!("{url}/responses"),"models":{"new":{"window":50000,"efforts":["low","high"]}}}).to_string()).unwrap();
-        cmd.env_remove("NOVI_MODEL").env("TERM","xterm").stdin(p.slave.try_clone().unwrap()).stderr(p.slave);
-    }).await;
+    let (seed,_)=common::run(dir,&["models"],vec![serde_json::json!({"data":[{"id":"new","context_window":50000,"efforts":["low","high"]}]})]).await;
+    assert!(seed.status.success(), "{seed:?}");
+    let (out, req) = run_with(dir, &[], vec![complete(vec![text("ok")])], |cmd| {
+        cmd.env_remove("NOVI_MODEL")
+            .env("TERM", "xterm")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
     let log = reader.join().unwrap();
     assert!(out.status.success(), "{log}");
     assert_eq!(req[0]["model"], "new");
@@ -2293,7 +2368,7 @@ async fn queued_templates_and_skills_are_expanded_once() {
         &[
             ("Ask novi anything", "start\r"),
             (
-                "Running Bash",
+                "Running 1 command",
                 "/init\r\x15/review\r\x15/custom hello\r\x15/fixture arg\r\x15use /fixture now\r\x15!!touch release\r",
             ),
             ("Done in", "\x04"),
@@ -2664,7 +2739,7 @@ async fn idle_catalog_warmup_and_unlisted_choice_need_no_model_post() {
     let home = tmp.path();
     let p = pty();
     fs::create_dir(home.join(".novi")).unwrap();
-    fs::write(home.join(".novi/config.json"),r#"{"catalog_prefetch":true,"model":"old","status_line":{"command":"test -f .novi/models.json && echo cache-ready","refresh_s":1}}"#).unwrap();
+    fs::write(home.join(".novi/config.json"),r#"{"catalog_prefetch":true,"model":"old","status_line":{"command":"test -f .novi/models-*.json && echo cache-ready","refresh_s":1}}"#).unwrap();
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_novi"))
         .env_clear()
@@ -2767,7 +2842,7 @@ async fn external_status_refreshes_on_model_switch_and_turn_without_waiting_for_
     let home = tmp.path();
     let p = pty();
     fs::create_dir(home.join(".novi")).unwrap();
-    fs::write(home.join(".novi/config.json"),serde_json::json!({"status_line":{"command":"s=$(cat); case $s in *'\"busy\":false'*'\"model_calls\":1'*) echo after-turn;; *'\"model\":\"alternate\"'*) echo changed-model;; *) echo initial-model;; esac","refresh_s":86400}}).to_string()).unwrap();
+    fs::write(home.join(".novi/config.json"),serde_json::json!({"status_line":{"command":"s=$(cat); case $s in *'\"busy\":false'*'\"model_calls\":1'*) echo after-turn;; *'\"effort\":\"high\"'*'\"model\":\"alternate\"'*) echo changed-model;; *) echo initial-model;; esac","refresh_s":86400}}).to_string()).unwrap();
     let reader = interact(
         p.master,
         &[
@@ -3764,4 +3839,75 @@ async fn usage_and_window_stops_return_to_prompt_without_automatic_resubmission(
     assert_eq!(req[1]["input"][1]["content"][0]["text"], "two");
     assert_eq!(req[2]["input"].as_array().unwrap().len(), 1);
     assert_eq!(req[2]["input"][0]["content"][0]["text"], "fresh");
+}
+
+#[tokio::test]
+async fn edit_animation_holds_following_reply_until_skipped() {
+    let home = tempdir().unwrap();
+    let d = home.path();
+    fs::create_dir(d.join(".novi")).unwrap();
+    fs::write(d.join(".novi/config.json"),serde_json::json!({"context_window":10000,"status_line":{"command":"case $(cat) in *'\"busy\":false'*'\"model_calls\":2'*) echo release-stage;; esac","refresh_s":86400}}).to_string()).unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "hello\r"),
+            ("release-stage", "x"),
+            (" › \x1b[0mx", "\x15\x04"),
+        ],
+    );
+    let mut edit = complete(vec![call(
+        "c1",
+        r#"printf '{"items":[]}' > "$NOVI_SESSION/transcript.json""#,
+    )]);
+    edit["usage"]["input_tokens"] = serde_json::json!(6800);
+    let (out, _) = run_with(
+        d,
+        &["--yes"],
+        vec![edit, complete(vec![text("after-animation")])],
+        |cmd| {
+            cmd.env("TERM", "xterm")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success());
+    let before_release = log.split_once("release-stage").unwrap().0;
+    let stage = before_release.split_once("68%").unwrap().1;
+    assert!(log.contains("type to skip animation"));
+    assert!(
+        !stage.contains("Ask novi anything"),
+        "idle prompt shown during animation"
+    );
+    assert!(log.find("release-stage").unwrap() < log.find("after-animation").unwrap());
+    assert!(log.find("Model edited context").unwrap() < log.find("after-animation").unwrap());
+}
+
+#[tokio::test]
+async fn logout_by_variable_disambiguates_and_cancellation_keeps_connections() {
+    let tmp = tempdir().unwrap();
+    let d = tmp.path();
+    fs::create_dir(d.join(".novi")).unwrap();
+    let cfg = d.join(".novi/config.json");
+    let account = |alias: &str| serde_json::json!({"name":"deepseek","alias":alias,"model":"test","key_env":"TEST_LOCAL","keychain":true});
+    let original=serde_json::json!({"service":account("work"),"connections":{"profile/deepseek/home":account("home")}}).to_string();
+    fs::write(&cfg, &original).unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[("Remove which credential?", "\r"), ("[y/N]", "n\r")],
+    );
+    let (out, _) = run_with(d, &["logout", "--key-env", "TEST_LOCAL"], vec![], |c| {
+        c.env("TERM", "xterm")
+            .env_remove("OPENAI_BASE_URL")
+            .env("TEST_LOCAL", "private-test-token")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let screen = reader.join().unwrap();
+    assert!(!out.status.success() && !screen.contains("private-test-token"));
+    assert_eq!(fs::read_to_string(cfg).unwrap(), original);
 }

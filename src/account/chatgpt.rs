@@ -152,6 +152,10 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 impl Account {
+    fn needs_refresh(&self, rejected: Option<&str>) -> bool {
+        // Another process may already have rotated the rejected token.
+        self.expires <= now() + 300 || rejected == Some(self.access.as_str())
+    }
     fn apply(&mut self, profile: &str, grant: Grant) -> Result<()> {
         self.access = grant.access_token;
         self.refresh = grant.refresh_token;
@@ -160,10 +164,10 @@ impl Account {
         Ok(())
     }
 }
-pub async fn token(profile: &str) -> Result<String> {
+pub async fn token(profile: &str, rejected: Option<&str>) -> Result<String> {
     let _guard = lock()?;
     let mut acct = load(profile)?.context("use /login chatgpt")?;
-    if acct.expires <= now() + 300 {
+    if acct.needs_refresh(rejected) {
         let grant = exchange(&[
             ("grant_type", "refresh_token"),
             ("client_id", &acct.client_id),
@@ -386,6 +390,51 @@ async fn login(connection: &super::services::Connection, options: &super::Login)
     );
     Ok(())
 }
+fn revocation_endpoint(issuer: &str, endpoint: &str) -> Result<Url> {
+    let url = Url::parse(endpoint)?;
+    ensure!(
+        url.origin() == Url::parse(issuer)?.origin()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
+            && url.query().is_none(),
+        "unexpected revocation endpoint"
+    );
+    Ok(url)
+}
+async fn revoke(issuer: &str, account: &Account) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .timeout(Duration::from_secs(8))
+        .build()?;
+    let discovery = client
+        .get(format!("{issuer}/.well-known/openid-configuration"))
+        .send()
+        .await?;
+    ensure!(discovery.status().is_success(), "discovery failed");
+    let data = discovery.json::<serde_json::Value>().await?;
+    let endpoint = revocation_endpoint(
+        issuer,
+        data["revocation_endpoint"]
+            .as_str()
+            .context("missing revocation endpoint")?,
+    )?;
+    let mut form = Url::parse(issuer)?;
+    form.query_pairs_mut()
+        .append_pair("token", &account.refresh)
+        .append_pair("token_type_hint", "refresh_token")
+        .append_pair("client_id", &account.client_id);
+    let response = client
+        .post(endpoint)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(form.query().unwrap_or_default().to_owned())
+        .send()
+        .await?;
+    ensure!(response.status().is_success(), "revocation unconfirmed");
+    Ok(())
+}
+
 pub async fn change(sign_in: bool, requested: Option<&str>, options: &super::Login) -> Result<()> {
     let (current, mut profiles) = crate::config::profiles()?;
     let fresh;
@@ -406,15 +455,27 @@ pub async fn change(sign_in: bool, requested: Option<&str>, options: &super::Log
         ensure!(profiles.contains(profile), "unknown ChatGPT profile");
         ensure!(
             tui::confirm(format!(
-                "Delete ChatGPT profile {profile} from this computer's credential store? [y/N]"
+                "Revoke the refresh token for ChatGPT profile {profile} at auth.openai.com and remove the local login even if revocation fails? [y/N]"
             ))
             .await?,
             "cancelled"
         );
         let _guard = lock()?;
+        let revoked = match load(profile)? {
+            Some(acct) if !acct.refresh.is_empty() => revoke(ISSUER, &acct).await.is_ok(),
+            _ => false,
+        };
+        tui::line!(
+            "  ChatGPT · {}",
+            if revoked {
+                "revocation confirmed"
+            } else {
+                "revocation not confirmed · disconnect the app in ChatGPT settings"
+            }
+        );
         match super::entry(&account)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => {}
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e).context("local credential removal failed"),
         }
         profiles.remove(profile);
         let changes = [("chatgpt_profiles", serde_json::to_value(profiles)?)];
@@ -452,6 +513,81 @@ pub async fn change(sign_in: bool, requested: Option<&str>, options: &super::Log
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn revocation_requires_same_issuer_and_does_not_follow_redirects() {
+        use tokio::io::AsyncReadExt;
+        for url in [
+            "https://auth.openai.com.attacker.invalid/revoke",
+            "http://auth.openai.com/revoke",
+            "https://user@auth.openai.com/revoke",
+            "https://auth.openai.com:8080/revoke",
+        ] {
+            assert!(revocation_endpoint(ISSUER, url).is_err());
+        }
+        let account = Account {
+            client_id: "test-client".into(),
+            host: String::new(),
+            subject: "demo".into(),
+            email: None,
+            expires: 0,
+            access: "never-send-access".into(),
+            refresh: "refresh&test".into(),
+        };
+        assert!(account.needs_refresh(None));
+        let account = Account {
+            expires: now() + 3600,
+            ..account
+        };
+        assert!(!account.needs_refresh(None));
+        assert!(account.needs_refresh(Some("never-send-access")));
+        assert!(!account.needs_refresh(Some("previous-token")));
+        for status in [200, 307] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let issuer = format!("http://{}", listener.local_addr().unwrap());
+            let server = async {
+                for i in 0..2 {
+                    let mut sock = BufReader::new(listener.accept().await.unwrap().0);
+                    let mut headers = String::new();
+                    while !headers.ends_with("\r\n\r\n") {
+                        assert_ne!(sock.read_line(&mut headers).await.unwrap(), 0);
+                    }
+                    assert!(
+                        !headers.contains("refresh&test") && !headers.contains("never-send-access")
+                    );
+                    let (code, body) = if i == 0 {
+                        assert!(headers.starts_with("GET /.well-known/openid-configuration "));
+                        (
+                            200,
+                            serde_json::json!({"revocation_endpoint":format!("{issuer}/revoke")})
+                                .to_string(),
+                        )
+                    } else {
+                        assert!(headers.starts_with("POST /revoke "));
+                        let len = headers
+                            .lines()
+                            .find_map(|s| s.strip_prefix("content-length: "))
+                            .unwrap()
+                            .parse()
+                            .unwrap();
+                        let mut data = vec![0; len];
+                        sock.read_exact(&mut data).await.unwrap();
+                        assert_eq!(
+                            String::from_utf8(data).unwrap(),
+                            "token=refresh%26test&token_type_hint=refresh_token&client_id=test-client"
+                        );
+                        (status, String::new())
+                    };
+                    sock.get_mut().write_all(format!("HTTP/1.1 {code} test\r\nLocation: {issuer}/unexpected\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+                }
+            };
+            let (result, ()) = timeout(Duration::from_secs(4), async {
+                tokio::join!(revoke(&issuer, &account), server)
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.is_ok(), status == 200);
+        }
+    }
     #[test]
     fn legacy_key_and_remote_callback_are_scoped() {
         assert_eq!(key("default").unwrap(), "chatgpt");

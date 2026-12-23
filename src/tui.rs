@@ -140,7 +140,7 @@ pub fn help(ui: Ui) {
     }
     crate::tui::line!("  !cmd  share output next turn · !!cmd  keep private");
     if ui.live {
-        for row in appearance::shortcuts(size().0) {
+        for row in appearance::shortcuts(ui, size().0, false) {
             line!("{row}");
         }
         line!("  Ctrl+U  clear · \\ Enter  new line · ?  shortcuts");
@@ -404,10 +404,10 @@ pub fn retry(note: String) {
 pub fn take_theme() -> Option<Ui> {
     with(|v| v.changed_theme.take()).flatten()
 }
-pub fn pending_session(info: &crate::session::Info) {
+pub fn pending_session(info: &crate::session::Info, model: &str, effort: Option<&str>) {
     with(|v| {
         v.info = Some(info.clone());
-        v.status = serde_json::json!({"session":info.id,"model_calls":0,"tool_calls":0,"context_edits":info.context_edits,"input_tokens":0,"output_tokens":0,"cost_usd":0.});
+        v.status = serde_json::json!({"session":info.id,"model":model,"effort":effort,"model_calls":0,"tool_calls":0,"context_edits":info.context_edits,"input_tokens":0,"output_tokens":0,"cost_usd":0.});
     });
 }
 pub fn session_status(info: &crate::session::Info, cfg: &crate::config::Config) {
@@ -432,7 +432,12 @@ pub fn context_change(before: u64, after: u64, window: u64, doing: &'static str,
     let a = (before as f64 / window as f64).min(1.);
     let b = (after as f64 / window as f64).min(1.);
     if (a - b).abs() > 0.005 {
-        with(|v| v.slam = Some(meter::Slam::new(a, b, doing, note)));
+        with(|v| {
+            if v.slam.is_none() {
+                v.screen.hold(true);
+                v.slam = Some(meter::Slam::new(a, b, doing, note));
+            }
+        });
     }
 }
 pub fn clear() {
@@ -875,6 +880,7 @@ struct Editor {
     linewise: bool,
     column: Option<usize>,
     help_page: usize,
+    help_pages: usize,
     history: Vec<String>,
     index: usize,
     selected: usize,
@@ -981,11 +987,17 @@ fn shimmer(ui: Ui, text: &str, elapsed: Duration) -> String {
     let center = (elapsed.as_secs_f64() / (span / 9.).max(3.)).fract() * span - 4.;
     text.graphemes(true)
         .enumerate()
-        .map(|(i, g)| ui.tint(g, (1. - (i as f64 - center).abs() / 5.).max(0.).powf(1.2)))
+        .map(|(i, g)| {
+            ui.glint(
+                g,
+                0.9 * (1. - (i as f64 - center).abs() / 5.).max(0.).powf(1.2),
+            )
+        })
         .collect()
 }
 struct View {
     slam: Option<meter::Slam>,
+    bar_origin: Option<(usize, usize)>,
     background: appearance::Background,
     status: serde_json::Value,
     custom_status: String,
@@ -1042,6 +1054,7 @@ impl View {
         }
         Ok(Self {
             slam: None,
+            bar_origin: None,
             background: Default::default(),
             status: serde_json::json!({}),
             custom_status: String::new(),
@@ -1179,21 +1192,15 @@ impl View {
                     .filter(|(_, c)| at == 0 || c.skill)
                     .map(|(n, c)| (n.as_str(), c.about.as_str())),
             ) {
+                if q == "/" && matches!(name, "/exit" | "/clear" | "/branch") {
+                    continue;
+                }
                 if at > 0 && used.iter().any(|w| w == name) {
                     continue;
                 }
                 if name.starts_with(q) || q.len() > 1 && name[1..].contains(&q[1..]) {
                     items.push((name.to_owned(), desc.to_owned()));
                 }
-            }
-            let width = items
-                .iter()
-                .map(|(name, _)| name.width())
-                .max()
-                .unwrap_or_default()
-                .min(size().0 / 2);
-            for (name, desc) in &mut items {
-                *desc = format!("{name:width$}  {desc}");
             }
             items.sort_by_key(|(name, _)| (name != q, !name.starts_with(q)));
             items
@@ -1320,6 +1327,14 @@ impl View {
         self.screen.bottom();
     }
     fn event(&mut self, event: Event) {
+        if matches!(
+            event,
+            Event::Mouse(_) | Event::Resize(_, _) | Event::Paste(_)
+        ) {
+            self.slam = None;
+            self.screen.hold(false);
+        }
+
         let page = size().1.saturating_sub(8).max(1);
         let consecutive_kill = std::mem::take(&mut self.editor.killing);
         let last_yank = self.editor.yank.take();
@@ -1770,12 +1785,7 @@ impl View {
             e.help_page = if key.code == Key::Up {
                 e.help_page.saturating_sub(1)
             } else {
-                (e.help_page + 1).min(
-                    appearance::shortcuts(size().0)
-                        .len()
-                        .div_ceil(size().1.saturating_sub(6).max(1))
-                        - 1,
-                )
+                (e.help_page + 1).min(e.help_pages.saturating_sub(1))
             };
             return;
         }
@@ -1972,10 +1982,22 @@ impl View {
             return Ok(());
         }
         self.screen.theme(self.ui);
+        if self.question.is_some()
+            || self.picker.is_some()
+            || self.screen.find.is_some()
+            || self.slam.as_ref().is_some_and(|s| s.done())
+        {
+            self.slam = None;
+        }
         let (w, height) = size();
         let width = w.max(5);
         let ui = self.ui;
         let busy = self.cancel.is_some() || self.phase == "Stopping";
+        if width < 26 || height < 10 || self.side_stop.is_some() || self.login_hint.is_some() {
+            self.slam = None;
+        }
+        let showing = self.slam.is_some();
+        self.screen.hold(showing);
         let rule = ui.paint(
             if self.editor.draft.text.starts_with('!') && self.question.is_none() {
                 Shell
@@ -1994,7 +2016,7 @@ impl View {
             let y = lines.len();
             lines.push(reply);
             lines.push(rule);
-            return self.screen.draw(lines, y, x, width, height);
+            return self.screen.draw(lines, y, x, width, height, None);
         }
         if let Some(p) = &self.picker {
             return p.draw(ui, &mut self.screen, width, height);
@@ -2007,24 +2029,29 @@ impl View {
                     rule.clone(),
                     search,
                     rule,
-                    fit("   Type to find · Esc close", width),
+                    self.footer
+                        .layout(ui, width, busy, Some("Type to find · Esc close"), false)
+                        .0,
                 ],
                 1,
                 x,
                 width,
                 height,
+                Some(&self.footer),
             );
         }
         let mut lines = Vec::new();
-        if busy && height >= 6 {
+        if busy && height >= 6 && !showing {
             if height > 10 {
                 lines.push(ui.paint(Rule, " ┆"));
             }
             let elapsed = crate::ui::duration(self.started.elapsed());
             let pulse = ui.tint(
                 "●",
-                0.5 + 0.5
-                    * (self.started.elapsed().as_secs_f64() * std::f64::consts::TAU / 2.6).sin(),
+                0.675
+                    + 0.325
+                        * (self.started.elapsed().as_secs_f64() * std::f64::consts::TAU / 2.6)
+                            .sin(),
             );
             let wait;
             let label = if matches!(self.phase, "Thinking" | "Retrying") && !self.title.is_empty() {
@@ -2035,30 +2062,72 @@ impl View {
             } else {
                 self.phase
             };
-            let mut status = format!("{label}…  {elapsed}");
-
+            let mut tail = format!("  {elapsed}");
+            let mut available = width.saturating_sub(4 + label.width() + tail.width());
+            let mut extra = |s: &str| {
+                if s.width() <= available {
+                    tail.push_str(s);
+                    available -= s.width();
+                }
+            };
             if self.phase == "Compacting context" {
                 let n = (self.phase_time.elapsed().as_millis() / 90 % 12) as usize;
-                let n = n.min(12 - n);
-                status += &format!("  ❯{}❮", "━".repeat(6 - n));
+                extra(&format!("  ❯{}❮", "━".repeat(6 - n.min(12 - n))));
             }
             if self.chars > 0 {
-                status.push_str(&format!(" · ↓ ~{} tokens", self.chars.div_ceil(4)));
+                extra(&format!(" · ↓ ~{} tokens", self.chars.div_ceil(4)));
             }
-            status.push_str(" · esc to interrupt");
-            lines.push(format!(
-                " {} {}",
-                pulse,
-                if matches!(self.phase, "Thinking" | "Writing" | "Compacting context") {
-                    shimmer(ui, &fit(&status, width - 4), self.phase_time.elapsed())
+            if self.phase != "Stopping" {
+                extra(" · esc to interrupt");
+            }
+            let name = fit(label, width.saturating_sub(3 + tail.width()).max(1));
+            let light = if self.phase == "Retrying"
+                && let Some((title, details)) = name.split_once(" · ")
+            {
+                shimmer(ui, title, self.phase_time.elapsed())
+                    + &ui.paint(Dim, &format!(" · {details}"))
+            } else {
+                let doing = fit(
+                    &format!("{name}…"),
+                    width.saturating_sub(3 + tail.width()).max(1),
+                );
+                if matches!(
+                    self.phase,
+                    "Thinking" | "Writing" | "Running Bash" | "Stopping" | "Compacting context"
+                ) {
+                    shimmer(ui, &doing, self.phase_time.elapsed())
                 } else {
-                    ui.paint(Dim, &fit(&status, width - 4))
+                    ui.paint(Dim, &doing)
                 }
+            };
+            lines.push(format!(
+                " {pulse} {light}{}",
+                ui.paint(
+                    Dim,
+                    &fit(&tail, width.saturating_sub(3 + clean(&light).width()))
+                )
             ));
-            if self.phase == "Running Bash" && height > 8 {
+            if self.phase == "Running Bash" && height > 8 && !self.screen.expanded {
                 let clock = format!(" · {}", crate::ui::duration(self.phase_time.elapsed()));
                 let label = fit(&self.action, width.saturating_sub(6 + clock.width()));
-                lines.push(ui.paint(Shell, &fit(&format!(" │  $ {label}{clock}"), width)));
+                if !label.is_empty() {
+                    lines.push(format!(
+                        "{}{}{}{}",
+                        ui.paint(Rule, " │  "),
+                        ui.paint(Shell, "$ "),
+                        label,
+                        ui.paint(Dim, &clock)
+                    ));
+                }
+                for row in self
+                    .screen
+                    .live_tail(height.saturating_sub(lines.len() + 5))
+                    .lines()
+                {
+                    lines.push(
+                        ui.paint(Dim, &format!(" │    {}", fit(row, width.saturating_sub(6)))),
+                    );
+                }
             }
             if self.side_stop.is_some() {
                 lines.push(ui.paint(Shell, "  Local shell running · Esc stops shell"));
@@ -2086,15 +2155,12 @@ impl View {
                 lines.push(ui.paint(Accent, &fit(&format!(" ↳ {entry}{suffix}"), width)));
             }
         }
-        if busy && height > 10 {
+        if busy && height > 10 && !showing {
             lines.push(String::new());
         }
-        if self.slam.as_ref().is_some_and(|s| s.done()) {
-            self.slam = None;
-        }
-        let showing = self.slam.is_some() && width >= 26 && height >= lines.len() + 10;
-        if showing && let Some(slam) = &self.slam {
-            lines.extend(slam.stage(ui, width, self.footer.bar, slam.frame()));
+        if let Some(slam) = &self.slam {
+            let origin = self.bar_origin.unwrap_or((width.saturating_sub(18), 12));
+            lines.extend(slam.stage(ui, width, self.footer.bar, origin, slam.frame()));
         }
         if let Some(label) = self.editor.draft.attachment_hint()
             && height > lines.len() + 7
@@ -2135,6 +2201,8 @@ impl View {
                     "New session title"
                 } else if self.sessions.is_some() {
                     "Session number or ID"
+                } else if showing && !busy {
+                    "Finishing display · type to skip animation"
                 } else if busy && self.local {
                     "Local command running · Esc to cancel"
                 } else if busy {
@@ -2160,14 +2228,40 @@ impl View {
         let count = choices
             .len()
             .min(height.saturating_sub(lines.len() + 2).min(8));
-        let from = (e.selected + 1).saturating_sub(count);
-        for (i, (_, label)) in choices.iter().enumerate().skip(from).take(count) {
-            let label = fit(label, width - 4);
-            lines.push(if i == e.selected {
-                ui.paint(Accent, &format!(" ❯ {label}"))
+        let from = e
+            .selected
+            .saturating_sub(count / 2)
+            .min(choices.len() - count);
+        let slash = self.sessions.is_none() && e.token().1.starts_with('/');
+        let label_width = choices
+            .iter()
+            .map(|(name, _)| name.width())
+            .max()
+            .unwrap_or_default()
+            .min(38)
+            .min(width - 4);
+        for (i, (name, detail)) in choices.iter().enumerate().skip(from).take(count) {
+            let selected = i == e.selected;
+            let prefix = if selected { " ❯ " } else { "   " };
+            let label = if slash {
+                fit(name, label_width)
             } else {
-                format!("   {label}")
-            });
+                fit(detail, width - 4)
+            };
+            let mut row = format!("{prefix}{label}");
+            if selected {
+                row = ui.paint(Accent, &row);
+            }
+            if slash && width >= label_width + 18 {
+                row += &" ".repeat(label_width.saturating_sub(label.width()) + 2);
+                let desc = fit(detail, width - label_width - 6);
+                if selected {
+                    row += &desc;
+                } else {
+                    row += &ui.paint(Dim, &desc);
+                }
+            }
+            lines.push(row);
         }
         if count > 0 && choices.len() > count && height > lines.len() + 1 {
             lines.push(ui.paint(
@@ -2179,24 +2273,23 @@ impl View {
             ));
         }
         if e.help {
-            let slots = height.saturating_sub(lines.len() + 3).max(1);
-            let shortcuts = appearance::shortcuts(width);
+            let slots = height.saturating_sub(lines.len() + 1).max(1);
+            let shortcuts = appearance::shortcuts(ui, width, true);
             let pages = shortcuts.len().div_ceil(slots);
             let page = e.help_page.min(pages - 1);
-            lines.push(ui.paint(
-                Accent,
-                &fit(
-                    &format!(
-                        "  Shortcuts  {}/{}  · ↑↓ pages · Esc close",
-                        page + 1,
-                        pages
+            lines.extend(shortcuts.into_iter().skip(page * slots).take(slots));
+            if pages > 1 {
+                lines.push(ui.paint(
+                    Dim,
+                    &fit(
+                        &format!("  Shortcuts  {}/{} · ↑↓ pages · Esc close", page + 1, pages),
+                        width,
                     ),
-                    width,
-                ),
-            ));
-            for text in shortcuts.iter().skip(page * slots).take(slots) {
-                lines.push(ui.paint(Dim, &fit(text, width)));
+                ));
             }
+            self.editor.help_page = page;
+            self.editor.help_pages = pages;
+            return self.screen.draw(lines, y, x, width, height, None);
         }
         if self
             .flash
@@ -2234,7 +2327,7 @@ impl View {
         } else {
             None
         };
-        if height > lines.len() + 1 && !self.custom_status.is_empty() {
+        if count == 0 && height > lines.len() + 1 && !self.custom_status.is_empty() {
             let clipped = screen::wrap(&self.custom_status, width - 2)
                 .into_iter()
                 .next()
@@ -2242,17 +2335,20 @@ impl View {
             lines.push(ui.paint(Dim, &format!("  {clipped}")));
         }
         if height > lines.len() {
-            lines.push(if let Some(s) = hint {
-                ui.paint(Dim, &fit(&format!("   {s}"), width))
+            lines.push(if count > 0 || self.sessions.is_some() {
+                ui.paint(
+                    Dim,
+                    &fit(&format!("   {}", hint.unwrap_or_default()), width),
+                )
             } else {
-                if showing {
-                    Footer::idle(&self.footer.model).render(ui, width, busy)
-                } else {
-                    self.footer.render(ui, width, busy)
+                let (line, origin) = self.footer.layout(ui, width, busy, hint, showing);
+                if !showing {
+                    self.bar_origin = origin;
                 }
+                line
             });
         }
-        self.screen.draw(lines, y, x, width, height)
+        self.screen.draw(lines, y, x, width, height, None)
     }
 }
 #[cfg(test)]

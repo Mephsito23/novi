@@ -11,7 +11,7 @@ pub struct Preset {
     pub provider: String,
     api_base: String,
     api_key_env: Option<String>,
-    model: Option<String>,
+    pub(crate) model: Option<String>,
     #[serde(default)]
     deployment: bool,
 }
@@ -49,7 +49,7 @@ pub struct Connection {
 fn presets() -> Result<BTreeMap<String, Preset>> {
     Ok(serde_json::from_str(include_str!("services.json"))?)
 }
-fn preset(name: &str) -> Result<Preset> {
+pub(crate) fn preset(name: &str) -> Result<Preset> {
     let (label, provider, base, key, model) = match name {
         "openai" | "chatgpt" => (
             if name == "openai" {
@@ -132,7 +132,7 @@ impl Preset {
         .into_iter()
         .find(|(key, _)| self.api_base.contains(&format!("{{{key}}}")))
     }
-    fn address(&self, value: &str) -> Result<String> {
+    pub(crate) fn address(&self, value: &str) -> Result<String> {
         let Some((field, _)) = self.field() else {
             ensure!(value.is_empty(), "unexpected service location");
             return Ok(self.api_base.clone());

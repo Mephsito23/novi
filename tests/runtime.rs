@@ -372,7 +372,8 @@ async fn environment_overrides_model_and_endpoint_without_forwarding_the_gateway
     .await;
     assert!(out.status.success());
     assert_eq!(requests[0]["model"], "test-model");
-    assert!(requests[0].get("reasoning").is_none());
+    assert_eq!(requests[0]["reasoning"]["effort"], "high");
+    assert!(!requests[0].to_string().contains("ignored"));
 }
 
 #[tokio::test]
@@ -653,11 +654,11 @@ async fn per_model_options_cannot_replace_tools_or_change_a_different_model() {
     let dir = tmp.path();
     write_config(
         dir,
-        json!({"model_options":{"test-model":{"max_output_tokens":1234,"reasoning_effort":"high","request_extra":{"temperature":0.4}}}}),
+        json!({"model_options":{"test-model":{"max_output_tokens":1234,"reasoning_effort":"low","request_extra":{"temperature":0.4}}}}),
     );
     let (out, req) = run(dir, &["hi"], vec![complete(vec![text("ok")])]).await;
     assert!(out.status.success());
-    assert_eq!(req[0]["reasoning"]["effort"], "high");
+    assert_eq!(req[0]["reasoning"]["effort"], "low");
     assert_eq!(req[0]["temperature"], 0.4);
     assert_eq!(req[0]["max_output_tokens"], 1234);
     let (_, req) = run(
@@ -666,7 +667,8 @@ async fn per_model_options_cannot_replace_tools_or_change_a_different_model() {
         vec![complete(vec![text("ok")])],
     )
     .await;
-    for key in ["temperature", "max_output_tokens", "reasoning"] {
+    assert_eq!(req[0]["reasoning"]["effort"], "high");
+    for key in ["temperature", "max_output_tokens"] {
         assert!(req[0].get(key).is_none(), "{key}");
     }
     fs::write(
@@ -1020,41 +1022,104 @@ async fn custom_cli_address_does_not_inherit_a_key_or_persist_overrides() {
 
 #[tokio::test]
 async fn print_parses_options_after_the_prompt_and_honours_separator() {
-    let dir=tempdir().unwrap();
-    for (args,want) in [
-        (vec!["-p","hello","--model","other","--json"],"hello"),
-        (vec!["--json","--model","other","-p","--","hello","--model","literal"],"hello --model literal"),
+    let dir = tempdir().unwrap();
+    for (args, want) in [
+        (vec!["-p", "hello", "--model", "other", "--json"], "hello"),
+        (
+            vec![
+                "--json", "--model", "other", "-p", "--", "hello", "--model", "literal",
+            ],
+            "hello --model literal",
+        ),
     ] {
-        let (out,req)=run(dir.path(),&args,vec![complete(vec![text("ok")])]).await;
-        assert_eq!(req[0]["input"][0]["content"][0]["text"],want);
-        assert_eq!(req[0]["model"],"other");
+        let (out, req) = run(dir.path(), &args, vec![complete(vec![text("ok")])]).await;
+        assert_eq!(req[0]["input"][0]["content"][0]["text"], want);
+        assert_eq!(req[0]["model"], "other");
         assert!(out.status.success());
-        assert_eq!(serde_json::from_slice::<Value>(out.stdout.split(|&c|c==b'\n').next().unwrap()).unwrap()["type"],"session");
+        assert_eq!(
+            serde_json::from_slice::<Value>(out.stdout.split(|&c| c == b'\n').next().unwrap())
+                .unwrap()["type"],
+            "session"
+        );
     }
 }
 #[tokio::test]
 async fn print_stdin_with_trailing_json_reads_the_pipe() {
-    let dir=tempdir().unwrap();
-    let file=dir.path().join("input");fs::write(&file,"from stdin").unwrap();
-    let (out,req)=run_with(dir.path(),&["-p","-","--json"],vec![complete(vec![text("ok")])],|cmd|{cmd.stdin(fs::File::open(&file).unwrap());}).await;
-    assert_eq!(req[0]["input"][0]["content"][0]["text"],"from stdin");
-    assert!(String::from_utf8(out.stdout).unwrap().contains("\"type\":\"result\""));
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("input");
+    fs::write(&file, "from stdin").unwrap();
+    let (out, req) = run_with(
+        dir.path(),
+        &["-p", "-", "--json"],
+        vec![complete(vec![text("ok")])],
+        |cmd| {
+            cmd.stdin(fs::File::open(&file).unwrap());
+        },
+    )
+    .await;
+    assert_eq!(req[0]["input"][0]["content"][0]["text"], "from stdin");
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("\"type\":\"result\"")
+    );
 }
 #[tokio::test]
 async fn print_treats_subcommand_names_as_tasks() {
-    let dir=tempdir().unwrap();
-    for args in [&["-p","skills"][..],&["--print","--json","status"],&["-p","login","--json"]] {
-        let (out,req)=run(dir.path(),args,vec![complete(vec![text("ok")])]).await;
+    let dir = tempdir().unwrap();
+    for args in [
+        &["-p", "skills"][..],
+        &["--print", "--json", "status"],
+        &["-p", "login", "--json"],
+    ] {
+        let (out, req) = run(dir.path(), args, vec![complete(vec![text("ok")])]).await;
         assert!(out.status.success());
-        assert_eq!(req[0]["input"][0]["content"][0]["text"],args.iter().find(|a|!a.starts_with('-')).unwrap().to_string());
+        assert_eq!(
+            req[0]["input"][0]["content"][0]["text"],
+            args.iter()
+                .find(|a| !a.starts_with('-'))
+                .unwrap()
+                .to_string()
+        );
     }
 }
 #[tokio::test]
 async fn responses_defaults_and_explicit_options_are_distinct() {
-    for (cfg,model,effort) in [(json!({}),"gpt-6.1-sol",json!("high")),(json!({"model":"custom","reasoning_effort":"low"}),"custom",json!("low")),(json!({"model":"custom","model_options":{"custom":{"reasoning_effort":"default"}}}),"custom",Value::Null)] {
-        let dir=tempdir().unwrap();
-        write_config(dir.path(),cfg);
-        let (out,req)=run_with(dir.path(),&["-p","hello"],vec![complete(vec![text("ok")])],|c|{c.env_remove("NOVI_MODEL");}).await;
-        assert!(out.status.success());assert_eq!(req[0]["model"],model);assert_eq!(req[0]["reasoning"]["effort"],effort);
+    for (cfg, model, effort) in [
+        (json!({}), "gpt-6.1-sol", json!("high")),
+        (
+            json!({"model":"custom","reasoning_effort":"low"}),
+            "custom",
+            json!("low"),
+        ),
+        (
+            json!({"model":"custom","model_options":{"custom":{"reasoning_effort":"default"}}}),
+            "custom",
+            Value::Null,
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        write_config(dir.path(), cfg);
+        let (out, req) = run_with(
+            dir.path(),
+            &["-p", "hello"],
+            vec![complete(vec![text("ok")])],
+            |c| {
+                c.env_remove("NOVI_MODEL");
+            },
+        )
+        .await;
+        assert!(out.status.success());
+        assert_eq!(req[0]["model"], model);
+        assert_eq!(req[0]["reasoning"]["effort"], effort);
     }
+}
+
+#[tokio::test]
+async fn logout_by_variable_requires_terminal_without_model_or_config_changes() {
+    let home = tempdir().unwrap();
+    let (out, _) = run(home.path(), &["logout", "--key-env", "WORK_KEY"], vec![]).await;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("interactive terminal"));
+    assert!(!home.path().join(".novi/config.json").exists());
 }

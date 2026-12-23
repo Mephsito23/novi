@@ -151,34 +151,76 @@ pub(super) const HELP: &[(&str, &str)] = &[
     ("Ctrl+Z", "Suspend · fg resumes"),
     ("Ctrl+D", "Quit when idle"),
 ];
-pub(super) fn shortcuts(width: usize) -> Vec<String> {
-    let key = HELP.iter().map(|(key, _)| key.width()).max().unwrap_or(0) + 2;
+// Keep the popover small. /help also includes the less common editing keys.
+const QUICK: &[(&str, &str)] = &[
+    ("/", "Commands"),
+    ("@", "Mention a file"),
+    ("! / !!", "Shared / private"),
+    ("Enter", "Send or queue"),
+    ("Alt+Enter", "New line"),
+    ("↑ ↓", "History"),
+    ("Ctrl+R", "Search history"),
+    ("Ctrl+G", "Edit in $EDITOR"),
+    ("Alt+P", "Switch model"),
+    ("Esc", "Stop task"),
+    ("Esc Esc", "Clear draft"),
+    ("Ctrl+O", "Command output"),
+    ("Ctrl+V", "Paste an image"),
+    ("PgUp/PgDn", "Scroll"),
+    ("Ctrl+F", "Search chat"),
+    ("Alt+↑ ↓", "Your messages"),
+    ("Ctrl+L", "Redraw"),
+    ("Ctrl+D", "Quit"),
+];
+pub(super) fn shortcuts(ui: Ui, width: usize, quick: bool) -> Vec<String> {
+    let entries = if quick { QUICK } else { HELP };
+    let key = entries
+        .iter()
+        .map(|(key, _)| key.width())
+        .max()
+        .unwrap_or(0)
+        + 1;
     let cell = key
-        + HELP
+        + entries
             .iter()
             .map(|(_, label)| label.width())
             .max()
             .unwrap_or(0)
         + 3;
     let cols = (width / cell).clamp(1, 3);
-    let rows = HELP.len().div_ceil(cols);
+    let rows = entries.len().div_ceil(cols);
     (0..rows)
-        .map(|row| {
-            let mut s = String::new();
-            for &(name, desc) in HELP.iter().skip(row).step_by(rows) {
-                s += &format!(
-                    "  {name}{}{desc}{}",
-                    " ".repeat(key - name.width()),
-                    " ".repeat(cell - key - 2 - desc.width())
-                );
+        .map(|r| {
+            let mut line = String::new();
+            for &(name, desc) in entries.iter().skip(r).step_by(rows) {
+                let name = fit(name, width.saturating_sub(2));
+                line += "  ";
+                line += &ui.paint(Accent, &name);
+                line += &" ".repeat(key - name.width());
+                let desc = fit(desc, width.min(cell).saturating_sub(key + 2));
+                line += &ui.paint(Dim, &desc);
+                if cols > 1 {
+                    line += &" ".repeat(cell - key - 2 - desc.width());
+                }
             }
-            s.trim_end().to_owned()
+            line.trim_end().to_owned()
         })
         .collect()
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quick_help_keeps_the_conversation_visible() {
+        let ui = Ui::new(Default::default());
+        for (width, rows) in [(99, 6), (79, 9), (40, 18)] {
+            let lines = shortcuts(ui, width, true);
+            assert_eq!(lines.len(), rows);
+            assert!(lines.iter().all(|s| clean(s).width() <= width));
+            assert!(lines.join("\n").contains("Ctrl+O"));
+        }
+        assert!(shortcuts(ui, 99, false).join("\n").contains("Alt+Y"));
+    }
     #[test]
     fn osc_luminance() {
         assert_eq!(parse("11;rgb:ffff/ffff/ffff"), Some(true));

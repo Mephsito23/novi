@@ -23,13 +23,23 @@ pub(super) struct Picker {
 async fn open(
     title: &str,
     subtitle: &str,
-    rows: Vec<(String, String)>,
+    mut rows: Vec<(String, String)>,
     current: &str,
     mode: Mode,
 ) -> Result<Option<String>> {
     let _guard = DIALOG.lock().await;
     let (tx, rx) = oneshot::channel();
-    let selected = rows.iter().position(|r| r.0 == current).unwrap_or_default();
+    let selected = rows.iter().position(|r| r.0 == current);
+    if mode == Mode::Fixed
+        && let Some(i) = selected
+    {
+        let desc = &mut rows[i].1;
+        if !desc.is_empty() {
+            desc.push_str(" · ");
+        }
+        desc.push_str("current");
+    }
+    let selected = selected.unwrap_or_default();
     let picker = Picker {
         title: single(title),
         subtitle: single(subtitle),
@@ -341,7 +351,7 @@ impl Picker {
             };
             lines.push(ui.paint(Dim, &fit(&format!("  {hint}"), w)));
         }
-        screen.draw(lines, y, x, w, h)
+        screen.draw(lines, y, x, w, h, None)
     }
 }
 #[test]

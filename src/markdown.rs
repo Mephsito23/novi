@@ -1,7 +1,6 @@
 //! Full-screen rendering after the reply is complete. During streaming the
 //! incremental renderer paints a temporary preview without waiting for tables.
 use crate::style::{Tone::*, Ui, clean};
-use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 fn cells(s: &str) -> Vec<String> {
@@ -39,13 +38,17 @@ fn delimiter(line: &str, n: usize) -> bool {
             c.len() >= 3 && c.bytes().all(|b| b == b'-')
         })
 }
-fn table(ui: Ui, rows: &[Vec<String>], width: usize) -> Vec<String> {
+fn table(ui: Ui, rows: &[Vec<String>], align: &[String], width: usize) -> Vec<String> {
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| row.iter().map(|cell| inline(ui, cell)).collect())
+        .collect();
     let n = rows[0].len();
     let budget = width.saturating_sub(3 * n + 1);
     let mut widths = vec![2; n];
-    for row in rows {
+    for row in &rows {
         for (w, c) in widths.iter_mut().zip(row) {
-            *w = (*w).max(c.width());
+            *w = (*w).max(clean(c).width());
         }
     }
     // Allocate short columns first, then share the remaining cells.
@@ -78,20 +81,30 @@ fn table(ui: Ui, rows: &[Vec<String>], width: usize) -> Vec<String> {
             .collect();
         for k in 0..parts.iter().map(Vec::len).max().unwrap_or(1) {
             let mut line = ui.paint(Rule, "│");
-            for (p, &w) in parts.iter().zip(&widths) {
+            for ((p, &w), align) in parts.iter().zip(&widths).zip(align) {
                 let cell = p.get(k).map_or("", String::as_str);
-                line.push(' ');
+                let padding = w.saturating_sub(clean(cell).width());
+                let left = if i == 0 && !align.contains(':') {
+                    padding / 2
+                } else if !align.ends_with(':') {
+                    0
+                } else if align.starts_with(':') {
+                    padding / 2
+                } else {
+                    padding
+                };
+                line += &" ".repeat(left + 1);
                 line += &if i == 0 {
                     ui.paint(Bold, cell)
                 } else {
                     cell.into()
                 };
-                line += &" ".repeat(w.saturating_sub(cell.width()) + 1);
+                line += &" ".repeat(padding - left + 1);
                 line += &ui.paint(Rule, "│");
             }
             out.push(line);
         }
-        if i == 0 {
+        if i + 1 < rows.len() {
             out.push(border("├", "┼", "┤"));
         }
     }
@@ -102,28 +115,7 @@ pub fn avoid_break(a: &str, b: &str) -> bool {
     "（【《「『〈〔“‘([{「".contains(a) || "。，、！？：；）》】」』〉〕”’…,.!?;:)]}".contains(b)
 }
 fn chunks(s: &str, width: usize) -> Vec<String> {
-    let mut rows = vec![];
-    let mut current = String::new();
-    let mut col = 0;
-    for g in s.graphemes(true) {
-        if col + g.width() > width && !current.is_empty() {
-            let mut next = String::new();
-            if let Some((i, prev)) = current.grapheme_indices(true).next_back()
-                && i > 0
-                && avoid_break(prev, g)
-                && prev.width() + g.width() <= width
-            {
-                next = current.split_off(i);
-            }
-            rows.push(current);
-            current = next;
-            col = current.width();
-        }
-        current += g;
-        col += g.width();
-    }
-    rows.push(current);
-    rows
+    crate::tui::wrap(s, width)
 }
 use std::sync::LazyLock;
 use syntect::{easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet};
@@ -229,11 +221,7 @@ fn inline(ui: Ui, s: &str) -> String {
                 Tag::Strong => styles.push("1"),
                 Tag::Emphasis => styles.push("3"),
                 Tag::Strikethrough => styles.push("9"),
-                Tag::Heading { .. } => styles.push(if ui.light() {
-                    "1;38;5;62"
-                } else {
-                    "1;38;5;141"
-                }),
+                Tag::Heading { .. } => styles.push(crate::style::sgr(Accent, ui.light())),
                 Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
                     let url = clean(&dest_url);
                     if ui.live && web_url(&url) {
@@ -295,7 +283,6 @@ pub(crate) fn layout(
         if let Some(marker) = code {
             if closes(trimmed, marker) {
                 code = None;
-                result.push(ui.paint(Rule, "──"));
             } else {
                 result.push(highlight(ui, &mut parser, s));
             }
@@ -305,7 +292,6 @@ pub(crate) fn layout(
             let lang = info.split_whitespace().next().unwrap_or_default();
             code = Some(marker);
             parser = highlighter(ui, lang);
-            result.push(ui.paint(Rule, &format!("── {lang}")));
             continue;
         }
         if s.contains('|') && i < lines.len() {
@@ -313,6 +299,7 @@ pub(crate) fn layout(
             let n = header.len();
             if n * 5 < width && delimiter(lines[i], n) {
                 i += 1;
+                let align = cells(lines[i - 1]);
                 let mut rows = vec![header];
                 while i < lines.len() && lines[i].contains('|') {
                     let row = cells(lines[i]);
@@ -322,7 +309,7 @@ pub(crate) fn layout(
                     rows.push(row);
                     i += 1;
                 }
-                result.extend(table(ui, &rows, width));
+                result.extend(table(ui, &rows, &align, width));
                 continue;
             }
         }
@@ -443,6 +430,32 @@ mod tests {
         assert!(s.contains("\x1b]8;;https://example.org") && !s.contains("\x1b]8;;file:"));
         assert!(clean(&s).starts_with("bold em gone * link"));
         assert!(!inline(ui, "&#27;]52;c;secret&#7;").contains('\x1b'));
+    }
+    #[test]
+    fn inline_table_cells() {
+        let mut ui = Ui::new(Default::default());
+        ui.live = true;
+        let source = "| who | value |\n| --- | ---: |\n| **完成** | `x` |\n| [doc](https://example.org) | ~~gone~~ |";
+        for w in [28, 80] {
+            let out = render(ui, source, w);
+            assert!(out.contains("\x1b]8;;https://example.org") && out.contains("\x1b[9m"));
+            assert!(!clean(&out).contains("**") && !clean(&out).contains("`x`"));
+            assert!(clean(&out).lines().all(|line| line.width() <= w), "{out}");
+        }
+    }
+    #[test]
+    fn terminal_table_rules_and_fences_do_not_change_code() {
+        let ui = Ui::new(Default::default());
+        let md =
+            "| a | b |\n| --- | ---: |\n| hello | 2 |\n| hi | 10 |\n\n```rust\nlet x = 1;\n```";
+        let out = clean(&render(ui, md, 80));
+        assert_eq!(out.matches('├').count(), 3);
+        assert!(
+            out.contains("│   a   │  b │") && out.contains("│ hello │  2 │"),
+            "{out}"
+        );
+        assert!(!out.contains("── rust") && out.contains("let x = 1;"));
+        assert_eq!(blocks(md), [("rust", "let x = 1;".into())]);
     }
     #[test]
     fn table_and_code() {

@@ -94,6 +94,7 @@ pub(super) struct Screen {
     width: usize,
     offset: usize,
     last: Vec<String>,
+    held: Option<Vec<String>>,
     cursor: Option<(usize, usize)>,
     groups: VecDeque<super::tools::Group>,
     pub live_tool: String,
@@ -129,6 +130,7 @@ impl Screen {
             width: 0,
             offset: 0,
             last: Vec::new(),
+            held: None,
             cursor: None,
             groups: VecDeque::new(),
             live_tool: String::new(),
@@ -157,6 +159,28 @@ impl Screen {
         };
         screen.enter()?;
         Ok(screen)
+    }
+    // Only freeze visible rows. The bounded scrollback keeps receiving the
+    // original events, so releasing never replays a tool or drops new lines.
+    pub fn hold(&mut self, enabled: bool) {
+        if enabled && self.held.is_none() {
+            // A command can finish between paints. Snapshot the committed log, not
+            // the last frame (which may still show a running command or a preview).
+            let width = crate::style::size().0.max(1);
+            let mut rows: Vec<_> = self
+                .log
+                .iter()
+                .rev()
+                .flat_map(|entry| entry.rsplit('\n'))
+                .flat_map(|line| wrap(line, width).into_iter().rev())
+                .skip(self.offset)
+                .take(self.visible)
+                .collect();
+            rows.reverse();
+            self.held = Some(rows);
+        } else if !enabled && self.held.take().is_some() {
+            self.dirty = true;
+        }
     }
     pub fn redraw(&mut self) {
         self.last.clear();
@@ -249,7 +273,10 @@ impl Screen {
         if raw.is_empty() {
             return;
         }
-        self.append("\n");
+        self.append(&format!(
+            "{}\n\n",
+            self.ui.paint(crate::style::Tone::Rule, " │")
+        ));
         let at = self.log.len() - 1;
         let rendered = crate::markdown::render(
             self.ui,
@@ -284,6 +311,7 @@ impl Screen {
         self.dirty = true;
     }
     pub fn clear(&mut self) {
+        self.hold(false);
         self.bottom();
         self.earlier.clear();
         self.replies.clear();
@@ -297,6 +325,17 @@ impl Screen {
         self.expanded = false;
         self.find_text(None);
         self.redraw();
+    }
+    pub fn live_tail(&self, limit: usize) -> &str {
+        if limit == 0 {
+            return "";
+        }
+        let text = self.live_tool.trim_end_matches('\n');
+        let start = text
+            .rmatch_indices('\n')
+            .nth(limit.min(4) - 1)
+            .map_or(0, |(i, _)| i + 1);
+        &text[start.max(text.ceil_char_boundary(text.len().saturating_sub(40000)))..]
     }
     pub fn running(&self) -> bool {
         self.groups.back().is_some_and(|g| g.running)
@@ -321,7 +360,10 @@ impl Screen {
             .back()
             .is_none_or(|g| !g.running && g.at + 1 != self.log.len())
         {
-            self.append("\n");
+            self.append(&format!(
+                "{}\n\n",
+                self.ui.paint(crate::style::Tone::Rule, " │")
+            ));
             let mut group = super::tools::Group::default();
             group.at = self.log.len() - 1;
             self.groups.push_back(group);
@@ -515,6 +557,7 @@ impl Screen {
         x: usize,
         width: usize,
         height: usize,
+        search_footer: Option<&crate::ui::Footer>,
     ) -> io::Result<()> {
         let height = height.max(1);
         if editor.len() > height {
@@ -571,31 +614,26 @@ impl Screen {
             let preview_len = self.preview.len() + self.summary_preview.len();
             if preview_len != self.preview_len {
                 let body = crate::markdown::render(self.ui, &self.preview, width);
+                let separator = self.ui.paint(crate::style::Tone::Rule, " │");
                 self.rendered_preview = self
                     .summary_preview
                     .lines()
+                    .chain((!body.is_empty()).then_some(separator.as_str()))
                     .chain(body.lines())
                     .flat_map(|s| wrap(s, width))
                     .collect();
                 self.preview_len = preview_len;
             }
             let preview = &self.rendered_preview;
-            if !self.live_tool.is_empty() {
-                let start = if self.expanded {
-                    0
+            // Folded output lives below the active command. Search still needs its rows.
+            if self.expanded || self.find.is_some() {
+                let output = if self.expanded {
+                    &self.live_tool
                 } else {
-                    self.live_tool
-                        .trim_end_matches('\n')
-                        .rmatch_indices('\n')
-                        .nth(3)
-                        .map_or(0, |(i, _)| i + 1)
-                        .max(
-                            self.live_tool
-                                .ceil_char_boundary(self.live_tool.len().saturating_sub(40000)),
-                        )
+                    self.live_tail(4)
                 };
-                for line in self.live_tool[start..].lines() {
-                    extra.extend(wrap(&format!(" │  {line}"), width));
+                for line in output.lines() {
+                    extra.extend(wrap(&format!(" │    {line}"), width));
                 }
             }
             let len = self.rows.len() + preview.len() + extra.len();
@@ -638,15 +676,13 @@ impl Screen {
                 } else {
                     self.anchor_hit = None;
                 }
-                if let Some(hint) = editor.last_mut() {
-                    *hint = fit(
-                        &format!(
-                            "   {} of {} matches · Enter/n older · N newer · Esc close",
-                            self.matches.saturating_sub(self.hit),
-                            self.matches
-                        ),
-                        width,
+                if let (Some(footer), Some(hint)) = (search_footer, editor.last_mut()) {
+                    let notice = format!(
+                        "{} of {} matches · Enter/n older · N newer · Esc close",
+                        self.matches.saturating_sub(self.hit),
+                        self.matches
                     );
+                    *hint = footer.layout(self.ui, width, false, Some(&notice), false).0;
                 }
             }
             self.offset = self.offset.min(len.saturating_sub(available));
@@ -698,6 +734,13 @@ impl Screen {
                     &format!("  ↓ {} newer lines · End for latest", self.offset),
                     width,
                 );
+            }
+            if let Some(held) = &self.held {
+                lines = held
+                    .iter()
+                    .skip(held.len().saturating_sub(available))
+                    .cloned()
+                    .collect();
             }
             lines.resize(available, String::new());
             lines.extend(editor);

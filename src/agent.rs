@@ -125,12 +125,12 @@ impl Agent {
                 .context("session path isn't UTF-8")?,
         )?;
         model.set_context(context);
-        if ui.live {
+        if ui.live && !crate::tui::active() {
             ui.notice(&format!(
                 "{} · session {}",
                 model.config.model, session.info.id
             ));
-        } else {
+        } else if !ui.live {
             crate::tui::line!(
                 "model: {} | session: {}",
                 crate::style::single(&model.config.model),
@@ -433,27 +433,38 @@ impl Agent {
                 let mut published = false;
                 let activity = self.ui.activity("Thinking");
                 let mut deltas = events::Deltas::default();
-                let request = self.model.call(input, &mut ongoing, |delta| {
-                    if matches!(delta, crate::model::Delta::Text(_)) {
-                        activity.stop();
-                    }
-                    if events::active() {
-                        deltas.push(&self.model, delta)?;
-                    } else {
-                        match delta {
-                            crate::model::Delta::Reasoning(s) => crate::tui::summary(s, false),
-                            crate::model::Delta::Text(text) => {
-                                if !crate::acp::active() {
-                                    published |=
-                                        !text.is_empty() && !crate::tui::active() && self.ui.tty;
-                                    preview.show(text)?;
+                let before_send = remaining;
+                let request =
+                    self.model
+                        .call(input, &mut ongoing, &mut remaining, |model, delta| {
+                            if matches!(delta, crate::model::Delta::Text(_)) {
+                                activity.stop();
+                            }
+                            if events::active() {
+                                deltas.push(model, delta)?;
+                            } else {
+                                match delta {
+                                    crate::model::Delta::Reasoning(s) => {
+                                        crate::tui::summary(s, false)
+                                    }
+                                    crate::model::Delta::Text(text) => {
+                                        if !crate::acp::active() {
+                                            published |= !text.is_empty()
+                                                && !crate::tui::active()
+                                                && self.ui.tty;
+                                            preview.show(text)?;
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
-                    Ok(())
-                });
+                            Ok(())
+                        });
                 let result = activity.wait(request).await;
+                self.session.info.turns = self
+                    .session
+                    .info
+                    .turns
+                    .saturating_add((before_send - remaining) as u64);
                 published |= deltas.published();
                 if let Ok(response) = &result
                     && events::active()
@@ -831,16 +842,20 @@ impl Agent {
             },
         )?;
         let mut parts = Vec::new();
-        for prompt in plan.prompts {
+        let mut prompts = plan.prompts.into_iter();
+        while let Some(prompt) = prompts.next() {
             self.check_budget()?;
             let cap = prompt.cap(self.model.config.context_window);
             *remaining -= 1;
             self.model.config.authorize().await?;
+            let extra = (*remaining).saturating_sub(prompts.len() + 1);
+            let mut retries_left = extra;
             let result = self
                 .ui
                 .activity("Compacting context")
-                .wait(self.model.summarize(prompt.input, cap))
+                .wait(self.model.summarize(prompt.input, cap, &mut retries_left))
                 .await;
+            *remaining -= extra - retries_left;
             if let Ok(response) = &result {
                 self.account(&response.usage);
                 self.session.save_info()?;
@@ -954,6 +969,16 @@ fn input_tokens(usage: &Value) -> u64 {
 impl crate::session::Info {
     pub(crate) fn account(&mut self, usage: &Value, cfg: &Config) {
         let context = input_tokens(usage);
+        if let Err(e) = self.record_usage(
+            &cfg.model,
+            context,
+            usage["input_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .unwrap_or_default(),
+            usage["output_tokens"].as_u64().unwrap_or_default(),
+        ) {
+            crate::tui::line!("novi: could not save usage breakdown: {e}");
+        }
         self.input_tokens = self.input_tokens.saturating_add(context);
         self.cached_tokens = self.cached_tokens.saturating_add(
             usage["input_tokens_details"]["cached_tokens"]

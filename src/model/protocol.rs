@@ -4,6 +4,86 @@ use super::*;
 use crate::config::Provider;
 use std::collections::BTreeMap;
 
+pub(super) fn rejects_stream_options(error: &Value) -> bool {
+    if let Some(param) = error["param"].as_str().filter(|p| !p.is_empty()) {
+        return param.split(['.', '[']).next() == Some("stream_options");
+    }
+    let message = error["message"]
+        .as_str()
+        .or_else(|| error.as_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    message
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|w| w == "stream_options")
+        && [
+            "not supported",
+            "unsupported",
+            "unknown",
+            "invalid",
+            "unrecognized",
+            "unexpected",
+            "not allowed",
+            "not permitted",
+            "does not support",
+            "extra inputs",
+        ]
+        .iter()
+        .any(|p| message.contains(p))
+}
+
+// Mistral requires nine alphanumeric characters. Map only the wire copy,
+// after continuation lookup, preserving original IDs in the local transcript.
+pub(super) fn mistral_ids(body: &mut Value, host: &str) {
+    use sha2::{Digest, Sha256};
+    let name = body["model"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let slug = name.rsplit('/').next().unwrap_or_default();
+    if !host.ends_with(".mistral.ai")
+        && !["mistral", "codestral", "devstral", "ministral", "pixtral"]
+            .iter()
+            .any(|s| slug.starts_with(s))
+    {
+        return;
+    }
+    let mut ids = BTreeMap::<String, String>::new();
+    let mut used = HashSet::new();
+    let mut convert = |v: &mut Value| {
+        let Some(raw) = v.as_str() else {
+            return;
+        };
+        let mapped = ids.entry(raw.to_owned()).or_insert_with(|| {
+            let mut id: String = raw
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(9)
+                .collect();
+            if id.len() < 9 {
+                id.push_str(&format!("{:x}", Sha256::digest(raw))[..9 - id.len()]);
+            }
+            while !used.insert(id.clone()) {
+                id = format!("{:x}", Sha256::digest(format!("{id}x")))[..9].to_owned();
+            }
+            id
+        });
+        *v = mapped.clone().into();
+    };
+    if let Some(messages) = body["messages"].as_array_mut() {
+        for msg in messages {
+            if let Some(calls) = msg["tool_calls"].as_array_mut() {
+                for c in calls {
+                    convert(&mut c["id"]);
+                }
+            }
+            if msg["role"] == "tool" {
+                convert(&mut msg["tool_call_id"]);
+            }
+        }
+    }
+}
+
 pub fn request(body: &Value, provider: Provider) -> Result<Value> {
     let anth = provider == Provider::Anthropic;
     let mut messages: Vec<Value> = vec![];
@@ -116,7 +196,19 @@ pub fn request(body: &Value, provider: Provider) -> Result<Value> {
             req["reasoning_effort"] = body["reasoning"]["effort"].clone();
         }
         if !body["max_output_tokens"].is_null() {
-            req["max_completion_tokens"] = body["max_output_tokens"].clone();
+            let model = body["model"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let slug = model.rsplit('/').next().unwrap_or_default();
+            let modern = ["o1", "o3", "o4", "gpt-5", "gpt-6"]
+                .iter()
+                .any(|p| slug.starts_with(p));
+            req[if modern {
+                "max_completion_tokens"
+            } else {
+                "max_tokens"
+            }] = body["max_output_tokens"].clone();
         }
     }
     if let Some(t) = body["tools"].get(0) {
@@ -459,6 +551,7 @@ impl Parts {
                 )
             });
         Ok(Response {
+            streamed: false,
             continuation,
             cache: None,
             prior_usage: vec![],

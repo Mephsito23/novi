@@ -149,12 +149,53 @@ impl Session {
         let title = escape(&self.info.title);
         let mut out = format!(
             r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="default-src 'none';img-src data:;style-src 'unsafe-inline'"><title>{title}</title><style>
-:root{{color-scheme:light dark;font:16px/1.6 system-ui}}body{{max-width:52rem;margin:3em auto;padding:0 1em;overflow-wrap:anywhere}}article{{border-top:1px solid #8885;padding:1em 0}}time,small,figcaption{{opacity:.7;font-size:.82em}}time{{float:right}}details,pre,blockquote{{background:#8881;padding:.65em 1em;border-radius:.6em}}summary{{cursor:pointer}}pre{{white-space:pre-wrap}}code{{font-size:.94em}}table{{border-collapse:collapse}}td,th{{border:1px solid #8886;padding:.35em .7em}}img{{max-width:100%}}h1,h2,h3{{line-height:1.25}}a{{color:light-dark(#4851ba,#aeb6ff)}}</style><main><h1>{title}</h1><p>{} · {} model calls · {} in · {} out</p>"#,
+:root{{color-scheme:light dark;font:16px/1.6 system-ui}}body{{max-width:52rem;margin:3em auto;padding:0 1em;overflow-wrap:anywhere}}dl{{display:grid;grid-template-columns:repeat(auto-fit,minmax(9rem,1fr));gap:.6rem}}dl div{{padding:.65rem;background:#8881;border-radius:.55rem}}dt{{font-size:.8rem;opacity:.8}}dd{{margin:0;font-weight:bold; font-variant-numeric:tabular-nums}}article{{border-top:1px solid #8885;padding:1em 0}}time,small,figcaption{{opacity:.7;font-size:.82em}}time{{float:right}}details,pre,blockquote{{background:#8881;padding:.65em 1em;border-radius:.6em}}summary{{cursor:pointer}}pre{{white-space:pre-wrap}}code{{font-size:.94em}}table{{border-collapse:collapse}}td,th{{border:1px solid #8886;padding:.35em .7em}}img{{max-width:100%}}h1,h2,h3{{line-height:1.25}}a{{color:light-dark(#4851ba,#aeb6ff)}}</style><main><h1>{title}</h1><p>{} · {} model calls · {} in · {} out</p>"#,
             escape(&self.info.model),
             self.info.calls(),
             self.info.input_tokens,
             self.info.output_tokens
         );
+        let info = &self.info;
+        let cache = if info.input_tokens > 0 {
+            format!(
+                "{:.1}%",
+                100. * info.cached_tokens as f64 / info.input_tokens as f64
+            )
+        } else {
+            "–".into()
+        };
+        let cost = info
+            .cost_usd
+            .map_or_else(|| "unknown".into(), |v| format!("${v:.4}"));
+        let effort = info
+            .selection
+            .as_ref()
+            .and_then(|s| s.effort.as_deref())
+            .unwrap_or("default");
+        let folder = info
+            .cwd
+            .as_ref()
+            .map(|dir| dir.to_string_lossy())
+            .unwrap_or_default();
+        out += &format!(
+            "<p>Effort {} · {} · Started {}</p><dl>",
+            escape(effort),
+            escape(&folder),
+            info.created_at.format("%Y-%m-%d %H:%M UTC")
+        );
+        for (label, value) in [
+            ("Model calls", info.calls().to_string()),
+            ("Tool calls", info.tool_calls.to_string()),
+            ("Context edits", info.context_edits.to_string()),
+            ("Input tokens", info.input_tokens.to_string()),
+            ("Cached", cache),
+            ("Cache writes", info.cache_write_tokens.to_string()),
+            ("Output tokens", info.output_tokens.to_string()),
+            ("Cost (USD)", cost),
+        ] {
+            out += &format!("<div><dt>{label}</dt><dd>{value}</dd></div>");
+        }
+        out += "</dl>";
         let mut calls = std::collections::HashMap::new();
         let mut result = Ok(());
         self.visit_history(|item| {

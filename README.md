@@ -16,16 +16,20 @@ printf '总结项目结构\n' | ./target/debug/novi -p -  # 从 stdin 读到 EOF
 printf '解释 Rust 的 Result' | ./target/debug/novi
 ```
 
+单次任务的选项可以放在正文前后，例如 `novi -p '分析项目' --json --model demo`、`echo hello | novi -p - --json`。`novi skills` 执行本地子命令，`novi -p skills` 将 `skills` 当作任务发送。要把形似选项的词原样发给模型，请整体引用任务或先加 `--`，例如 `novi -p -- 解释 --model 和 --json`。不要把不可信文本拆成多个命令行参数，尤其是 `--yes`。
+
 传入任务时，stdin、stdout、stderr 均连接终端且支持全屏交互才会进入持续对话。`-p`、输入管道、带任务重定向输出或关闭动态显示时仍按单次任务执行。全屏模式下，启动参数走与输入框相同的处理流程。`novi '/help'` 显示本地帮助，`novi '!!pwd'` 会请求本地执行授权，项目内的图片路径也会作为附件。脚本请使用 `-p`，此时 `!`、`!!` 前缀作为任务文本发送，模型请求的 Bash 命令没有授权时会被拒绝。
 
 ## 终端界面
 
-运行 `cargo run -q` 进入对话。支持终端交互时，novi 使用独立的终端屏幕，对话在上方滚动，活动提示、输入框和页脚固定在底部。屏幕回看区最多保留 100,000 行。正常退出时恢复原有终端，回写最近的对话（最多 5,000 行），并给出会话的累计输入、输出、已知费用和恢复命令。欢迎区显示版本、工作目录、Bash 授权模式、模型、协议、主机和凭据来源，不显示密钥值。输入栏下方显示模型、已配置的推理强度和快捷键。收到模型用量后，页脚显示最近一次任务请求的输入 Token 数。这个值与累计用量分开统计。已知窗口时显示占用条或百分比，空间足够且有费用数据时显示累计费用。
+Markdown 表格单元格支持强调、行内代码、删除线和安全的网页链接。按可见字符宽度折行，行间画分隔线。没有显式对齐标记时表头居中、正文左对齐；分隔行的冒号可以指定左对齐、居中或右对齐。全屏中围栏代码直接显示高亮正文，不另占行显示围栏和语言名。
+
+运行 `cargo run -q` 进入对话。支持终端交互时，novi 使用独立的终端屏幕，对话在上方滚动，活动提示、输入框和页脚固定在底部。屏幕回看区最多保留 100,000 行。正常退出时恢复原有终端，回写最近的对话（最多 5,000 行），并给出会话的累计输入、输出、已知费用和恢复命令。欢迎区显示版本、工作目录、Bash 授权模式、模型、协议、主机和凭据来源，不显示密钥值。输入栏下方显示模型、已配置的推理强度和快捷键。收到模型用量后，页脚显示最近一次任务请求的输入 Token 数。这个值与累计用量分开统计。已知窗口时显示占用条或百分比，空间足够且有费用数据时显示累计费用。搜索和临时提示会优先缩短用量条，再按需隐藏部分页脚信息。全屏对话的完成行只列结果和耗时，累计用量见 `/usage`。
 
 | 按键 | 作用 |
 | --- | --- |
-| `/` | 按前缀和内部子串筛选命令，↑↓ 或 Ctrl+P/N 选择，Tab 填入，Enter 确认，Esc 收起。在光标处补全命令时保留后面的参数 |
-| `?` | 空输入时打开自适应多列帮助，↑↓ 或 PgUp/PgDn 翻页，Esc 或 `?` 关闭 |
+| `/` | 菜单滚动时尽量让选中项居中。只输入 `/` 时隐藏别名，继续输入仍可匹配。按前缀和内部子串筛选命令，↑↓ 或 Ctrl+P/N 选择，Tab 填入，Enter 确认，Esc 收起。在光标处补全命令时保留后面的参数 |
+| `?` | 空输入时显示 18 个常用快捷键，按宽度排成一至三列。空间不足时 ↑↓ 或 PgUp/PgDn 翻页，Esc 或 `?` 关闭。完整编辑键位见 `/help` |
 | ↑ ↓、Ctrl+P/N、Ctrl+R | 多行草稿先按显示列上下移动，到边界后浏览历史。Ctrl+R 打开历史选择器，输入筛选、PgUp/PgDn 翻页、Enter 放回输入框，Esc 保留原稿。多行输入显示首行和剩余行数，选中后按 ↑ 可找回被替换的草稿 |
 | PgUp / PgDn、滚轮、End | 翻阅对话，End 返回最新位置 |
 | Ctrl+F | 搜索对话和当前可见的工具预览，高亮匹配项并显示当前序号和总数。修改搜索词时保留原位置的匹配，否则选上一个，越界循环。Enter、Ctrl+F、Ctrl+P/N 或 ↑↓ 跳转后可用 n/N 向前或向后找，Esc 退出 |
@@ -76,7 +80,7 @@ printf '解释 Rust 的 Result' | ./target/debug/novi
 
 全屏界面在流式预览、回复完成和历史回放时共用 Markdown 渲染。标题、粗体、斜体、删除线、链接、嵌套引用、列表、任务列表、分隔线、表格及多层围栏代码会在接收期间显示。终端宽度改变时用原文重新排版，表格太宽时保留原文。安全的 HTTP 和 HTTPS 链接使用 OSC 8，同时显示目标地址。围栏代码用 syntect 识别多行注释、字符串和语法作用域。TS/TSX 复用 JavaScript 语法。未知语言及超过 8192 字节的单行使用普通代码色。
 
-工具获准启动时就加入命令组，完成或停止后就地更新。停止不代表已回滚副作用。工具运行时单独计时，换行或回车都会刷新已脱敏的预览。Ctrl+O 可立即展开运行中或已结束的命令捕获内容，最多 4 MB。新记录通过 `history.jsonl` 中的 `output_file` 关联本会话内的输出文件，分支复制对应文件，恢复后展开时读取。旧记录、已清理的文件或无效引用使用日志摘录。文件引用不会进入模型请求。连续命令聚合为读取、搜索、列目录和其他命令的计数，失败时显示命令和末尾输出。分类只用于显示。授权提示仍展示完整命令。命令前留空格可按普通文本发送。`!command` 在本地执行，结果随下一条消息发送。`!!command` 只在终端显示，不写入会话、输入历史或逐命令输出文件。两种方式均沿用 Bash 确认和环境限制，私有模式不会隔离命令本身的文件和网络副作用。
+工具获准启动时就加入命令组，完成或停止后就地更新。折叠时对话区只列运行摘要，活动区显示命令、耗时和最多四行实时输出。展开后命令和输出移到对话区。停止不代表已回滚副作用。工具运行时单独计时，换行或回车都会刷新已脱敏的预览。Ctrl+O 可立即展开运行中或已结束的命令捕获内容，最多 4 MB。新记录通过 `history.jsonl` 中的 `output_file` 关联本会话内的输出文件，分支复制对应文件，恢复后展开时读取。旧记录、已清理的文件或无效引用使用日志摘录。文件引用不会进入模型请求。连续命令聚合为读取、搜索、列目录和其他命令的计数，失败时显示命令和末尾输出。分类只用于显示。授权提示仍展示完整命令。命令前留空格可按普通文本发送。`!command` 在本地执行，结果随下一条消息发送。`!!command` 只在终端显示，不写入会话、输入历史或逐命令输出文件。两种方式均沿用 Bash 确认和环境限制，私有模式不会隔离命令本身的文件和网络副作用。
 
 设置 `NO_COLOR=1`、`TERM=dumb` 或在 Unix 上未设置 `TERM` 时，使用原有的纯文本输入和状态行。stderr 不是终端时不启用交互编辑器或动态显示。重定向 stdout 保留最终答案的原始 Markdown，不插入界面装饰。
 
@@ -86,7 +90,7 @@ printf '解释 Rust 的 Result' | ./target/debug/novi
 
 在 `~/.novi/config.json` 顶层可设置 `"context_bar": "wide"`（默认）、`"line"`（短线）或 `"block"`（块状）。填充按未取整的比例计算，线条达到 0.5% 时至少亮一格。窗口为 922,000 时，389 和 506 个输入 Token 都显示 0%，空间足够时旁边的数字会随请求更新。
 
-编辑上下文后，如有上次的实际输入量和窗口大小，页脚暂时用 `≈` 显示[编辑后的估算](src/context.rs)。文本按编辑前后 JSON 字符数的比例缩放，排除图片数据，每张图片约计 1,500 Token。连续编辑以上次估算为基准。下一次主请求返回后，恢复使用服务报告的用量。此估算只用于显示。手动编辑和模型编辑分别标明来源，显示 Token 差额、相对变化和图片数量变化。已知窗口、占用变化超过 0.5 个百分点且空间足够时，进度条会移到输入框上方演示变化，再回到页脚。按键可跳过动画。`/status` 可查看最近报告的实际输入量、窗口大小和会话累计用量。
+编辑上下文后，如有上次的实际输入量和窗口大小，页脚暂时用 `≈` 显示[编辑后的估算](src/context.rs)。文本按编辑前后 JSON 字符数的比例缩放，排除图片数据，每张图片约计 1,500 Token。连续编辑以上次估算为基准。下一次主请求返回后，恢复使用服务报告的用量。此估算只用于显示。手动编辑和模型编辑分别标明来源，显示 Token 差额、相对变化和图片数量变化。已知窗口、占用变化超过 0.5 个百分点且空间足够时，进度条会移到输入框上方演示变化，再回到页脚。动画期间保留已完成的对话记录，隐藏普通活动行，模型和工具继续运行。若任务已经结束，输入框提示可以直接键入跳过动画。动画结束后按原顺序显示编辑记录和新内容。按键可跳过动画，需要确认时立即显示提示。`/status` 可查看最近报告的实际输入量、窗口大小和会话累计用量。
 
 ## 会话管理
 
@@ -152,7 +156,7 @@ novi sessions restore ID
 | `/mouse [on/off]` | 开关鼠标捕获；关闭后可用终端原生选择复制 |
 | `/context` | 在终端编辑器中打开当前会话的 `transcript.json`，纯文本模式下只读查看 |
 | `/context show` | 在对话内只读查看会话路径、用量及上下文，隐藏加密推理项 |
-| `/export [文件名]` | 全屏默认在当前目录新建 `novi-会话ID.html`，按时间展示 Markdown、图片快照和可折叠的工具记录与推理摘要。工具输出优先读本会话的脱敏归档，归档缺失或引用无效时使用历史摘录。超过 400 行保留首尾各 200 行，标明省略行数。原始 HTML 会转义，不自动加载远程图片。用 `/export notes.md` 保存 Markdown，`/export -` 直接输出。已有文件不会被覆盖 |
+| `/export [文件名]` | 全屏默认在当前目录新建 `novi-会话ID.html`，按时间展示 Markdown、图片快照和可折叠的工具记录与推理摘要。工具输出优先读本会话的脱敏归档，归档缺失或引用无效时使用历史摘录。超过 400 行保留首尾各 200 行，标明省略行数。原始 HTML 会转义，不自动加载远程图片。用 `/export notes.md` 或 `.markdown` 保存 Markdown，`/export -` 将 Markdown 写到 stdout，其他文件名默认导出 HTML。支持 `~/`，已有文件不会被覆盖。HTML 汇总工作目录、起始时间、模型、推理等级、调用次数、缓存占比和费用等信息，分享前请检查路径和内容 |
 | `/delete` | 确认后将当前会话移到回收站 |
 | `/theme auto\|dark\|light` | 打开选择器或直接设置并保存主题 |
 | `/help`、`/exit` | 查看帮助、退出。`/quit` 也可退出 |
@@ -176,7 +180,7 @@ novi --provider openai-chat --api-base https://gateway.example.org/v1 --api-key-
 
 把选项放在任务文本之前。`--provider` 指定新会话的协议，绕过已保存的网关。`--api-base` 优先于地址环境变量，不自动向自定义地址发送原服务密钥；远程自定义地址必须通过 `--api-key-env NAME` 指定凭据变量名。回环地址可匿名使用。显式指定的变量必须非空。
 
-`--effort` 支持 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`，须为模型可用的等级。启动参数不写入用户配置；会话仍保存模型、推理等级和连接指纹。恢复已有会话时忽略临时连接参数，`--model` 和 `--effort` 仍生效。
+新建会话未指定推理等级时默认选择 `high`，并按可用等级调整；不支持推理的模型不强制发送等级。模型级 `reasoning_effort: "default"` 可恢复服务默认值。Copilot 沿用原有策略。`--effort` 支持 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`，须为模型可用的等级。启动参数不写入用户配置；会话仍保存模型、推理等级和连接指纹。恢复已有会话时忽略临时连接参数，`--model` 和 `--effort` 仍生效。
 
 常规全屏会话中切换 `/model`、`/effort`、`/thinking` 会更新用户配置。临时连接下的 `/model` 和 `/effort` 不更新用户默认值；传入 `--effort` 时 `/model` 也只在会话内切换。下次启动时 `--model` 和 `NOVI_MODEL` 仍优先。更换模型时原有手动窗口会按模型 ID 保存在 `model_windows` 中。新模型声明可用推理等级时会选取最接近原设置的等级。设置 `gateway.auto_route` 为 `true` 可在同一网关按模型名选择协议，包含 `claude-` 使用 Messages，包含 `gemini-` 使用 Chat Completions，其余使用 Responses。默认遵循显式配置的协议。切换时使用统一会话历史，在发送请求时转换格式，不沿用旧模型的加密推理项。
 
@@ -202,7 +206,7 @@ novi --provider openai-chat --api-base https://gateway.example.org/v1 --api-key-
 
 ### 账户
 
-`novi login`、`novi logout` 和 `novi status` 是本地命令，不把命令名当作任务。前两项要求可用的全屏终端和明确确认，不能从管道读取授权。CLI 省略服务名默认为 ChatGPT；在会话中输入 `/login` 或 `/logout` 打开选择器。`novi status` 只读取本地配置和凭据来源，不登录、不请求模型。若要把 `status` 等命令名作为普通任务，请使用 `novi -- status`。
+`novi login`、`novi logout` 和 `novi status` 是账户子命令，登录和撤销可能访问认证服务。前两项要求可用的全屏终端和明确确认，不能从管道读取授权。CLI 省略服务名默认为 ChatGPT；在会话中输入 `/login` 或 `/logout` 打开选择器。`novi status` 只读取本地配置和凭据来源，不登录、不请求模型。若要把 `status` 等命令名作为普通任务，请使用 `novi -- status`。
 
 ```sh
 novi status
@@ -223,8 +227,10 @@ novi login chatgpt work --new-account --port 1455 --no-browser
 - `/login gateway office` 再次使用时选择该连接；`/login base` 恢复基础设置而不删除命名连接。`/logout gateway office` 只删除这条连接及其保存在系统凭据库中的密钥，不清除环境变量，也不撤销服务商的密钥。别名为 1–40 个英文字母、数字、短横线或下划线。相同服务的不同账户请使用不同别名和独立的环境变量。
 - `--key-env` 只接受变量**名称**。不要将密钥作为命令行参数、别名或 URL。变量已设置时优先使用它；显式空值会报错。变量未设置时可在掩码输入框保存密钥，回环地址也可选择不提供密钥。命名连接的系统凭据按服务、别名、地址和变量名隔离。系统凭据库为 macOS 钥匙串、Windows 凭据管理器或 Linux Secret Service。
 - `/login openai`、`/login anthropic` 会确认保存或替换直连密钥并用于新会话。`/login openai work` 等命名方式支持同一服务的独立账户。登录后基础 `gateway` 和 `provider` 配置不被覆盖。
-- `/login chatgpt` 使用系统浏览器和 `127.0.0.1` 回调。令牌只用于官方 OpenAI Responses 直连；显式选择 ChatGPT 时请先移除 `OPENAI_API_KEY`。`/login chatgpt work` 添加或选择别名 `work`，旧账户沿用 `default`。`/logout chatgpt work` 只删除该本机登录，不代表服务端撤销。登录时和空闲 `/status` 中可查看身份，`/usage` 提供套餐用量链接。
+- `/login chatgpt` 使用系统浏览器和 `127.0.0.1` 回调。令牌只用于官方 OpenAI Responses 直连；显式选择 ChatGPT 时请先移除 `OPENAI_API_KEY`。`/login chatgpt work` 添加或选择别名 `work`，旧账户沿用 `default`。`/logout chatgpt work` 经确认后尝试在 `auth.openai.com` 撤销该账户的刷新令牌，随后删除本机登录。远程撤销未获确认时仍会清理本机凭据，并提示到 ChatGPT 设置核对授权。若本机凭据库操作失败会单独报错。登录时和空闲 `/status` 中可查看身份，`/usage` 提供套餐用量链接。
 - ChatGPT CLI 的 `--new-account` 使用未占用的别名注册；`--port` 固定回调端口，`--no-browser` 仅展示链接。登录期间 Ctrl+Y 手动复制，或显式加 `--copy-link` 确认自动写入剪贴板。SSH 下按提示转发回调端口并在本机浏览器打开链接，不要转发给他人。
+- `novi logout --key-env WORK_KEY` 通过变量名定位系统凭据库中的 API 密钥。若多个连接共用变量名，会先让你选定一个，再确认删除。连接配置和环境变量保持不变。仍在使用的环境变量可能继续提供凭据。
+- ChatGPT 订阅强制使用流式 Responses，省略 `max_output_tokens`。ChatGPT 登录和 Google ADC 在 HTTP 401 或 WebSocket 握手 401 时，若请求预算允许，可重新取令牌并重试一次。目录请求也支持一次刷新。普通 API Key 不自动重试 401，响应开始后不走该路径。
 - `/login copilot` 使用可选 SDK 的 GitHub 设备授权。SDK 要求在 `~/.novi/copilot-sdk` 下以明文保存登录，只有明确确认后才启动。也可以仅设置 `COPILOT_GITHUB_TOKEN`。`/logout copilot` 退出 SDK 账户。
 
 #### 第三方服务预设
@@ -320,7 +326,7 @@ novi 在每次任务请求前检查上下文大小。默认不设置提前压缩
 
 | 环境变量 | 行为 |
 | --- | --- |
-| `NOVI_MODEL` | 覆盖配置文件的 `model`。两处均未设置时使用 `gpt-6-astra`。 |
+| `NOVI_MODEL` | 覆盖配置文件的 `model`。没有指定模型或服务预设时使用 `gpt-6.1-sol`。 |
 | `OPENAI_BASE_URL` | 使用基础配置时优先于 `gateway` 并切换到 `OPENAI_API_KEY`；显式选择服务时不允许冲突的地址覆盖。不设置此变量且没有网关时，默认使用 `https://api.openai.com/v1`。 |
 | `NOVI_MAX_TURNS` | 每条用户消息默认最多请求模型 1000 次，包含摘要和超限重试，可设为正整数。 |
 
@@ -341,7 +347,7 @@ novi 在每次任务请求前检查上下文大小。默认不设置提前压缩
 3. [bash::invoke](src/bash.rs) 依次校验、确认和执行命令，将输出和退出状态按 `call_id` 配成 `function_call_output`。非零退出码也交给模型判断。默认超时 120 秒。工具回传按字符保留首尾，默认合计 40,000 字符，标注中间省略量，另存脱敏输出至 `output-*.txt`，每条最多捕获 4 MB，超限标记截断。
 4. [Transcript::append](src/transcript.rs) 合并上下文编辑、模型响应、工具结果和状态行。下一次模型请求带上更新后的历史。只有完成的非空纯文本回复且没有工具调用时才正常结束。中途说明和状态写 stderr，最终答案写 stdout。
 
-每个会话的上下文位于 `~/.novi/sessions/<ID>/transcript.json`，首次发言或恢复时显示路径。Bash 可通过 `$NOVI_SESSION/transcript.json` 访问。文件为 `{"items": [...]}`，内容是 Responses API 的输入项。工具执行期间若编辑了文件，替换的是旧历史，本轮新结果仍保留。格式错误的编辑会另存备份。会话文件保留模型返回的条目 `id` 和 `status`，再次提交时去掉这些字段，保留用于配对的 `call_id`。
+每个会话的上下文位于 `~/.novi/sessions/<ID>/transcript.json`，全屏中用 `/context show` 查看路径。Bash 可通过 `$NOVI_SESSION/transcript.json` 访问。文件为 `{"items": [...]}`，内容是 Responses API 的输入项。工具执行期间若编辑了文件，替换的是旧历史，本轮新结果仍保留。格式错误的编辑会另存备份。会话文件保留模型返回的条目 `id` 和 `status`，再次提交时去掉这些字段，保留用于配对的 `call_id`。
 
 ### 服务拒绝与历史修复
 
@@ -445,21 +451,39 @@ HTTP 配置示例：
 
 ## 其他协议和工具
 
+**在线检查**　`novi check` 现在会查询远程目录并发送两次小型模型请求，**可能计费**。原来只需列出模型的脚本请改用 `novi check --list-only`。`novi doctor` 仍是离线检查。可用 `novi check --model MODEL --effort low` 临时指定模型和推理等级，也支持 `--provider`、`--api-base` 和 `--api-key-env`。目录不可用时，在线检查仍会尝试已配置的模型。`novi check deepseek` 等命令可直接使用服务预设，不切换默认连接。区域或部署专属服务可传 `--api-base` 和 `--api-key-env`。临时指定其他地址不会自动沿用预设的密钥。
+
+在线检查使用固定提示，校验服务返回的工具调用，再回传模拟结果并验证最终回复。它不执行模型给出的命令，不发送项目文件和历史，不创建会话或请求追踪。默认验证 SSE；配置 `stream: false` 时检查非流式响应。轮次预算不足或首个响应费用达到 `max_cost_usd`、设置了费用上限却无法获知首个响应费用时，不会开始第二步。这项检查不验证本地 Bash 本身。
+
+- Chat Completions 设置 `max_output_tokens` 时，o1、o3、o4、GPT-5、GPT-6 系列使用 `max_completion_tokens`，其他模型使用 `max_tokens`。流式请求被 HTTP 400 明确拒绝 `stream_options` 时，在剩余请求次数允许的情况下去掉该字段重试一次，本轮及后续同一会话请求不再附加它。其他参数错误或断流不触发这项降级。
+- Mistral、Codestral、Devstral、Ministral 和 Pixtral 的 Chat 请求将工具调用及对应结果转换成相同的九位字母数字 ID。转换处理前缀冲突，本地日志和上下文保留原 ID。
+- `novi models --provider anthropic` 可按协议查询目录，也支持组合 `--api-base` 和 `--api-key-env`。`novi models --sync` 主动从 `https://models.dev/api.json` 获取公共元数据，可用 `--catalog-url URL` 或配置 `model_catalog_url` 选用同格式目录。配置为空字符串或 `null` 时禁用默认同步。同步不发送账户凭据、不跟随重定向，允许 HTTPS 和回环 HTTP，最多接收 32 MB。失败保留旧文件。成功后写入 `~/.novi/model-catalog.json`，新进程可读取。
+- 公共元数据只补充模型能力，不授予访问权限。手工配置和账户专属目录优先，公共价格、推理等级及最大输出按服务主机匹配，公共窗口可按模型名回退。不同服务同名模型的通用窗口取较小值。
+- 模型目录按连接身份、凭据来源、协议和实际请求地址分别保存到 `~/.novi/models-<指纹>.json`，不使用密钥值生成文件名。同一来源轮换密钥不会改变缓存身份；使用不同账户请配置不同的连接别名或密钥变量。旧 `models.json` 无法确定账户归属，保留但不再读取。可用 `novi models` 查询远端目录（配置了固定清单时用 `novi check --list-only`）；过期缓存可由 `novi gc` 预览和清理。
+
 - `provider` 默认 `openai-responses`，另支持 `openai-chat` 和 `anthropic`。三者支持普通 JSON 及 SSE，分别追加 `/responses`、`/chat/completions`、`/messages`。Anthropic 直连使用 `ANTHROPIC_API_KEY`，地址覆盖用 `ANTHROPIC_BASE_URL`（含 `/v1`）。支持自适应思考的 Claude 模型默认使用 `adaptive` 和 `high`，全屏开启摘要时请求 `summarized`。支持 `none` 的模型可显式关闭。Messages 默认最大输出为 128,000 Token，旧版不支持自适应思考的型号为 64,000；模型的 `max_output_tokens` 显式设置优先。可选等级受版本和服务目录限制，旧版不发送自适应参数。设置 `keychain: true` 后，仅在官方直连且未设置对应环境变量时读取系统凭据库。网关不使用这份凭据。
 - `mid_turn_steering` 默认 `"auto"`，只在全屏、流式 Responses、`api.openai.com` 上的 GPT-6 及后续代际自动用 WebSocket，也可用 `true`/`false` 或 `"on"`/`"off"` 显式控制。文本追问按确认顺序插入续答，未被接纳的消息和图片仍在队列中。握手不支持 WebSocket 时，本会话改走 HTTP；401、429、5xx 仍按认证和重试规则处理。若 WebSocket 读取中断且可重试，耗尽流式重试次数后，本会话切换一次到 HTTP SSE。切换后流式重试次数重新计算，累计等待预算和剩余请求次数不重置。
 - `provider: "copilot"` 使用[可选 SDK 适配器](integrations/copilot/bridge.py)。需设置可用模型、提供 GitHub 登录或 `COPILOT_GITHUB_TOKEN`，并设置 `NOVI_COPILOT_PYTHON`，后者为已安装 `microsoft-copilot-sdk==2.0.6` 的 Python 3.11+ 解释器绝对路径。SDK 使用独立临时目录，只声明工具，不执行命令。无法确定组织策略时拒绝。其他协议不依赖 Python。
-- 连接有自定义模型清单时，`/model` 和 `novi models` 优先使用该清单、跳过后台预热，`novi check` 仍查询远程服务。其他情况下，服务目录缓存 24 小时，全屏空闲时默认预热普通远程 API 目录，过期时可先用同一端点缓存。回环地址、Copilot、ChatGPT、Google ADC 和配置了系统密钥库的连接默认不预热。`catalog_prefetch` 可显式开关此行为。检查目录不代表已验证推理请求。手动配置和服务目录优先，缺失的窗口与推理等级可从[离线数据](src/model/capabilities.json)补充。费用优先使用服务 `cost_usd`，其次使用目录中 `cost.input/output/cache_read/cache_write`（每百万 Token 美元）或 `pricing.prompt/completion/input_cache_read/input_cache_write`（每 Token 美元）。无价格时不报告费用。
-- `trace_requests: true` 可选记录脱敏的请求体到 `~/.novi/trace-ID.jsonl`，单会话 100 MB，不含认证头、图片或加密推理。仍可能包含代码与对话，请妥善保存。`novi trace ID --request N` 从 1 开始编号，查看脱敏版本。
+- 连接有自定义模型清单时，`/model` 和 `novi models` 优先使用该清单、跳过后台预热，`novi check --list-only` 仍查询远程服务。其他情况下，服务目录缓存 24 小时，全屏空闲时默认预热普通远程 API 目录，过期时可先使用同一连接的缓存。回环地址、Copilot、ChatGPT、Google ADC 和配置了系统密钥库的连接默认不预热。`catalog_prefetch` 可显式开关此行为。检查目录不代表已验证推理请求。手动配置和服务目录优先，缺失的窗口与推理等级可从[离线数据](src/model/capabilities.json)补充。费用优先使用服务 `cost_usd`，其次使用目录中 `cost.input/output/cache_read/cache_write`（每百万 Token 美元）或 `pricing.prompt/completion/input_cache_read/input_cache_write`（每 Token 美元）。无价格时不报告费用。
+- `trace_requests: true` 可选记录脱敏的请求体到 `~/.novi/trace-ID.jsonl`，单会话 100 MB，不含认证头、图片或加密推理。仍可能包含代码与对话，请妥善保存。`novi trace ID --request N` 从 1 开始编号，查看脱敏版本。省略 ID 时选择本项目最近的会话。`-o` 将单条请求保存到新文件，支持 `~/`。`novi trace --verify` 逐条核对保存时记录的 SHA-256 摘要，缺少摘要的旧记录仍可读取，但校验返回非零。校验范围是本地脱敏后的请求体，无法证明线上原始内容，也无法识别整行删除或请求和摘要一起被改写。
 - `novi acp` 在启动目录提供 ACP v1 标准输入输出服务，支持单个活动文本会话、加载、新建、提示、取消和最终文本更新。客户端传入的 MCP 配置不生效。默认拒绝模型命令，`novi acp --yes` 明确授权。
 
 ```sh
 novi -p --json --model MODEL '分析项目'    # 按行输出版本 1 的任务事件
 novi -p --json-legacy '分析项目'          # 旧版事件名和成功状态
+novi models --sync                      # 只下载公共模型数据
+novi models --provider anthropic         # 查询指定服务
+novi check deepseek --list-only          # 仅查询目录
 novi stats --all
+novi stats --days 7 --by-model           # 本项目近七天按模型分组
+novi trace --verify                      # 核对最近会话的脱敏请求
+novi trace --request 1 -o request.json   # 导出第一条请求，不覆盖
 novi doctor
 novi gc --days 30                       # 默认只预览，加 --apply 永久删除候选
 novi update                             # 显示更新方式，不修改源码或安装
 ```
+
+`novi stats` 默认统计当前项目的 novi 用量，`--all` 包含其他项目，`--days` 限定滚动天数（允许正小数），`--by-model` 按实际调用的模型分组。每次计量在会话的 `usage.jsonl` 保存时间、模型和 Token 数，不保存对话正文。分支只记录分支后的用量，避免重复累加父会话。旧版没有逐次数据，普通会话按最后更新时间和模型计入旧总量，无法区分继承用量的旧分支只统计升级后的新记录。
 
 `gc` 只处理有移入时间标记的过期回收站会话和对应追踪、过期逐命令输出与目录缓存，跳过锁定会话，保留活动会话历史。`update --rev` 需要完整的 40 位 Git 提交号和终端确认，通过 Cargo 从 `Mephsito23/novi` 构建并覆盖 Cargo 安装的可执行文件。构建脚本会执行，请先审阅提交。运行源码版不会自动更新工作树。
 
@@ -485,7 +509,7 @@ novi update                             # 显示更新方式，不修改源码�
 | `usage` | novi 额外保留的本次主响应 `input_tokens`、`output_tokens` |
 | `result` | `status`、`summary`、会话目录 `session`、`model` 和累计 `usage`。新任务成功为 `done`，续聊成功为 `replied`。失败附加 `error` 并以非零状态退出，Ctrl+C 为 `interrupted`，退出码 130 |
 
-`result.usage` 统计整个会话，含 `model_calls`、`tool_calls`、`input_tokens`、`cached_tokens`、`cache_write_tokens`、`output_tokens` 和 `cost_usd`。`model_calls` 按已计入用量的响应累计，含压缩请求，连接重试不重复计数。未知费用为 `null`。老会话缺少独立计数时沿用历史 `turns` 作为起点，缓存写入量从升级后开始累计。
+`result.usage` 统计整个会话，含 `model_calls`、`tool_calls`、`input_tokens`、`cached_tokens`、`cache_write_tokens`、`output_tokens` 和 `cost_usd`。`model_calls` 按已计入用量的响应累计，含压缩请求，连接重试不重复计数。会话选择器、恢复汇总、状态行、`/status` 及 HTML 使用同一口径。`turns` 是主请求尝试次数，包含失败重试，不是 `model_calls`。未知费用为 `null`。老会话缺少独立计数时沿用历史 `turns` 作为起点，缓存写入量从升级后开始累计。
 
 例如，外部程序只需最终答案时，可读取最后一条 `result.summary`，并检查任务退出码及 `status`。`text` 与最终答案有重合，避免将两者拼接。JSON 可能包含项目路径、命令、代码和服务返回的推理文本，保存或分享前请检查。实现见 [事件输出](src/cli/events.rs) 和 [二进制回归测试](tests/json_events.rs)。
 

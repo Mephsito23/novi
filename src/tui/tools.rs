@@ -54,7 +54,9 @@ impl Group {
             let (kind, n) = classify(cmd);
             counts[kind] += n;
             if self.running && idx + 1 == self.calls.len() {
-                details += &format!("\n │  Running Bash · $ {}", cmd.replace('\n', "\n │    "));
+                if expanded {
+                    details += &format!("\n │  $ {}", cmd.replace('\n', "\n │    "));
+                }
                 continue;
             }
             let interrupted =
@@ -87,13 +89,14 @@ impl Group {
             }
         }
         let mut parts = vec![];
-        for (n, (verb, noun, plural)) in counts.into_iter().zip([
-            ("read", "file", "files"),
-            ("searched for", "pattern", "patterns"),
-            ("listed", "directory", "directories"),
-            ("ran", "command", "commands"),
+        for (n, (past, present, noun, plural)) in counts.into_iter().zip([
+            ("read", "reading", "file", "files"),
+            ("searched for", "searching for", "pattern", "patterns"),
+            ("listed", "listing", "directory", "directories"),
+            ("ran", "running", "command", "commands"),
         ]) {
             if n > 0 {
+                let verb = if self.running { present } else { past };
                 parts.push(format!("{verb} {n} {}", if n == 1 { noun } else { plural }));
             }
         }
@@ -101,22 +104,11 @@ impl Group {
         if let Some(first) = summary.get_mut(..1) {
             first.make_ascii_uppercase();
         }
-        if let [
-            Call {
-                description: desc, ..
-            },
-        ] = self.calls.as_slice()
-            && !desc.is_empty()
-            && !expanded
-            && failed == 0
-        {
-            summary += &format!(" · {desc}");
-        }
         if stopped > 0 {
             summary += &format!(" · {stopped} stopped");
         }
         if self.running {
-            summary += " · Running";
+            summary.push('…');
         }
         if failed > 0 {
             summary += &format!(" · {failed} failed");
@@ -124,7 +116,7 @@ impl Group {
         if !expanded && failed > 3 {
             details += &format!("\n │    … and {} more failed", failed - 3);
         }
-        format!(" ├─ {summary} · Ctrl+O{details}")
+        format!(" ├─ {summary}{details}")
     }
 }
 // Presentation only: never infer permission or the actual targets from this classification.
@@ -158,7 +150,13 @@ mod tests {
         let mut g = Group::default();
         g.push("echo x", "", "", None);
         g.running = true;
-        assert!(g.render(false).contains("Running Bash"));
+        let folded = g.render(false);
+        assert!(
+            !folded.contains("echo x"),
+            "activity already shows the command: {folded}"
+        );
+        assert!(folded.contains("Running 1 command…"));
+        assert_eq!(g.render(true).matches("$ echo x").count(), 1);
         g.push("echo x", "[interrupted; result unknown]", "", None);
         let s = g.render(true);
         assert!(

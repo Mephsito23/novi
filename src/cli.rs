@@ -65,6 +65,9 @@ enum Command {
     Login(crate::account::Login),
     /// Disconnect a saved account in a terminal
     Logout {
+        /// Remove one locally saved API credential by its variable name
+        #[arg(long,conflicts_with_all=["service","profile"])]
+        key_env: Option<String>,
         service: Option<String>,
         profile: Option<String>,
     },
@@ -82,14 +85,39 @@ enum Command {
     /// List available skills locally, without contacting a model
     Skills,
     /// List models from the configured service
-    Models,
-    /// Verify connectivity by listing models
-    Check,
+    Models {
+        /// Refresh public capabilities and prices, without sending credentials
+        #[arg(long,conflicts_with_all=["provider","api_base","api_key_env","effort"])]
+        sync: bool,
+        #[arg(long, requires = "sync")]
+        catalog_url: Option<String>,
+        #[command(flatten)]
+        overrides: Overrides,
+    },
+    /// Verify a model and tool round trip (two potentially billable calls; no shell execution)
+    Check {
+        /// Optional service preset (for example deepseek)
+        service: Option<String>,
+        /// Only fetch the remote model list, without inference
+        #[arg(long)]
+        list_only: bool,
+        /// Probe this model instead of the default
+        #[arg(long, conflicts_with = "list_only")]
+        model: Option<String>,
+        #[command(flatten)]
+        overrides: Overrides,
+    },
     /// Inspect opt-in redacted request records
     Trace {
-        id: String,
+        /// Default to the latest session in this directory
+        id: Option<String>,
         #[arg(long)]
         request: Option<usize>,
+        /// Check recorded digests of redacted requests
+        #[arg(long, conflicts_with = "request")]
+        verify: bool,
+        #[arg(short, long, requires = "request")]
+        output: Option<PathBuf>,
     },
     /// Preview aged trash, tool outputs and model cache; --apply permanently removes them
     Gc {
@@ -111,6 +139,11 @@ enum Command {
     Stats {
         #[arg(long)]
         all: bool,
+        /// Restrict to a rolling number of days (fractions allowed)
+        #[arg(long)]
+        days: Option<f64>,
+        #[arg(long)]
+        by_model: bool,
     },
 }
 
@@ -180,27 +213,37 @@ async fn confirm_delete(id: &str, terminal: bool) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn write_new(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    let path = if let Ok(rest) = path.strip_prefix("~") {
+        crate::platform::home()?.join(rest)
+    } else {
+        path.to_owned()
+    };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.persist_noclobber(&path)
+        .with_context(|| format!("cannot create {}", path.display()))?;
+    tui::line!("exported {}", crate::style::single(&path.to_string_lossy()));
+    Ok(())
+}
+
 fn export(session: &Session, path: Option<PathBuf>, html: bool) -> Result<()> {
     let content = if html
         || path
             .as_ref()
             .and_then(|p| p.extension())
-            .is_some_and(|s| s.eq_ignore_ascii_case("html"))
+            .is_some_and(|s| s.eq_ignore_ascii_case("html") || s.eq_ignore_ascii_case("htm"))
     {
         session.html()?
     } else {
         session.markdown()?
     };
     if let Some(path) = path {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(std::path::Path::new("."));
-        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        tmp.write_all(content.as_bytes())?;
-        tmp.persist_noclobber(&path)
-            .with_context(|| format!("cannot create {}", path.display()))?;
-        tui::line!("exported {}", path.display());
+        write_new(&path, content.as_bytes())?;
     } else {
         if tui::active() && io::stdout().is_terminal() {
             tui::line!("{}", clean(&content));
@@ -676,7 +719,12 @@ impl Console {
                     "" | "-" => None,
                     _ => Some(arg.into()),
                 };
-                export(session, target, false)?;
+                let html = target.as_ref().is_some_and(|path: &PathBuf| {
+                    !path.extension().is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+                    })
+                });
+                export(session, target, html)?;
             }
             "/context" if tui::active() && arg.is_empty() => {
                 let session = self.current()?;
@@ -826,9 +874,14 @@ pub fn literal_task(text: &str) -> &str {
 pub async fn run() -> Result<()> {
     // In print mode every positional word belongs to the task, even if it
     // is also a subcommand. Let clap parse the flags on either side of it.
-    let print = env::args_os().skip(1).take_while(|s|s!="--").any(|s|s=="-p" || s=="--print");
-    let matches=Cli::command().args_conflicts_with_subcommands(print).get_matches();
-    let args=Cli::from_arg_matches(&matches).unwrap_or_else(|e|e.exit());
+    let print = env::args_os()
+        .skip(1)
+        .take_while(|s| s != "--")
+        .any(|s| s == "-p" || s == "--print");
+    let matches = Cli::command()
+        .args_conflicts_with_subcommands(print)
+        .get_matches();
+    let args = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let legacy = args.json_legacy;
     let json = args.command.is_none() && args.print && (args.task_json || legacy);
     let task = async {
@@ -863,8 +916,12 @@ async fn execute(args: Cli) -> Result<()> {
         );
         match command {
             Command::Login(options) => return options.run(true, terminal).await,
-            Command::Logout { service, profile } => {
-                return crate::account::Login::logout(service, profile, terminal).await;
+            Command::Logout {
+                service,
+                profile,
+                key_env,
+            } => {
+                return crate::account::Login::logout(service, profile, key_env, terminal).await;
             }
             Command::Status => {
                 println!(
@@ -880,24 +937,82 @@ async fn execute(args: Cli) -> Result<()> {
             Command::Sessions(sessions) => return sessions.run(terminal).await,
             Command::Acp { yes } => return crate::acp::run(yes, max_turns()?).await,
             Command::Mcp(mcp) => return mcp.run().await,
-            Command::Models | Command::Check => {
-                let cfg = Config::load()?;
-                let models = if matches!(command, Command::Models)
-                    && let Some(c) = cfg.service.as_ref().filter(|s| !s.models.is_empty())
+            Command::Models {
+                sync,
+                catalog_url,
+                overrides,
+            } => {
+                if sync {
+                    let url = catalog_url
+                        .or(crate::config::catalog_url()?)
+                        .unwrap_or_default();
+                    if url.is_empty() {
+                        println!("Model catalog sync disabled");
+                        return Ok(());
+                    }
+                    let count = crate::model::catalog::sync(&url).await?;
+                    println!("Synced {count} public model entries");
+                    return Ok(());
+                }
+                ensure!(
+                    overrides.effort.is_none(),
+                    "--effort applies to inference, not model lists"
+                );
+                let cfg = overrides.load()?;
+                let models = if let Some(c) = cfg.service.as_ref().filter(|s| !s.models.is_empty())
                 {
                     c.models.clone()
                 } else {
                     crate::model::catalog(&cfg).await?
                 };
-                if matches!(command, Command::Check) {
-                    println!("OK · {} models", models.len());
-                } else {
-                    for model in models {
-                        println!("{model}");
-                    }
+                for model in models {
+                    println!("{model}");
                 }
             }
-            Command::Trace { id, request } => return crate::trace::show(&id, request),
+            Command::Check {
+                service,
+                list_only,
+                model,
+                mut overrides,
+            } => {
+                let preset = service
+                    .as_deref()
+                    .map(|n| overrides.check_service(n))
+                    .transpose()?
+                    .flatten();
+                let model = model.or(preset);
+                let mut cfg = overrides.load()?;
+                if list_only {
+                    println!("OK · {} models", crate::model::catalog(&cfg).await?.len());
+                    return Ok(());
+                }
+                if let Some(name) = model.as_deref() {
+                    cfg.select(name)?;
+                }
+                eprintln!(
+                    "Checking {} at {} · two model calls may incur charges · no shell commands",
+                    crate::style::single(&cfg.model),
+                    cfg.endpoint.origin().ascii_serialization()
+                );
+                match crate::model::catalog(&cfg).await {
+                    Ok(models) => {
+                        eprintln!("{} models listed", models.len());
+                        cfg.select(&cfg.model.clone())?;
+                    }
+                    Err(e) => eprintln!(
+                        "Model list unavailable · {}",
+                        crate::style::single(&e.to_string())
+                    ),
+                }
+                cfg.override_effort(overrides.effort.as_deref())?;
+                crate::model::check(cfg, max_turns()?).await?;
+            }
+            Command::Trace {
+                id,
+                request,
+                verify,
+                output,
+            } => return crate::trace::show(id.as_deref(), request, verify, output.as_deref()),
             Command::Gc { days, apply, .. } => return session::gc(days, apply),
             Command::Update { rev } => return update(rev, terminal).await,
             Command::Doctor => {
@@ -915,16 +1030,11 @@ async fn execute(args: Cli) -> Result<()> {
                     crate::config::servers()?.len()
                 );
             }
-            Command::Stats { all } => {
-                let rows = session::list(all, false)?;
-                println!(
-                    "{} sessions · {} input · {} cached · {} output",
-                    rows.len(),
-                    rows.iter().map(|r| r.input_tokens as u128).sum::<u128>(),
-                    rows.iter().map(|r| r.cached_tokens as u128).sum::<u128>(),
-                    rows.iter().map(|r| r.output_tokens as u128).sum::<u128>()
-                );
-            }
+            Command::Stats {
+                all,
+                days,
+                by_model,
+            } => return session::stats(all, days, by_model),
         }
         return Ok(());
     }
@@ -1062,34 +1172,20 @@ async fn conversation(
                 }
             }
         } else if tui::active() {
-            if let Some(a) = &console.active {
-                tui::session_status(&a.session.info, &a.model.config);
-            } else if let Some(session) = &console.pending {
-                tui::pending_session(&session.info);
-            }
-            let footer = console
-                .active
-                .as_ref()
-                .map(Agent::footer)
-                .unwrap_or_else(|| {
-                    if let Some(name) = console.model.as_deref() {
-                        Footer::idle(&crate::config::model_label(
-                            name,
-                            console
-                                .effort
-                                .as_ref()
-                                .map_or(console.overrides.effort.as_deref(), |e| e.as_deref()),
-                        ))
-                    } else {
-                        Footer::idle(
-                            &console
-                                .overrides
-                                .appearance()
-                                .map(|p| p.1)
-                                .unwrap_or_else(|_| label.into()),
-                        )
-                    }
-                });
+            let footer = if let Some(agent) = &console.active {
+                tui::session_status(&agent.session.info, &agent.model.config);
+                agent.footer()
+            } else {
+                let (_, model, configured) = console
+                    .overrides
+                    .idle_model(console.model.as_deref())
+                    .unwrap_or_else(|_| (Default::default(), label.into(), None));
+                let effort = console.effort.as_ref().unwrap_or(&configured).as_deref();
+                if let Some(session) = &console.pending {
+                    tui::pending_session(&session.info, &model, effort);
+                }
+                Footer::idle(&crate::config::model_label(&model, effort))
+            };
             let warm = match &console.active {
                 Some(agent) => Some(agent.model.config.clone()),
                 None if console.overrides.connection() => None,
@@ -1102,8 +1198,8 @@ async fn conversation(
             }
             .filter(|cfg| {
                 cfg.prefetch
-                    && warmed.insert(cfg.endpoint.clone())
-                    && crate::model::catalog::cached(&cfg.endpoint).is_none()
+                    && warmed.insert(cfg.catalog_scope.clone())
+                    && crate::model::catalog::cached(cfg).is_none()
             });
             let read = async {
                 let input = tui::read(ui, footer, None);
