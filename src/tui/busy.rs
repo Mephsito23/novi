@@ -163,7 +163,7 @@ async fn dispatch(task: &str, yes: bool, key: Option<&str>, output_limit: usize)
             };
             line!("{}", clean(&crate::bash::for_model(output.clone())));
             if !private {
-                let output = crate::bash::truncate_middle(output, output_limit);
+                let output = crate::bash::truncate_middle(output, output_limit, None);
                 let mut msg = format!("I ran this command myself:\n$ {cmd}\n{output}");
                 if let Some(k) = key {
                     msg = msg.replace(k, "[redacted]");

@@ -634,6 +634,7 @@ impl Session {
         task: &str,
         service: &crate::model::Model,
         draft: &crate::tui::Draft,
+        context: Option<&str>,
     ) -> Result<()> {
         let model = &service.config.model;
         self.check_cwd()?;
@@ -668,7 +669,7 @@ impl Session {
             let url = crate::tui::fit_image(url, service.config.image_limit)?;
             parts.push(json!({"type":"input_image","image_url":url}));
         }
-        if draft.queued || draft.shared_shell || draft.images().next().is_some() {
+        let entry = if draft.queued || draft.shared_shell || draft.images().next().is_some() {
             let mut entry =
                 crate::attachments::journal(&self.transcript.dir, &item, draft, service)?;
             if draft.shared_shell {
@@ -677,10 +678,15 @@ impl Session {
             } else if draft.queued {
                 entry["source"] = json!("queue");
             }
-            self.append_record(vec![item], Some(entry))
+            Some(entry)
         } else {
-            self.append(vec![item])
+            context.map(|_| item.clone())
+        };
+        // The local journal, input history and title only need the original task.
+        if let Some(context) = context {
+            item["content"][0]["text"] = service.redact(format!("{context}{task}")).into();
         }
+        self.append_record(vec![item], entry)
     }
 
     pub fn append(&mut self, items: Vec<Value>) -> Result<()> {

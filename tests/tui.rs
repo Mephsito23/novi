@@ -102,10 +102,7 @@ async fn editor_paste_history_completion_and_clean_piped_answers() {
     assert_eq!(out.stdout, b"**answer**\n`ok`\n");
     assert!(log.contains("novi  v") && log.contains("test-model") && log.contains("\x1b[?2004l"));
     assert!(!log.contains("[harness]"));
-    assert_eq!(
-        requests[0]["input"][0]["content"][0]["text"],
-        "中文\nline 2"
-    );
+    assert_eq!(common::first_task(&requests[0]), "中文\nline 2");
     assert_eq!(
         requests[1]["input"].as_array().unwrap().last().unwrap()["content"][0]["text"],
         "中文\nline 2!"
@@ -279,7 +276,7 @@ async fn gateway_failure_closes_the_turn_and_keeps_the_session_open() {
     assert!(out.status.success(), "{log}");
     assert_eq!(out.stdout, b"recovered\n");
     assert_eq!(requests[1]["input"].as_array().unwrap().len(), 2);
-    assert_eq!(requests[1]["input"][0]["content"][0]["text"], "hello");
+    assert_eq!(common::first_task(&requests[1]), "hello");
     assert_eq!(
         requests[1]["input"][1]["content"][0]["text"],
         "next message"
@@ -524,7 +521,12 @@ fi
     assert!(out.status.success(), "{log}");
     assert_eq!(out.stdout, b"one\ntwo\n");
     assert_eq!(req[1]["input"][0]["content"], "shortened");
-    assert_eq!(req[1]["input"][1]["content"][0]["text"], "next");
+    assert!(
+        req[1]["input"][1]
+            .to_string()
+            .contains("loaded your edited transcript.json")
+    );
+    assert_eq!(req[1]["input"][2]["content"][0]["text"], "next");
     assert!(!log.contains("\"input_text\""));
     let journal = fs::read_to_string(transcript_path(dir).with_file_name("history.jsonl")).unwrap();
     assert_eq!(journal.matches("You edited context").count(), 1);
@@ -785,7 +787,7 @@ async fn history_and_thinking_are_local_across_processes() {
         log.contains("public summary") && !log.contains("opaque-secret") && log.contains('┌'),
         "{log}"
     );
-    assert_eq!(req[0]["input"][0]["content"][0]["text"], "previous prompt!");
+    assert_eq!(common::first_task(&req[0]), "previous prompt!");
     assert_eq!(req[0]["reasoning"]["summary"], "auto");
     let journals = fs::read_dir(dir.join(".novi/sessions"))
         .unwrap()
@@ -911,7 +913,7 @@ async fn word_delete_redo_external_editor_and_model_switch() {
     assert!(out.status.success(), "{log}");
     assert_eq!(req[0]["model"], "other");
     assert_eq!(req[0]["reasoning"]["effort"], "low");
-    assert_eq!(req[0]["input"][0]["content"][0]["text"], "keep edited");
+    assert_eq!(common::first_task(&req[0]), "keep edited");
 }
 
 #[tokio::test]
@@ -1199,7 +1201,7 @@ async fn multiline_vertical_edit_preserves_draft_and_columns() {
     .await;
     let log = reader.join().unwrap();
     assert!(out.status.success(), "{log}");
-    assert_eq!(req[0]["input"][0]["content"][0]["text"], "one\n中aX\nend");
+    assert_eq!(common::first_task(&req[0]), "one\n中aX\nend");
 }
 
 #[tokio::test]
@@ -1320,7 +1322,7 @@ async fn osc_theme_help_and_saved_editor_preferences() {
     let log = reader.join().unwrap();
     assert!(out.status.success(), "{log}");
     assert!(log.contains("\x1b[1;38;5;62m"));
-    assert_eq!(requests[0]["input"][0]["content"][0]["text"], "hello");
+    assert_eq!(common::first_task(&requests[0]), "hello");
     let cfg: serde_json::Value =
         serde_json::from_slice(&fs::read(dir.join(".novi/config.json")).unwrap()).unwrap();
     assert_eq!(
@@ -1354,7 +1356,7 @@ async fn vim_visual_and_double_escape_handle_multiline_drafts() {
     .await;
     let log = reader.join().unwrap();
     assert!(out.status.success(), "{log}");
-    assert_eq!(requests[0]["input"][0]["content"][0]["text"], "two!\n四");
+    assert_eq!(common::first_task(&requests[0]), "two!\n四");
 }
 
 #[tokio::test]
@@ -1459,7 +1461,7 @@ async fn model_picker_preserves_a_partially_edited_draft() {
     .unwrap();
     let log = reader.join().unwrap();
     assert!(out.unwrap().status.success(), "{log}");
-    assert_eq!(req["input"][0]["content"][0]["text"], "keep this!");
+    assert_eq!(common::first_task(&req), "keep this!");
     assert_eq!(req["model"], "next-model");
 }
 
@@ -1684,7 +1686,7 @@ async fn opt_in_other_folder_history_restores_replaced_draft() {
     .await;
     let log = reader.join().unwrap();
     assert!(out.status.success(), "{log}");
-    assert_eq!(req[0]["input"][0]["content"][0]["text"], "my draft!");
+    assert_eq!(common::first_task(&req[0]), "my draft!");
 }
 
 #[tokio::test]
@@ -1714,7 +1716,7 @@ async fn escaped_project_image_is_rejected_without_an_upload() {
     .await;
     let log = reader.join().unwrap();
     assert!(out.status.success(), "{log}");
-    assert_eq!(req[0]["input"][0]["content"][0]["text"], "only text");
+    assert_eq!(common::first_task(&req[0]), "only text");
     assert!(!req[0].to_string().contains("data:image"));
     assert!(!transcript_path(dir).with_file_name("images").exists());
 }
@@ -1738,7 +1740,7 @@ async fn cleared_draft_returns_before_history() {
     .await;
     let log = reader.join().unwrap();
     assert!(out.status.success(), "{log}");
-    assert_eq!(req[0]["input"][0]["content"][0]["text"], "保留草稿 again");
+    assert_eq!(common::first_task(&req[0]), "保留草稿 again");
 }
 
 #[tokio::test]
@@ -2152,7 +2154,7 @@ async fn terminal_task_continues_and_print_is_one_shot() {
         let log = reader.join().unwrap();
         assert!(out.status.success(), "{log}");
         assert_eq!(log.contains("\x1b[?1049h"), !print);
-        assert_eq!(requests[0]["input"][0]["content"][0]["text"], "task");
+        assert_eq!(common::first_task(&requests[0]), "task");
         if !print {
             assert!(requests[1]["input"].to_string().contains("follow up"));
             assert!(log.contains("second reply"));
@@ -2601,16 +2603,11 @@ echo 'fresh-skill' > "$HOME/.novi/skills/newskill/SKILL.md"
     .await;
     let log = reader.join().unwrap();
     assert!(out.status.success(), "{log}");
-    assert_eq!(
-        req[0]["input"][0]["content"][0]["text"],
-        "fresh-template task"
-    );
+    assert_eq!(common::first_task(&req[0]), "fresh-template task");
     assert!(req[1]["input"].to_string().contains("fresh-skill"));
     assert!(
-        req[1]["instructions"]
-            .as_str()
-            .unwrap()
-            .contains("Skill /newskill")
+        req[1]["input"][0].to_string().contains("<skills>")
+            && req[1]["input"][0].to_string().contains("/newskill:")
     );
     assert!(!req[1].to_string().contains("untrusted-template"));
 }
@@ -2666,7 +2663,7 @@ async fn noninteractive_shell_prefix_remains_model_input() {
     )
     .await;
     assert!(out.status.success() && !home.path().join("should-not-run").exists());
-    assert_eq!(req[0]["input"][0]["content"][0]["text"], task);
+    assert_eq!(common::first_task(&req[0]), task);
 }
 
 #[tokio::test]
@@ -2694,7 +2691,7 @@ async fn terminal_reports_are_not_drafts_and_owned_subscription_is_released() {
             && log.contains("\x1b[?2031l")
             && log.contains("\x1b[1;38;5;62m")
     );
-    assert_eq!(req[0]["input"][0]["content"][0]["text"], "beforeafter");
+    assert_eq!(common::first_task(&req[0]), "beforeafter");
 }
 
 #[tokio::test]
@@ -2927,10 +2924,7 @@ async fn modified_enter_and_progress_use_the_interactive_path() {
     .await;
     let log = reader.join().unwrap();
     assert!(out.status.success(), "{log}");
-    assert_eq!(
-        requests[0]["input"][0]["content"][0]["text"],
-        "a\nb\nc\nd\ne\nf\ng"
-    );
+    assert_eq!(common::first_task(&requests[0]), "a\nb\nc\nd\ne\nf\ng");
     assert!(
         requests[0]["instructions"]
             .as_str()
@@ -3112,7 +3106,7 @@ async fn emacs_kills_yank_pop_and_word_case_reach_the_prompt() {
     .await;
     assert!(out.status.success());
     reader.join().unwrap();
-    assert_eq!(req[0]["input"][0]["content"][0]["text"], "ONE two");
+    assert_eq!(common::first_task(&req[0]), "ONE two");
 }
 
 #[tokio::test]
@@ -3537,7 +3531,7 @@ async fn startup_picker_cancel_starts_fresh_and_continue_prefers_interactive_his
         assert!(out.status.success() && !log.contains("cancelled"));
         let history = req[0]["input"].as_array().unwrap();
         if args == ["-c"] {
-            assert_eq!(history[0]["content"][0]["text"], "new message");
+            assert_eq!(common::first_task(&req[0]), "new message");
             assert!(log.contains("$0.0100"));
         } else {
             assert_eq!(history.len(), 1);
@@ -3838,7 +3832,7 @@ async fn usage_and_window_stops_return_to_prompt_without_automatic_resubmission(
     assert!(out.status.success() && out.stdout == b"done\n", "{log}");
     assert_eq!(req[1]["input"][1]["content"][0]["text"], "two");
     assert_eq!(req[2]["input"].as_array().unwrap().len(), 1);
-    assert_eq!(req[2]["input"][0]["content"][0]["text"], "fresh");
+    assert_eq!(common::first_task(&req[2]), "fresh");
 }
 
 #[tokio::test]

@@ -128,14 +128,15 @@ pub fn request(body: &Value, provider: Provider) -> Result<Value> {
                 }
             }
             _ => {
+                let text = crate::session::content_text(&item["content"]);
                 let role = match item["role"].as_str() {
                     Some("assistant") => "assistant",
                     Some("user") => "user",
+                    Some("developer") if text.starts_with("[harness]") => "user",
                     Some("developer" | "system") if anth => "user",
                     Some("developer" | "system") => "system",
                     _ => bail!("unsupported history item"),
                 };
-                let text = crate::session::content_text(&item["content"]);
                 let mut parts = vec![];
                 if !text.is_empty() {
                     parts.push(json!({"type":"text","text":text}));

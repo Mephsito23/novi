@@ -456,7 +456,7 @@ impl Console {
             self.terminal,
             self.max_turns,
             self.ui,
-            &self.project.context,
+            &self.project,
         )?);
         self.pending = None;
         Ok(())
@@ -839,7 +839,6 @@ impl Console {
         let ui = self.ui;
         self.agent()?;
         let agent = self.active.as_mut().context("missing agent")?;
-        agent.model.set_context(&self.project.context);
         let mut task = task.to_owned();
         loop {
             agent.submit(&task, &draft).await?;

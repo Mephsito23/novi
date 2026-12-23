@@ -83,7 +83,7 @@ impl Server {
                 false,
                 self.max_turns,
                 Ui::new(Default::default()),
-                &project.context,
+                &project,
             )?;
             if load {
                 let mut sent = Ok(());

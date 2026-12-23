@@ -356,6 +356,8 @@ async fn tool_progress_can_trigger_compaction_without_replaying_the_command() {
     .await;
     assert_eq!(out.stdout, b"finished\n");
     assert_eq!(req[1]["tools"], json!([]));
+    assert!(req[1]["input"].to_string().contains("<environment>"));
+    assert!(!req[2].to_string().contains("<environment>"));
     assert!(req[2]["input"][0].to_string().contains("task so far"));
     assert_eq!(req[2]["input"][1]["call_id"], "one");
     assert_eq!(req[2]["input"][2]["call_id"], "one");

@@ -37,8 +37,9 @@ async fn ordered_calls_edit_context_and_finish_only_on_text() {
         .replace("{transcript_path}", path.to_str().unwrap())
         .replace("{image_part}", "an input_image part");
     let prompt = req[0]["instructions"].as_str().unwrap();
-    assert!(prompt.starts_with(&expected));
-    assert!(prompt.contains("<environment>") && prompt.contains("cwd: "));
+    assert_eq!(prompt, expected);
+    assert_eq!(common::first_task(&req[0]), "task");
+    assert!(!req[1].to_string().contains("<environment>"));
     let items = &req[1]["input"];
     assert_eq!(items[0]["content"], "short");
     assert_eq!(items[4]["call_id"], "a");
@@ -51,7 +52,9 @@ async fn ordered_calls_edit_context_and_finish_only_on_text() {
     );
     assert_eq!(items[6]["role"], "developer");
     let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    assert_eq!(saved["items"][7], text("done"));
+    assert!(items[6].to_string().contains("1 -> 1 items; the 5 items"));
+    assert!(items[7].to_string().contains("[harness] turn 1"));
+    assert_eq!(saved["items"][8], text("done"));
     assert!(!saved.to_string().contains("unit-secret"));
 }
 
@@ -141,7 +144,10 @@ async fn timeout_and_output_limits_are_visible_to_model() {
     let items = &req[1]["input"];
     assert!(items[3]["output"].as_str().unwrap().contains("timeout"));
     let output = items[4]["output"].as_str().unwrap();
-    assert!(output.len() < 40100 && output.contains("truncated"));
+    assert!(
+        output.len() < 40200
+            && output.contains("truncated; captured output: $NOVI_SESSION/output-")
+    );
 }
 
 #[tokio::test]
@@ -188,7 +194,12 @@ async fn runtime_parity_progress_cache_and_unicode_output() {
     )
     .unwrap();
     let mut replies: Vec<_> = (0..5)
-        .map(|i| complete(vec![call(&i.to_string(), "printf 甲乙丙丁戊己庚辛壬癸")]))
+        .map(|i| {
+            complete(vec![call(
+                &i.to_string(),
+                "printf 甲乙丙丁戊己庚辛壬癸甲乙丙丁戊己庚",
+            )])
+        })
         .collect();
     replies.push(complete(vec![text("finished")]));
     let (out, r) = run(d, &["--yes", "task"], replies).await;
@@ -240,4 +251,82 @@ async fn runtime_parity_budget_stops_next_request() {
             .contains("## Progress updates")
     );
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("max_cost_usd"));
+}
+
+#[tokio::test]
+async fn short_output_limit_preserves_status_and_locates_redacted_capture() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    fs::create_dir(dir.join(".novi")).unwrap();
+    fs::write(
+        dir.join(".novi/config.json"),
+        r#"{"tool_output_max_chars":14}"#,
+    )
+    .unwrap();
+    let (out, req) = run(
+        dir,
+        &["--yes", "test"],
+        vec![
+            complete(vec![
+                call(
+                    "a",
+                    "printf '甲乙丙丁戊己庚 hidden\nTOKEN=private-value\n辛壬癸甲乙丙丁'; exit 7",
+                ),
+                call("b", "exit 123"),
+            ]),
+            complete(vec![text("done")]),
+        ],
+    )
+    .await;
+    assert!(out.status.success());
+    let result = &req[1]["input"][3];
+    let output = result["output"].as_str().unwrap();
+    assert!(
+        output.starts_with("甲乙丙丁戊己庚\n…[") && output.contains("辛壬癸甲乙丙丁\n[exit 7,"),
+        "{output}"
+    );
+    assert!(result.get("output_file").is_none());
+    assert!(!output.contains("hidden"));
+    let silent = req[1]["input"][4]["output"].as_str().unwrap();
+    assert!(silent.starts_with("[exit 123,") && !silent.contains("truncated"));
+    let name = output
+        .split_once("$NOVI_SESSION/")
+        .unwrap()
+        .1
+        .split(']')
+        .next()
+        .unwrap();
+    assert!(name.starts_with("output-") && name.ends_with(".txt"));
+    let capture = fs::read_to_string(transcript_path(dir).with_file_name(name)).unwrap();
+    assert!(
+        capture.contains("hidden")
+            && capture.contains("[redacted]")
+            && !capture.contains("private-value")
+    );
+}
+
+#[tokio::test]
+async fn resuming_a_pending_edit_does_not_acknowledge_it_twice() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let edit = r#"echo '{"items":[]}' > "$NOVI_SESSION/transcript.json""#;
+    let (out, _) = common::run_with(
+        dir,
+        &["--yes", "start"],
+        vec![complete(vec![call("edit", edit)])],
+        |cmd| {
+            cmd.env("NOVI_MAX_TURNS", "1");
+        },
+    )
+    .await;
+    assert!(!out.status.success());
+    let (out, req) = run(dir, &["-c", "continue"], vec![complete(vec![text("done")])]).await;
+    assert!(out.status.success());
+    assert_eq!(
+        req[0]["input"]
+            .to_string()
+            .matches("loaded your edited transcript.json")
+            .count(),
+        1
+    );
 }

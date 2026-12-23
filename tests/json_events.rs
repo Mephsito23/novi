@@ -385,11 +385,20 @@ async fn edit_metadata_distinguishes_a_view_from_replacing_history() {
     let d = home.path();
     let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
     let image = json!({"type":"input_image","image_url":format!("data:image/png;base64,{png}")});
-    let items = json!({"items":[{"type":"message","role":"user","content":[{"type":"input_text","text":"look"},image]}]});
+    // A known prefix makes this an image-only edit, independent of the cwd and date.
+    let session = d.join(".novi/sessions/view");
+    fs::create_dir_all(&session).unwrap();
+    let prefix = text("ready");
+    fs::write(
+        session.join("transcript.json"),
+        json!({"items":[prefix]}).to_string(),
+    )
+    .unwrap();
+    let items = json!({"items":[prefix,{"type":"message","role":"user","content":[{"type":"input_text","text":"look"},image]}]});
     fs::write(d.join("view.json"), items.to_string()).unwrap();
     let (out, _) = run(
         d,
-        &["-p", "--json", "--yes", "look"],
+        &["-p", "--json", "--yes", "--resume", "view", "look"],
         vec![
             complete(vec![call(
                 "view",

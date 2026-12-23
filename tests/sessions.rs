@@ -117,7 +117,7 @@ async fn same_home_separates_project_directories_and_continue_uses_latest() {
     )
     .await;
     ok(out);
-    assert_eq!(req[0]["input"][0]["content"][0]["text"], "second");
+    assert_eq!(common::first_task(&req[0]), "second");
 }
 
 #[tokio::test]

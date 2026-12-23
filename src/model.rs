@@ -51,7 +51,6 @@ pub struct Model {
     cache_off: std::cell::Cell<bool>,
     pub config: Config,
     pub instructions: String,
-    base_len: usize,
 }
 
 #[derive(Deserialize)]
@@ -76,10 +75,13 @@ pub struct Response {
 }
 
 impl Model {
-    pub fn new(config: Config, transcript: &str) -> Result<Self> {
+    pub fn new(config: Config, transcript: &str, interactive: bool) -> Result<Self> {
         let mut instructions = include_str!("prompt.md")
             .replace("{image_part}", "an input_image part")
             .replace("{transcript_path}", transcript);
+        if interactive {
+            instructions.push_str("\nThis is an interactive session with a person. A reply without a tool call ends your turn and is shown to them; their next message continues the session.\n");
+        }
         if config.progress_updates == Some(true) {
             instructions.push_str(crate::agent::progress::PROMPT);
         }
@@ -104,15 +106,10 @@ impl Model {
             trace: config.trace_requests.then(|| session_id.clone()),
             session_id,
             config,
-            base_len: instructions.len(),
             instructions,
         })
     }
 
-    pub fn set_context(&mut self, context: &str) {
-        self.instructions.truncate(self.base_len);
-        self.instructions += &self.redact(context.into());
-    }
     fn trace(&self, body: &Value) {
         if let Some(id) = &self.trace
             && let Err(err) = crate::trace::record(id, body, self.config.key.as_deref())
@@ -509,7 +506,7 @@ pub async fn check(mut cfg: Config, budget: usize) -> Result<()> {
     cfg.trace_requests = false;
     cfg.prompt_cache_key = false;
     cfg.max_output_tokens = Some(cfg.max_output_tokens.unwrap_or(1024).min(1024));
-    let mut model = Model::new(cfg, "check/transcript.json")?;
+    let mut model = Model::new(cfg, "check/transcript.json", false)?;
     model.instructions =
         "Test tool calling only. The client simulates the fixed probe; no shell is available."
             .into();

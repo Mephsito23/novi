@@ -29,9 +29,9 @@ pub struct Project {
     pub trusted: bool,
     pub commands: BTreeMap<String, Command>,
     bases: Vec<PathBuf>,
-    context_prefix: usize,
+    instructions: Vec<(PathBuf, &'static str)>,
     skill_mode: SkillMode,
-    pub context: String,
+    servers: Vec<String>,
 }
 fn read(path: &Path, limit: u64) -> Result<Option<String>> {
     let meta = match path.symlink_metadata() {
@@ -86,30 +86,13 @@ impl Project {
         let git = cwd.ancestors().find(|p| p.join(".git").exists());
         let root = git.unwrap_or(&cwd);
         let trusted = trust || crate::config::trusted(root)?;
-        let shell = env::var("SHELL").unwrap_or_else(|_| "sh".into());
-        let mut context = format!(
-            "\n<environment>\ncwd: {}\nos: {} ({})\nshell: {} (commands run in bash -c)\ndate: {}",
-            cwd.display(),
-            env::consts::OS,
-            env::consts::ARCH,
-            Path::new(&shell)
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy(),
-            chrono::Utc::now().date_naive()
-        );
-        if let Some(root) = git {
-            context += &format!("\ngit repository: {}", root.display());
-        }
-        context += "\n</environment>";
         let mut project = Self {
             root: root.into(),
             trusted,
-            context,
+            instructions: vec![(home.clone(), "user")],
             ..Default::default()
         };
-        let mut bases = vec![home.clone()];
-        project.instructions(&home, "user")?;
+        let mut bases = vec![home];
         if trusted {
             let mut dirs: Vec<_> = cwd
                 .ancestors()
@@ -117,7 +100,7 @@ impl Project {
                 .collect();
             dirs.reverse();
             for dir in dirs {
-                project.instructions(dir, "project")?;
+                project.instructions.push((dir.to_owned(), "project"));
                 if dir == root || dir == cwd {
                     bases.push(dir.join(".agents"));
                     bases.push(dir.join(".novi"));
@@ -125,7 +108,6 @@ impl Project {
             }
         }
         project.bases = bases;
-        project.context_prefix = project.context.len();
         project.refresh()?;
         Ok(project)
     }
@@ -144,22 +126,62 @@ impl Project {
         let (mode, servers) = crate::config::project_extensions()?;
         self.skill_mode = mode;
         self.commands = found;
-        self.context.truncate(self.context_prefix);
-        if !servers.is_empty() {
-            self.context += &format!(
-                "\nMCP servers: {servers:?}. Use novi mcp tools SERVER [TOOL] or novi mcp call SERVER TOOL '{{}}' via Bash."
-            );
+        self.servers = servers;
+        Ok(())
+    }
+
+    // Like FreeHand, freeze the project background into the first user message.
+    pub fn context_block(&self) -> Result<String> {
+        let cwd = env::current_dir()?.canonicalize()?;
+        let shell = env::var("SHELL").unwrap_or_else(|_| "sh".into());
+        let mut context = format!(
+            "<context>\n<environment>\ncwd: {}\nos: {} ({})\nshell: {} (commands run in bash -c)\ndate: {}",
+            cwd.display(),
+            env::consts::OS,
+            env::consts::ARCH,
+            Path::new(&shell)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy(),
+            chrono::Utc::now().date_naive()
+        );
+        if self.root.join(".git").exists() {
+            context += &format!("\ngit repository: {}", self.root.display());
         }
-        for (name, c) in &self.commands {
-            if c.skill && !c.manual {
-                self.context += &format!(
-                    "\nSkill {name}: {}. Read {} when needed.",
-                    c.about,
-                    c.path.display()
-                );
+        context += "\n</environment>";
+        for (dir, kind) in &self.instructions {
+            for file in ["AGENTS.md", "CLAUDE.md"] {
+                let path = dir.join(file);
+                if let Some(text) = read(&path, 40000)? {
+                    context += &format!(
+                        "\n<{kind}_instructions path={:?}>\n{}\n</{kind}_instructions>",
+                        path,
+                        crate::bash::redact_output(&text)
+                    );
+                    break;
+                }
             }
         }
-        Ok(())
+        let mut skills = self
+            .commands
+            .iter()
+            .filter(|(_, c)| c.skill && !c.manual)
+            .peekable();
+        if skills.peek().is_some() {
+            context += "\n<skills>\nRead a skill file when the task matches its description.";
+            for (name, c) in skills {
+                context += &format!("\n- {name}: {} ({})", c.about, c.path.display());
+            }
+            context += "\n</skills>";
+        }
+        if !self.servers.is_empty() {
+            context += &format!(
+                "\n<mcp_servers>\n{:?}. Use novi mcp tools SERVER [TOOL] or novi mcp call SERVER TOOL '{{}}' via Bash.\n</mcp_servers>",
+                self.servers
+            );
+        }
+        context += "\n</context>\n\n";
+        Ok(context)
     }
     pub fn skill_list(&self) -> String {
         let mut lines = String::new();
@@ -199,20 +221,6 @@ impl Project {
             return Ok(None);
         }
         Ok(Some(crate::cli::literal_task(task).to_owned()))
-    }
-    fn instructions(&mut self, dir: &Path, kind: &str) -> Result<()> {
-        for file in ["AGENTS.md", "CLAUDE.md"] {
-            let path = dir.join(file);
-            if let Some(text) = read(&path, 40000)? {
-                self.context += &format!(
-                    "\n<{kind}_instructions path={:?}>\n{}\n</{kind}_instructions>",
-                    path,
-                    crate::bash::redact_output(&text)
-                );
-                break;
-            }
-        }
-        Ok(())
     }
     fn scan(commands: &mut BTreeMap<String, Command>, dir: &Path, skill: bool) -> Result<()> {
         if !dir.is_dir() || dir.canonicalize()? != dir {

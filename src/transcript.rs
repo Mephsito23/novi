@@ -44,6 +44,7 @@ pub struct Transcript {
     saved: Vec<u8>,
     fallback: Option<History>,
     edit: Option<(Size, Size)>,
+    edit_notice: Option<(usize, usize)>,
 }
 
 impl Transcript {
@@ -54,6 +55,7 @@ impl Transcript {
             saved: Vec::new(),
             fallback: None,
             edit: None,
+            edit_notice: None,
         }
     }
 
@@ -70,6 +72,8 @@ impl Transcript {
                 Size::measure(&saved.items, old.len()),
                 Size::measure(&transcript.history.items, bytes.len()),
             ));
+            // A pending edit may already include its notice from the previous run.
+            // Only newly observed changes in apply_edit enqueue one.
             transcript.fallback = Some(saved);
         }
         transcript.saved = bytes;
@@ -78,6 +82,7 @@ impl Transcript {
 
     pub fn copy_from(&mut self, src: &Self) -> Result<()> {
         self.history = parse(&src.saved)?;
+        self.edit_notice = src.edit_notice;
         if let Some(old) = &src.fallback {
             self.fallback = Some(History {
                 items: old.items.clone(),
@@ -259,7 +264,7 @@ impl Transcript {
     }
 
     // An edit replaces only the prefix on disk, never the new model or tool results.
-    pub fn append(&mut self, tail: Vec<Value>) -> Result<()> {
+    pub fn append(&mut self, mut tail: Vec<Value>) -> Result<()> {
         if !self.saved.is_empty() {
             let bytes = read(&self.path())?.context("missing transcript.json")?;
             if bytes != self.saved {
@@ -276,12 +281,31 @@ impl Transcript {
         if let Some(old) = &mut self.fallback {
             old.items.extend_from_slice(&tail);
         }
+        // Keep the acknowledgement out of the fallback. Between turns it
+        // precedes the new question. Mid-turn it follows all tool results.
+        if let Some((before, after)) = self.edit_notice.take() {
+            let mut kept = tail.len();
+            if tail.first().is_some_and(|i| i["role"] == "user") {
+                kept = 0;
+            } else if tail.last().is_some_and(|i| i["role"] == "developer") {
+                kept -= 1;
+            }
+            let suffix = if kept == 0 {
+                String::new()
+            } else {
+                format!("; the {kept} items of the current turn were appended after them")
+            };
+            tail.insert(kept, message("developer", &format!(
+                "[harness] loaded your edited transcript.json ({before} -> {after} items{suffix})."
+            )));
+        }
         self.history.items.extend(tail);
         self.save()
     }
 
     fn apply_edit(&mut self, edited: History, bytes: usize) {
         // Measure the replaced history before appending any new tool results.
+        self.edit_notice = Some((self.history.items.len(), edited.items.len()));
         self.edit = Some((
             Size::measure(&self.history.items, self.saved.len()),
             Size::measure(&edited.items, bytes),

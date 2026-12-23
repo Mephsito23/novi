@@ -21,6 +21,18 @@ pub fn complete(output: Vec<Value>) -> Value {
     json!({"status":"completed","output":output,"usage":{"input_tokens":30,"output_tokens":5,"cost_usd":0.01}})
 }
 
+// Check the first user message separately from its editable context block.
+#[allow(dead_code)]
+pub fn first_task(request: &Value) -> &str {
+    let first = &request["input"][0];
+    assert_eq!(first["type"], "message");
+    assert_eq!(first["role"], "user");
+    assert_eq!(first["content"][0]["type"], "input_text");
+    let text = first["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("<context>\n<environment>"));
+    text.split_once("</context>\n\n").unwrap().1
+}
+
 pub fn transcript_path(dir: &Path) -> PathBuf {
     fs::read_dir(dir.join(".novi/sessions"))
         .unwrap()

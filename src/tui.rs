@@ -82,9 +82,6 @@ pub fn reset_image_budget(name: Option<&str>) -> Result<()> {
 pub fn project(p: &crate::project::Project) {
     with(|v| v.project = p.clone());
 }
-pub fn project_context() -> Option<String> {
-    with(|v| v.project.context.clone())
-}
 pub fn first_message(text: String) -> Result<Draft> {
     let mut draft = Draft::from(clean(&text));
     if let Some(Err(err)) = with(|v| draft.prepare_images(&v.project, v.image_limit)) {

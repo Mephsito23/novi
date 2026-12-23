@@ -400,24 +400,38 @@ pub fn capture(dir: &Path, name: &str) -> Option<String> {
 }
 
 pub fn for_model(text: String) -> String {
-    truncate_middle(text, OUTPUT_LIMIT)
+    truncate_middle(text, OUTPUT_LIMIT, None)
 }
-pub fn truncate_middle(mut text: String, limit: usize) -> String {
+
+pub fn truncate_middle(mut text: String, limit: usize, archive: Option<&str>) -> String {
     if limit == 0 || text.len() <= limit {
         return text;
     }
-    let chars = text.chars().count();
+    // run_command appends these lines after capturing stdout and stderr. Keep
+    // them intact even when the user only wants a few characters of output.
+    let is_status = |line: &str| line.starts_with("[exit ") || line.starts_with("[killed after ");
+    let body = match text.rsplit_once('\n') {
+        None if is_status(&text) => return text,
+        Some((body, status)) if is_status(status) => body
+            .strip_suffix("\n[output truncated at 4000000 bytes]")
+            .unwrap_or(body),
+        _ => &text,
+    };
+    let chars = body.chars().count();
     if chars > limit {
         let head = limit / 2;
-        let left = text.char_indices().nth(head).map_or(text.len(), |p| p.0);
-        let right = text
+        let left = body.char_indices().nth(head).map_or(body.len(), |p| p.0);
+        let right = body
             .char_indices()
             .rev()
             .nth(limit - head - 1)
-            .map_or(text.len(), |p| p.0);
+            .map_or(body.len(), |p| p.0);
+        let location = archive
+            .map(|name| format!("; captured output: $NOVI_SESSION/{name}"))
+            .unwrap_or_default();
         text.replace_range(
             left..right,
-            &format!("\n…[{} chars truncated]…\n", chars - limit),
+            &format!("\n…[{} chars truncated{location}]…\n", chars - limit),
         );
     }
     text

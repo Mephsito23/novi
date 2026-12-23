@@ -29,10 +29,8 @@ async fn bash_result_and_encrypted_reasoning_reach_the_next_request() {
         fs::read_to_string(dir.path().join("hello.txt")).unwrap(),
         "hello\n"
     );
-    assert_eq!(
-        req[0]["input"],
-        json!([{"type":"message","role":"user","content":[{"type":"input_text","text":"create file"}]}])
-    );
+    assert_eq!(req[0]["input"].as_array().unwrap().len(), 1);
+    assert_eq!(common::first_task(&req[0]), "create file");
     assert_eq!(req[0]["store"], false);
     assert_eq!(req[0]["include"], json!(["reasoning.encrypted_content"]));
     let items = req[1]["input"].as_array().unwrap();
@@ -438,18 +436,15 @@ async fn trust_gates_layered_context_templates_and_skills() {
         })
         .await;
         assert!(out.status.success());
-        let prompt = req[0]["instructions"].as_str().unwrap();
+        let message = req[0]["input"][0]["content"][0]["text"].as_str().unwrap();
+        let (prompt, task) = message.split_once("</context>\n\n").unwrap();
+        assert!(!req[0]["instructions"].to_string().contains("always-global"));
         assert!(prompt.contains("always-global"));
         assert!(!prompt.contains("wrong-fallback") && !prompt.contains("read-on-demand"));
         for note in ["repo-rule", "inner-rule", "run tests"] {
             assert_eq!(prompt.contains(note), args[0] == "--trust-project");
         }
-        assert!(
-            req[0]["input"][0]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains(expected)
-        );
+        assert!(task.contains(expected));
     }
 }
 #[tokio::test]
@@ -628,7 +623,12 @@ async fn copilot_adapter_does_not_grant_permission_or_inherit_openai_credentials
     );
     assert!(!dir.join("forbidden").exists());
     let req: Value = serde_json::from_slice(&fs::read(dir.join("request")).unwrap()).unwrap();
-    assert_eq!(req["items"][0]["content"], "hi");
+    assert!(
+        req["items"][0]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("</context>\n\nhi")
+    );
 }
 
 #[tokio::test]
@@ -927,7 +927,7 @@ async fn print_dash_reads_standard_input_as_task() {
     )
     .await;
     assert_eq!(out.stdout, b"ok\n");
-    assert_eq!(req[0]["input"][0]["content"][0]["text"], "hello\nworld");
+    assert_eq!(common::first_task(&req[0]), "hello\nworld");
     let (out, _) = run(home.path(), &["-p", "-"], vec![]).await;
     assert!(!out.status.success() && out.stdout.is_empty());
 }
@@ -1033,7 +1033,7 @@ async fn print_parses_options_after_the_prompt_and_honours_separator() {
         ),
     ] {
         let (out, req) = run(dir.path(), &args, vec![complete(vec![text("ok")])]).await;
-        assert_eq!(req[0]["input"][0]["content"][0]["text"], want);
+        assert_eq!(common::first_task(&req[0]), want);
         assert_eq!(req[0]["model"], "other");
         assert!(out.status.success());
         assert_eq!(
@@ -1057,7 +1057,7 @@ async fn print_stdin_with_trailing_json_reads_the_pipe() {
         },
     )
     .await;
-    assert_eq!(req[0]["input"][0]["content"][0]["text"], "from stdin");
+    assert_eq!(common::first_task(&req[0]), "from stdin");
     assert!(
         String::from_utf8(out.stdout)
             .unwrap()
@@ -1075,7 +1075,7 @@ async fn print_treats_subcommand_names_as_tasks() {
         let (out, req) = run(dir.path(), args, vec![complete(vec![text("ok")])]).await;
         assert!(out.status.success());
         assert_eq!(
-            req[0]["input"][0]["content"][0]["text"],
+            common::first_task(&req[0]),
             args.iter()
                 .find(|a| !a.starts_with('-'))
                 .unwrap()
@@ -1122,4 +1122,56 @@ async fn logout_by_variable_requires_terminal_without_model_or_config_changes() 
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("interactive terminal"));
     assert!(!home.path().join(".novi/config.json").exists());
+}
+
+#[tokio::test]
+async fn project_context_is_editable_once_and_stays_out_of_replay() {
+    let home = tempdir().unwrap();
+    let d = home.path();
+    fs::write(d.join("AGENTS.md"), "project-rule").unwrap();
+    let edit =
+        r#"echo '{"items":[{"role":"user","content":"short"}]}' > "$NOVI_SESSION/transcript.json""#;
+    let (out, r) = run(
+        d,
+        &["--trust-project", "--yes", "task"],
+        vec![complete(vec![call("a", edit)]), complete(vec![text("ok")])],
+    )
+    .await;
+    assert!(out.status.success());
+    assert!(!r[0]["instructions"].to_string().contains("project-rule"));
+    let first = r[0]["input"][0]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        first.starts_with("<context>\n<environment>")
+            && first.contains("project-rule")
+            && first.ends_with("</context>\n\ntask")
+    );
+    assert!(!r[1].to_string().contains("project-rule"));
+    assert_eq!(r[1]["input"][2]["type"], "function_call_output");
+    assert!(
+        r[1]["input"]
+            .to_string()
+            .contains("loaded your edited transcript.json")
+    );
+    let path = transcript_path(d);
+    assert!(
+        !fs::read_to_string(path.with_file_name("history.jsonl"))
+            .unwrap()
+            .contains("project-rule")
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(path.with_file_name("session.json")).unwrap())
+            .unwrap()["title"],
+        "task"
+    );
+    fs::write(d.join("AGENTS.md"), "changed-rule").unwrap();
+    for args in [
+        vec!["--trust-project", "-c", "next"],
+        vec!["--trust-project", "-c", "--fork", "branch"],
+    ] {
+        let (out, r) = run(d, &args, vec![complete(vec![text("ok")])]).await;
+        assert!(out.status.success());
+        assert!(
+            !r[0].to_string().contains("changed-rule") && !r[0].to_string().contains("<context>")
+        );
+    }
 }

@@ -96,6 +96,16 @@ async fn protocol(anth: bool, cut: bool, reject_reasoning: bool) {
                 }
                 ("text/event-stream", stream)
             } else {
+                if !anth {
+                    let note = req["messages"].as_array().unwrap().last().unwrap();
+                    assert_eq!(note["role"], "user");
+                    assert!(
+                        note["content"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with("[harness] turn ")
+                    );
+                }
                 assert!(req["messages"].to_string().contains("exit 0"));
                 assert_eq!(req["messages"].to_string().contains("turn-only"), i == 1);
                 if anth {
@@ -217,6 +227,9 @@ async fn acp_rejects_other_cwd_routes_updates_and_cancels() {
  input.write_all(rpc(i,"session/prompt",json!({"sessionId":id,"prompt":[{"type":"text","text":"test"}]})).as_bytes()).await.unwrap();
  let (socket,_)=server.accept().await.unwrap();let mut socket=BufReader::new(socket);let mut head=String::new();while !head.ends_with("\r\n\r\n"){assert!(socket.read_line(&mut head).await.unwrap()>0);}
  let size:usize=head.lines().find_map(|s|s.strip_prefix("content-length: ")).unwrap().parse().unwrap();let mut bytes=vec![0;size];socket.read_exact(&mut bytes).await.unwrap();
+ let req:Value=serde_json::from_slice(&bytes).unwrap();
+ assert_eq!(req["input"].to_string().matches("<context>").count(),1);
+ assert!(!req["instructions"].to_string().contains("<environment>"));
  if i==4{
  let body=json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}]}).to_string();socket.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
  let update=parse(output.next_line().await.unwrap().unwrap());assert_eq!(update["method"],"session/update");assert_eq!(update["params"]["update"]["content"]["text"],"hi");
@@ -896,4 +909,42 @@ async fn static_credentials_never_retry_unauthorized_requests() {
         assert_eq!(req.len(), 1);
         assert!(!String::from_utf8_lossy(&out.stderr).contains("token-a"));
     }
+}
+
+#[tokio::test]
+async fn anthropic_compaction_keeps_tools_without_reusing_old_thinking() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    fs::create_dir(root.join(".novi")).unwrap();
+    fs::write(root.join(".novi/config.json"), json!({
+        "provider":"anthropic", "model":"mock", "stream":false,
+        "gateway":{"api_base":format!("http://{}/v1",server.local_addr().unwrap()),"api_key_env":"SOURCE_A"},
+        "compaction":{"enabled":true,"threshold_tokens":1500,"keep_recent_tokens":100}
+    }).to_string()).unwrap();
+    let tool = json!({"stop_reason":"tool_use","usage":{"input_tokens":2000},"content":[
+        {"type":"thinking","thinking":"earlier","signature":"old-signature"},
+        {"type":"redacted_thinking","data":"old-redaction"},
+        {"type":"tool_use","id":"one","name":"bash","input":{"command":"echo once >> marker; printf '%02000d' 1"}}
+    ]});
+    let reply = |s: &str| json!({"stop_reason":"end_turn","content":[{"type":"text","text":s}]});
+    let (out, requests) = probe(
+        root,
+        &server,
+        &["-p", "--yes", &"x".repeat(4000)],
+        vec![
+            (200, tool),
+            (200, reply("checkpoint")),
+            (200, reply("done")),
+        ],
+    )
+    .await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(fs::read_to_string(root.join("marker")).unwrap(), "once\n");
+    assert!(requests[1].get("tools").is_none());
+    let kept = requests[2]["messages"].to_string();
+    assert!(
+        kept.contains("<summary>") && kept.contains("tool_use") && kept.contains("tool_result")
+    );
+    assert!(!kept.contains("old-signature") && !kept.contains("old-redaction"));
 }

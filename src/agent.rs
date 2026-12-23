@@ -85,6 +85,7 @@ impl Repairs {
 
 pub struct Agent {
     pub model: Model,
+    initial_context: Option<String>,
     warned: bool,
     title_candidate: bool,
     pending_title: Option<(String, String)>,
@@ -108,7 +109,7 @@ impl Agent {
         terminal: bool,
         max_turns: usize,
         ui: Ui,
-        context: &str,
+        project: &crate::project::Project,
     ) -> Result<Self> {
         session.check_cwd()?;
         session.recover()?;
@@ -117,14 +118,17 @@ impl Agent {
         }
         let transcript = &session.transcript;
         let seen = session.seen_calls()?;
-        let mut model = Model::new(
+        let model = Model::new(
             config,
             transcript
                 .path()
                 .to_str()
                 .context("session path isn't UTF-8")?,
+            session.info.interactive == Some(true),
         )?;
-        model.set_context(context);
+        let initial_context = (session.info.turns == 0 && transcript.items().is_empty())
+            .then(|| project.context_block())
+            .transpose()?;
         if ui.live && !crate::tui::active() {
             ui.notice(&format!(
                 "{} · session {}",
@@ -144,6 +148,7 @@ impl Agent {
         session.keep();
         let mut agent = Self {
             model,
+            initial_context,
             warned: false,
             title_candidate: session.info.title.is_empty(),
             pending_title: None,
@@ -224,7 +229,7 @@ impl Agent {
             .await?;
         let cmd = self.model.redact(cmd.to_owned());
         let out = self.model.redact(out);
-        bash::archive(&self.session.transcript.dir, &out);
+        let file = bash::archive(&self.session.transcript.dir, &out);
         if crate::tui::active() {
             crate::tui::line!("{}", crate::style::clean(&bash::for_model(out.clone())));
         } else if self.ui.live {
@@ -235,10 +240,15 @@ impl Agent {
         self.session.start(
             &format!(
                 "I ran this command myself:\n$ {cmd}\n{}",
-                bash::truncate_middle(out, self.model.config.tool_output_max_chars)
+                bash::truncate_middle(
+                    out,
+                    self.model.config.tool_output_max_chars,
+                    file.as_deref()
+                )
             ),
             &self.model,
             &crate::tui::Draft::shared(String::new()),
+            None,
         )?;
         self.ui
             .notice("The model will see the output with your next message");
@@ -360,8 +370,13 @@ impl Agent {
         Ok(())
     }
     async fn turn(&mut self, task: &str, draft: &crate::tui::Draft) -> Result<()> {
-        self.session
-            .start(&self.model.redact(task.to_owned()), &self.model, draft)?;
+        self.session.start(
+            &self.model.redact(task.to_owned()),
+            &self.model,
+            draft,
+            self.initial_context.as_deref(),
+        )?;
+        self.initial_context = None;
         crate::tui::usage(self.footer());
         let started = Instant::now();
         let mut empty = 0;
@@ -391,13 +406,8 @@ impl Agent {
                         self.ui.notice(&label);
                     }
                     self.session
-                        .start(&self.model.redact(message), &self.model, &line)?;
+                        .start(&self.model.redact(message), &self.model, &line, None)?;
                 }
-            }
-            if remaining < self.max_turns
-                && let Some(context) = crate::tui::project_context()
-            {
-                self.model.set_context(&context);
             }
             if let Some(note) = self.session.transcript.attach_local_images(limit).await? {
                 self.session.event("view_image", &note);
@@ -409,6 +419,12 @@ impl Agent {
                 Some(items) => Some(items),
                 None => self.compact(false, &mut remaining).await?,
             };
+            // Anthropic signs thinking against the pre-compaction prefix.
+            if compacted.is_some()
+                && self.model.config.provider == crate::config::Provider::Anthropic
+            {
+                ongoing.clear();
+            }
             let summary_requested = remaining < budget_before_compaction;
             self.check_budget()?;
             if let Some(note) = progress.as_mut().and_then(|p| p.note(Instant::now())) {
@@ -720,7 +736,11 @@ impl Agent {
                     self.ui.result(&output);
                 }
                 let file = bash::archive(&self.session.transcript.dir, &output);
-                let output = bash::truncate_middle(output, self.model.config.tool_output_max_chars);
+                let output = bash::truncate_middle(
+                    output,
+                    self.model.config.tool_output_max_chars,
+                    file.as_deref(),
+                );
                 events::tool_end(&output)?;
                 let mut result = json!({
                     "type": "function_call_output",
