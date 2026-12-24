@@ -187,7 +187,7 @@ By default, novi groups tool calls by operation and previews the most recent err
 
 When reading code and diffs:
 
-- `read`, `search`, and `ast_search` use the file extension to highlight syntax for supported languages. Line numbers stay gray.
+- `read`, `search`, and `ast_search` use the file extension to highlight syntax for supported languages. Line numbers stay gray. If a line is too long or exceeds the parser’s step limit, novi displays that line and the rest of the snippet in one color, preserving the text. The same rule applies to code blocks in replies.
 - In unified diffs for file changes and `git diff` output, green `+` marks additions, red `-` marks deletions, and blue `@@` marks the location of each change. These symbols remain visible when color is off.
 
 In this example, `›` marks a native tool call and `$` marks a Bash command. The output of each step is omitted.

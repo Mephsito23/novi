@@ -122,10 +122,18 @@ fn chunks(s: &str, width: usize) -> Vec<String> {
     crate::tui::wrap(s, width)
 }
 use std::sync::LazyLock;
-use syntect::{easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet};
+use syntect::{
+    highlighting::{HighlightIterator, HighlightState, Highlighter, ThemeSet},
+    parsing::{ParseState, ScopeStack, SyntaxSet},
+};
 static SYNTAX: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_nonewlines);
 static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
-pub(crate) fn highlighter(ui: Ui, lang: &str) -> Option<HighlightLines<'static>> {
+pub(crate) struct Syntax {
+    parser: ParseState,
+    colors: Highlighter<'static>,
+    state: HighlightState,
+}
+pub(crate) fn highlighter(ui: Ui, lang: &str) -> Option<Syntax> {
     if !ui.live || lang.is_empty() {
         return None;
     }
@@ -143,18 +151,21 @@ pub(crate) fn highlighter(ui: Ui, lang: &str) -> Option<HighlightLines<'static>>
     } else {
         "base16-ocean.dark"
     })?;
-    Some(HighlightLines::new(syntax, theme))
+    let colors = Highlighter::new(theme);
+    Some(Syntax {
+        parser: ParseState::new(syntax),
+        state: HighlightState::new(&colors, ScopeStack::new()),
+        colors,
+    })
 }
-pub(crate) fn highlight(
-    ui: Ui,
-    parser: &mut Option<HighlightLines<'static>>,
-    line: &str,
-) -> String {
-    // Bound work on generated/minified lines. Parser state normally spans the entire fence.
+pub(crate) fn highlight(ui: Ui, syntax: &mut Option<Syntax>, line: &str) -> String {
+    // Zero-width grammar matches can loop even on a short line. Count parser steps too.
+    let limit = std::num::NonZeroUsize::new(4096);
     if line.len() <= 8192
-        && let Some(parser) = parser
-        && let Ok(spans) = parser.highlight_line(line, &SYNTAX)
+        && let Some(s) = syntax
+        && let Ok(parsed) = s.parser.parse_line_with_limit(line, &SYNTAX, limit)
     {
+        let spans = HighlightIterator::new(&mut s.state, &parsed.ops, line, &s.colors);
         let mut out = String::new();
         let mut last = None;
         for (style, text) in spans {
@@ -170,6 +181,8 @@ pub(crate) fn highlight(
         }
         return out;
     }
+    // A failed parse leaves invalid state. Resume at the next code block or file.
+    *syntax = None;
     ui.paint(Code, line)
 }
 fn fence(s: &str) -> Option<(&str, &str)> {
@@ -393,7 +406,7 @@ struct Blocks {
     started: bool,
     gap: bool,
     code: Option<String>,
-    syntax: Option<HighlightLines<'static>>,
+    syntax: Option<Syntax>,
 }
 impl Blocks {
     fn paint(
@@ -676,6 +689,18 @@ pub fn blocks(s: &str) -> Vec<(&str, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn syntax_budget_preserves_text_and_resets_at_the_next_fence() {
+        let mut ui = Ui::new(crate::style::Theme::Dark);
+        ui.live = true;
+        let dense = "0,".repeat(3000);
+        let input = format!("```json\n[{dense}0]\ntrue\n```\n```json\nfalse\n```");
+        let output = render(ui, &input, 80);
+        assert!(output.contains(&ui.paint(Code, &format!("[{dense}0]"))));
+        assert!(output.contains(&ui.paint(Code, "true")));
+        assert!(!output.contains(&ui.paint(Code, "false")));
+        assert!(clean(&output).ends_with("false"));
+    }
     #[test]
     fn split_stream_finishes_like_a_single_render() {
         let mut ui = Ui::new(crate::style::Theme::Dark);

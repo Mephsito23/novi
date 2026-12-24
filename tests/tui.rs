@@ -1692,6 +1692,38 @@ async fn native_tools_show_targets_without_shell_prompts_and_replay_the_same() {
 }
 
 #[tokio::test]
+async fn nested_arrow_functions_do_not_block_tool_preview_or_reply() {
+    use serde_json::json;
+    let home = tempdir().unwrap();
+    let last = format!("x{}", ")".repeat(20));
+    let source = "(x) => f(\n".repeat(20) + &last;
+    fs::write(home.path().join("nested.ts"), &source).unwrap();
+    let read = json!({"type":"function_call","name":"read","call_id":"r",
+        "arguments":json!({"path":"nested.ts"}).to_string()});
+    let reply = format!("```js\n{}\n```\nfinished", source.replace('\n', ""));
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[("Ask novi anything", "go\r"), ("Done in", "\x04")],
+    );
+    let responses = vec![complete(vec![read]), complete(vec![text(&reply)])];
+    let (out, requests) = run_with(home.path(), &["--yes"], responses, |cmd| {
+        cmd.env("TERM", "xterm-256color")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success() && log.contains("finished"), "{log}");
+    let items = requests[1]["input"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|i| i["output"].as_str().is_some_and(|s| s.contains(&last)))
+    );
+}
+
+#[tokio::test]
 async fn expanded_code_and_edits_keep_their_colors_on_replay() {
     use serde_json::json;
     let home = tempdir().unwrap();
