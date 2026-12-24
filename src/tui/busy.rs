@@ -11,21 +11,7 @@ pub(super) fn preview(text: &str, replace_last: bool, clear: bool) -> bool {
     SIDE_SHELL
         .try_with(|_| {
             with(|v| {
-                let tail = &mut v.side_tail;
-                if clear {
-                    tail.clear();
-                }
-                if replace_last {
-                    tail.truncate(tail.rfind('\n').map_or(0, |i| i + 1));
-                }
-                tail.push_str(&clean(text));
-                let skip = tail
-                    .trim_end_matches('\n')
-                    .rmatch_indices('\n')
-                    .nth(3)
-                    .map_or(0, |(i, _)| i + 1)
-                    .max(tail.ceil_char_boundary(tail.len().saturating_sub(40000)));
-                tail.drain(..skip);
+                v.screen.side_output.update(text, replace_last, clear);
                 v.screen.dirty = true;
             });
         })
@@ -68,7 +54,7 @@ pub async fn during(
 async fn run(task: String, yes: bool, key: Option<&str>, output_limit: usize) {
     let result = dispatch(&task, yes, key, output_limit).await;
     with(|v| {
-        v.side_tail.clear();
+        v.screen.side_output = Default::default();
         v.side_stop = None;
     });
     if let Err(err) = result {

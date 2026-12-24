@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     env,
     fs::{self, File},
     io::{BufRead, BufReader, ErrorKind, Write},
@@ -293,24 +293,61 @@ struct UsageRow {
     input: u64,
     cached: u64,
     output: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    commands: Vec<String>,
 }
+
 #[derive(Default)]
 struct Total {
     input: u128,
     cached: u128,
     output: u128,
+    tools: BTreeMap<String, u64>,
+    commands: BTreeMap<String, u64>,
 }
+
+fn ranked(counts: &BTreeMap<String, u64>) -> Vec<(&str, u64)> {
+    let mut rows: Vec<_> = counts.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    rows.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    rows
+}
+
 impl Total {
     fn add(&mut self, row: &UsageRow) {
         self.input += row.input as u128;
         self.cached += row.cached as u128;
         self.output += row.output as u128;
+        if let Some(tool) = &row.tool {
+            *self.tools.entry(tool.clone()).or_default() += 1;
+            for command in &row.commands {
+                *self.commands.entry(command.clone()).or_default() += 1;
+            }
+        }
     }
-    fn print(&self, label: &str) {
+    fn print(mut self, label: &str, tools: bool) {
         println!(
             "{label} · {} input · {} cached · {} output",
             self.input, self.cached, self.output
         );
+        if tools {
+            for spec in crate::agent::tools::specs()
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                if let Some(name) = spec["name"].as_str() {
+                    self.tools.entry(name.to_owned()).or_default();
+                }
+            }
+            for (label, counts) in [("Tool calls", self.tools), ("Bash commands", self.commands)] {
+                println!("  {label} ({})", counts.values().sum::<u64>());
+                for (name, count) in ranked(&counts) {
+                    println!("  {count:>6}  {}", crate::style::single(name));
+                }
+            }
+        }
     }
 }
 
@@ -322,29 +359,73 @@ impl Info {
             input: self.input_tokens,
             cached: self.cached_tokens,
             output: self.output_tokens,
+            ..UsageRow::default()
         }
     }
     // Usage is local to one branch. Unlike conversation history this ledger
     // is not copied into a fork, which would bill the same calls twice.
-    pub fn record_usage(&self, model: &str, input: u64, cached: u64, output: u64) -> Result<()> {
+    fn append_usage(&self, row: UsageRow) -> Result<()> {
         let mut file = crate::platform::private_file()
             .create(true)
             .append(true)
             .open(root(false)?.join(&self.id).join("usage.jsonl"))?;
         ensure!(file.metadata()?.is_file(), "invalid usage file");
-        let row = UsageRow {
+        writeln!(file, "{}", serde_json::to_string(&row)?)?;
+        Ok(())
+    }
+    pub fn record_usage(&self, model: &str, input: u64, cached: u64, output: u64) -> Result<()> {
+        self.append_usage(UsageRow {
             at: Utc::now(),
             model: model.to_owned(),
             input,
             cached,
             output,
-        };
-        writeln!(file, "{}", serde_json::to_string(&row)?)?;
+            ..UsageRow::default()
+        })
+    }
+    pub fn record_tool(&self, model: &str, tool: &str, commands: Vec<String>) -> Result<()> {
+        self.append_usage(UsageRow {
+            at: Utc::now(),
+            model: model.to_owned(),
+            tool: Some(tool.to_owned()),
+            commands,
+            ..UsageRow::default()
+        })
+    }
+
+    fn visit_usage(&self, mut count: impl FnMut(UsageRow)) -> Result<()> {
+        let file = root(false)?.join(&self.id).join("usage.jsonl");
+        match crate::platform::private_file().read(true).open(&file) {
+            Ok(file) => {
+                ensure!(file.metadata()?.is_file(), "invalid usage file");
+                for line in BufReader::new(file).lines() {
+                    count(serde_json::from_str(&line?).context("invalid usage record")?);
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if self.parent.is_none() {
+                    count(self.aggregate());
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
         Ok(())
+    }
+
+    pub fn tool_usage(&self) -> Result<[String; 2]> {
+        let mut total = Total::default();
+        self.visit_usage(|row| total.add(&row))?;
+        Ok([total.tools, total.commands].map(|counts| {
+            ranked(&counts)
+                .into_iter()
+                .map(|(name, count)| format!("{name} {count}"))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        }))
     }
 }
 
-pub fn stats(all: bool, days: Option<f64>, by_model: bool) -> Result<()> {
+pub fn stats(all: bool, days: Option<f64>, by_model: bool, tools: bool) -> Result<()> {
     let since = days
         .map(|days| -> Result<_> {
             ensure!(
@@ -362,8 +443,8 @@ pub fn stats(all: bool, days: Option<f64>, by_model: bool) -> Result<()> {
     let mut sessions = 0;
     for info in list(all, false)? {
         let mut included = false;
-        let mut count = |row: UsageRow| {
-            if since.is_some_and(|t| row.at < t) {
+        info.visit_usage(|row| {
+            if (!tools && row.tool.is_some()) || since.is_some_and(|t| row.at < t) {
                 return;
             }
             included = true;
@@ -371,28 +452,13 @@ pub fn stats(all: bool, days: Option<f64>, by_model: bool) -> Result<()> {
             if by_model {
                 groups.entry(row.model.clone()).or_default().add(&row);
             }
-        };
-        let file = root(false)?.join(&info.id).join("usage.jsonl");
-        match crate::platform::private_file().read(true).open(&file) {
-            Ok(file) => {
-                ensure!(file.metadata()?.is_file(), "invalid usage file");
-                for line in BufReader::new(file).lines() {
-                    count(serde_json::from_str(&line?).context("invalid usage record")?);
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                if info.parent.is_none() {
-                    count(info.aggregate());
-                }
-            }
-            Err(e) => return Err(e.into()),
-        }
+        })?;
         sessions += usize::from(included);
     }
     for (name, row) in groups {
-        row.print(&crate::style::single(&name));
+        row.print(&crate::style::single(&name), tools);
     }
-    total.print(&format!("{sessions} sessions"));
+    total.print(&format!("{sessions} sessions"), tools);
     Ok(())
 }
 
@@ -459,6 +525,7 @@ pub struct Session {
     pub transcript: Transcript,
     _lock: File,
     reservation: Option<tempfile::TempDir>,
+    start_notified: bool,
 }
 
 impl Session {
@@ -480,7 +547,25 @@ impl Session {
             transcript: Transcript::new(dir),
             _lock: lock(dir)?,
             reservation: Some(tmp),
+            start_notified: false,
         })
+    }
+
+    // The idle prompt owns the session before the first message creates an agent.
+    pub async fn notify_start(&mut self, hooks: Option<&crate::extensions::Hooks>) -> Result<()> {
+        if self.start_notified {
+            return Ok(());
+        }
+        let hooks = match hooks {
+            Some(hooks) => hooks,
+            None => &crate::config::hooks()?,
+        };
+        let payload = json!({
+            "event": "on_session_start", "session": self.info.id, "cwd": env::current_dir()?
+        });
+        self.start_notified = true;
+        crate::extensions::notify(&hooks.on_session_start, payload).await;
+        Ok(())
     }
 
     pub fn reserved(&self) -> bool {
@@ -512,6 +597,7 @@ impl Session {
             transcript,
             _lock: guard,
             reservation: None,
+            start_notified: false,
         })
     }
 

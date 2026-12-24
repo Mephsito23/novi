@@ -9,6 +9,7 @@
   <a href="#installation">Installation</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#everyday-use">Everyday use</a> ·
+  <a href="#saving-and-resuming-sessions">Sessions</a> ·
   <a href="#native-tools">Native tools</a> ·
   <a href="#scripting">Scripting</a> ·
   <a href="integrations/magpie/README.md">Magpie integration</a>
@@ -28,7 +29,7 @@ novi runs a single [task loop](src/agent.rs). The model decides what to do next 
 
 ### Homebrew (macOS)
 
-This repository doubles as a Homebrew tap. Specify its URL the first time you add it. The [formula](Formula/novi.rb) builds from source until the first release, then installs a universal binary for Apple Silicon and Intel.
+This repository doubles as a Homebrew tap. Specify its URL the first time you add it. Until the first release, the [formula](Formula/novi.rb) builds a pinned commit, not the latest `master`. After release it installs a universal binary for Apple Silicon and Intel. To try the latest changes, build the checkout with Cargo instead.
 
 ```sh
 brew tap mephsito23/novi https://github.com/Mephsito23/novi.git
@@ -76,7 +77,7 @@ novi --ask
 1. Type `/login` inside novi. Choose ChatGPT, GitHub Copilot, an API provider, or a custom gateway and follow the prompts. Skip this step if you already have a working connection.
 2. Type `/model` to check or select a model. Then send a message such as “Read `AGENTS.md` and tell me how to run the tests. Don't run any commands yet.”
 3. Review the tool requests and approve just the reads you need. Once you have an answer, try “Run `cargo test --locked --test compaction` and explain how these tests check what happens to long conversations.” Check the Bash command before approving it.
-4. Type `/exit` to quit. Run `novi --ask -c` in the same directory to resume with approvals enabled.
+4. Type `/exit` to quit. On leaving full-screen mode, novi prints only the session save notice, not the conversation or tool output. Run `novi --ask -c` in the same directory to resume with approvals enabled.
 
 > **Bash runs without a sandbox.** Interactive sessions run tools automatically by default. Include `--ask` each time you start novi to approve each call. Pressing Esc stops the task but leaves any changes in place.
 
@@ -84,12 +85,14 @@ novi --ask
 
 Use `/login` to change connections. An existing conversation keeps its connection, so type `/new` to use the new one. Use `/effort` to adjust reasoning effort. Supply API keys through environment variables or the dedicated key prompt during login. Keep them out of the conversation and `~/.novi/config.json`.
 
-If novi prompts you to sign in when you send your first message, press Enter again after signing in to send it. You can also check your local settings from the terminal.
+If novi prompts you to sign in when you send your first message, press Enter again after signing in to send it. To troubleshoot a connection, start with the local checks:
 
 ```sh
-novi status  # Show the active connection and credential source
-novi doctor  # Check local configuration without contacting the model provider
+novi status  # Show the connection and credential source for new sessions
+novi doctor  # Validate local configuration without contacting the provider
 ```
+
+`novi check --list-only` checks the provider's model list without running inference. For an end-to-end test, `novi check` makes two potentially billable model calls to verify tool use without running a shell command.
 
 If you use Magpie, run [`./scripts/magpie-install.sh`](scripts/magpie-install.sh) from the repository root to register the plugin. You can then manage models, skills, and MCP servers in Magpie. See the [Magpie integration guide](integrations/magpie/README.md) (in Chinese).
 
@@ -102,25 +105,40 @@ novi --resume               # Choose a session from a list
 novi --ask --trust-project  # Load project instructions and command templates and approve each tool call
 ```
 
-`--ask` makes novi prompt you before running each tool. `--trust-project` lets novi load instructions and command templates from the repository. Use it only in projects you trust. You can combine both flags.
+`--ask` controls tool approval. `--trust-project` controls which project instructions and command templates novi loads. Use it only in trusted repositories. Type `/trust` to check the project root and trust setting. [Project skills](#using-project-skills) have a separate setting.
 
 | In a conversation | Action |
 | --- | --- |
+| Enter / Ctrl+J | Send a message or insert a new line. During a task, Enter queues a follow-up. |
+| Ctrl+G / Ctrl+R | Edit the draft in an external editor or search your input history. |
 | `@` / Ctrl+V | Complete a file path or paste a screenshot. novi sends images referenced by paths inside the project as attachments. |
-| `!git status` / `!!git status` | Run a local command. `!` shares the output with the model. `!!` shows it only in the terminal. |
+| `!git status` / `!!git status` | Run a local command. `!` adds the result to the model context. `!!` keeps the result out of the conversation. |
 | Mouse wheel / PgUp, PgDn | Scroll up to pause auto-scroll. Click `↓ … newer lines`, scroll to the bottom, or press End to resume. |
 | Drag to select | Release to copy without the left-hand guides, preserving code indentation. Use `/mouse on` if your terminal handles selection instead of novi. |
-| Ctrl+O / Ctrl+F | Expand or collapse all tool groups, or search the conversation. |
+| Ctrl+C | Copy selected text or clear the draft. Only interrupts a running task when the input is empty. |
+| Ctrl+O / Alt+O | Toggle one scrollable preview / expand or fold all tool groups in full. |
+| Ctrl+F | Search the conversation. |
+| `/copy` / `/copy code` | Copy the latest reply or a code block from it. Use `/copy 2` for the previous reply. |
+| `/review` / `/init` | Ask the model to review uncommitted changes or create or update `AGENTS.md`. |
 | `/model` / Alt+P | Type to filter models by name. Use ↑↓ to navigate, Enter to select, and Esc to cancel. Choose `Use “…”` to enter a model outside the list. |
 | `/context show` / `/context` | View the context or open it in your editor. |
 | `/new` / `/clear` | Return to the welcome screen to start a new conversation. The previous session stays saved. |
-| `/usage` | View session usage and cost. |
-| `/fork` / `/export` | Continue in a copy of the session or export it as HTML or Markdown. |
+| `/usage` | View session usage, cost, and tool counts for this branch. |
+| `/sessions` / `/resume` | List saved sessions or switch to one without quitting novi. |
+| `/fork` / `/export` | Continue in a copy or export the session as HTML. Use `/export notes.md` for Markdown. |
 | `/help` / `/exit` | Show commands and shortcuts or quit novi. |
 
 ### Streaming Markdown
 
+Replies stream in the main conversation, not inside tool previews. New text appears faster when large chunks arrive. Scrolling back, selecting reply text, or searching skips the animation. The full answer appears as soon as the reply finishes.
+
 The interactive view formats headings, emphasis, links, quotes, task lists, tables, and code blocks as the reply arrives. `-p` also formats replies in a color terminal, aligning tables once the column widths are known. Redirected output, pipes, and `--json` retain the original Markdown.
+
+### Project instructions and command templates
+
+In a trusted project, novi checks each directory from the Git root down to the startup directory for `AGENTS.md`, falling back to `CLAUDE.md` in each directory. The first message captures these instructions. Start a new conversation with `/new` to pick up changes.
+
+For a reusable prompt, create `.novi/commands/explain.md` at the repository root or in the startup directory. If it contains `Explain $ARGUMENTS and list its callers.`, typing `/explain Agent::turn` inserts `Agent::turn` into the prompt. Templates in `~/.novi/commands/` are available across projects.
 
 ### Using project skills
 
@@ -128,11 +146,18 @@ Project skills are enabled by default, without `--trust-project`. Write the skil
 
 novi loads `~/.novi/skills/` first. In a Git repository it then checks each directory from the repository root down to the startup directory. Outside Git it checks only the startup directory. At each level it looks for `<name>/SKILL.md` in `skills/`, `.github/skills/`, `.cursor/skills/`, `.codex/skills/`, `.claude/skills/`, `.agents/skills/`, and `.novi/skills/`, in that order. Later skills override earlier ones with the same name.
 
-By default, novi includes project skill names, descriptions, and paths in the model context for new conversations. For unfamiliar repositories, you can set `"project_skills": false` in `~/.novi/config.json` and restart novi. Global skills remain available, and `--trust-project` does not override this setting.
+By default, novi includes project skill names, descriptions, and paths in the model context for new conversations. Set `disable-model-invocation: true` in a skill's front matter to omit it from this list while keeping its slash command. For unfamiliar repositories, you can set `"project_skills": false` in `~/.novi/config.json` and restart novi. Global skills remain available, and `--trust-project` does not override this setting.
 
 ### Inspecting tool calls
 
-By default, novi groups tool calls by operation and previews the most recent error without separate exit codes or failure counts. Commands that take at least one second show their duration next to the command. When a full diff is available for an `edit` or a file overwrite, `+3 -1` in the summary means three lines added and one removed. Press Ctrl+O or click `▸ Expand` to see the details.
+By default, novi groups tool calls by operation and previews the most recent error without separate exit codes or failure counts. Commands that take at least one second show their duration next to the command. When a full diff is available for an `edit` or a file overwrite, `+3 -1` in the summary means three lines added and one removed.
+
+- **When a tool starts**, novi opens just that command below the summary and follows up to eight rows of live output. The next call closes the previous preview, even within the same group. Manually opened groups stay open. Closing a preview keeps it closed for that call.
+- **Local commands** stream output in the bottom pane. A concurrent local command has a separate `local $` pane. Completed `!` and `!!` commands show up to eight wrapped rows, starting at the end unless you scrolled up during execution.
+- **To inspect a group**, click `▸ Expand` or `▾ Collapse`. A finished group opens at the beginning. Ctrl+O toggles the latest group, or the last visible one when scrolled back. Alt+O expands or folds all groups in full.
+- **To read earlier output**, scroll up inside the pane to pause following. Scroll back to the bottom to resume, or outside the pane to move through the conversation. `1–8/31 ↓` shows the first eight of 31 rows. `↕` means there is more in both directions, `↑` only above. Drag to the pane's edge to select across rows as it scrolls.
+
+When reading code and diffs:
 
 - `read`, `search`, and `ast_search` use the file extension to highlight syntax for supported languages. Line numbers stay gray.
 - In unified diffs for file changes and `git diff` output, green `+` marks additions, red `-` marks deletions, and blue `@@` marks the location of each change. These symbols remain visible when color is off.
@@ -148,11 +173,36 @@ In this example, `›` marks a native tool call and `$` marks a Bash command. Th
 
 On macOS and Linux, the Bash tool and `!` / `!!` commands run without access to novi's controlling terminal. Run programs that require interactive input in a separate terminal.
 
+### Tool usage
+
+```sh
+novi stats --tools                           # Current folder, most frequent first
+novi stats --tools --all --days 7 --by-model # All projects over 7 days, by model and overall
+```
+
+`Tool calls` counts calls started after argument validation, approval, and pre-hooks, including failed runs. One `read` of multiple files counts once. Unused built-ins appear with a zero. During a run, `/usage` and `/status` show tools used on the current branch.
+
+`Bash commands` counts command names in the script. For example, `rg foo | head; rg bar` counts as one `bash`, two `rg`, and one `head`. This is static analysis, not a process trace: skipped branches can count, loops count as written, and dynamic commands and child scripts aren't expanded. Manual `!` and `!!` commands don't count.
+
+The breakdown starts with new calls after upgrading. The local session's `usage.jsonl` records tool and command names without copying arguments or output. Forks don't double-count inherited history.
+
 ### Saving and resuming sessions
 
-If you see `session in use`, wait for the original task to finish, type `/exit` in the original terminal, then run `novi --resume <session-id>`. Pressing Esc stops the current task but keeps the session locked.
+`novi -c` and `novi --resume` restore saved history without rerunning commands. Scroll back or press Ctrl+F to search immediately. Tool groups start collapsed. Shared `!` results return in scrollable panes; private `!!` results do not return.
 
-novi stores sessions in `~/.novi/sessions/`. Forking copies only the conversation and leaves project files in place. When the conversation approaches the model's context limit, novi tries to summarize it. This may incur additional charges.
+Use `novi sessions` to find an ID or unique prefix. Replace `ID` below with that value:
+
+```sh
+novi sessions --all                      # List sessions across projects
+novi --ask --resume ID --fork            # Continue in a copy, with tool approvals
+novi sessions export ID -o notes.md      # Export locally without overwriting a file
+novi sessions --trash                    # List sessions moved to trash
+novi sessions restore ID                 # Restore a trashed session
+```
+
+Forking copies the session, not your project files. If you see `session in use`, wait for the original task to finish and type `/exit` in the original terminal. Esc stops the task but keeps the session locked.
+
+**History and model context are different.** novi stores sessions in `~/.novi/sessions/`. Near the context limit, novi may make an extra, potentially billable request to summarize earlier messages. Use `/context show` to inspect the active context. Editing it with `/context` changes what the model sees next, not the saved conversation history.
 
 ## Native tools
 
@@ -175,6 +225,33 @@ For example, try this prompt in the novi repository.
 | `write` | Creates a file in an existing directory. Overwriting a file requires a prior read and an explicit `overwrite=true`. |
 | `view_image` | Attaches snapshots of PNG, JPEG, GIF, or WebP files in the project to the next model request, up to eight images per turn. |
 
+### Read-only tools from the terminal
+
+`novi tool` runs locally without starting a session or calling a model. Try these commands from the novi checkout:
+
+```sh
+novi tool search --glob '*.rs' --mode files 'impl Agent' src
+novi tool symbols src/agent.rs --limit 10
+novi tool read src/main.rs --limit 8
+```
+
+`glob` and `ast_search` are also available. Run `novi tool --help` for the full list. Paths are relative to the directory where you start novi, even in a Git subdirectory.
+
+### Compose native tools in Bash
+
+Inside novi's Bash commands, the same five tools are available as shell functions. For example, the model can combine them with pipes and loops:
+
+```bash
+nsearch --glob '*.rs' --mode files 'impl Agent' src | while IFS= read -r f; do nsymbols -- "$f"; done
+nast_search rust '$X.unwrap()' src | head -30
+nglob '*.rs' src | sort
+nread src/main.rs --offset 10 --limit 8
+```
+
+Each function launches the running novi binary in a read-only subprocess. Paths stay relative to the startup directory even after `cd`. Search results go to stdout; diagnostics such as no matches and truncation go to stderr. Approval, hooks, and tool counts apply to the model's entire Bash script. Helper names appear under `Bash commands`, not as additional direct calls.
+
+Neither `nread` nor `novi tool read` registers a file version in the session. Call `read` directly before editing an existing file. `edit`, `write`, and `view_image` are session-only tools.
+
 ### Code structure and language support
 
 `ast_search` and `symbols` support 17 languages including Rust, JavaScript, TypeScript, TSX, Python, Go, Java, C, C++, C#, Swift, GDScript, Lua, CSS, HTML, JSON, and Bash. `ast_search` requires a `language` argument. `symbols` infers the language from the file extension unless you specify one.
@@ -186,6 +263,8 @@ In GDScript searches, `$X` in `print($X)` is a pattern variable. `$Sprite2D` and
 - Native tools use project-relative paths and reject `..`, symbolic links, `.env`, and common credential files. Text files are limited to 4 MB.
 - Directory searches respect `.gitignore` and skip hidden files and common build directories by default.
 - Use `read` before modifying an existing file. Before writing, novi checks the file's content fingerprint and refuses to overwrite a file that has changed since the last read. If the check passes, novi replaces the file using a temporary file in the same directory. Read the file again after restarting novi.
+
+When you start or resume an interactive session, novi runs `on_session_start` once before waiting for input. Sending the first message does not trigger it again.
 
 Configured `pre_bash` and `post_bash` hooks also receive native tool calls. The `tool` field identifies the tool. For Bash, `command` contains the original command. For native tools, it contains the tool name followed by the full JSON arguments. Treat this field as data. Avoid executing its contents or logging sensitive values.
 
@@ -208,11 +287,13 @@ novi -p 'Explain the Result type in Rust'
 printf 'Explain the Result type in Rust\n' | novi -p - --json
 ```
 
-`-p` runs a single task and exits. novi writes the final answer to stdout and progress and errors to stderr. With `--json`, stdout carries one JSON event per line.
+`-p` runs a single task and exits. Use `-p -` to read the prompt from stdin. In plain text mode, novi writes the final answer to stdout and progress and errors to stderr.
+
+With `-p --json`, stdout carries one JSON event per line. The `session` event includes `schema: 1` and the session `id`. Read the final `result` event and check the process exit code. On success, `summary` holds the answer and `status` is `done` for a new session or `replied` for a resumed one. Older integrations can use `--json-legacy` instead of `--json`.
 
 With `-p` or piped input, novi disables all tools by default, including read-only tools. To grant project access, pass `--yes`. This also allows file writes and unsandboxed Bash commands.
 
-Run `novi --help` for more options. See [AGENTS.md](AGENTS.md) (in Chinese) for development and testing instructions.
+Run `novi --help` for more options. See [AGENTS.md](AGENTS.md) for development and testing instructions and [Offline benchmarks](benchmarks/README.md) for a comparison with FreeHand using a local mock server. Both guides are in Chinese.
 
 ## Publishing a release (maintainers)
 

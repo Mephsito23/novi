@@ -800,6 +800,97 @@ async fn stats_per_call_split_models_and_exclude_forked_history() {
     assert!(!local(d, &["stats", "--days", "NaN"]).status.success());
 }
 #[tokio::test]
+async fn tool_stats_count_started_calls_and_bash_commands_without_copying_arguments() {
+    let home = tempdir().unwrap();
+    let d = home.path();
+    let read = json!({"type":"function_call","name":"read","call_id":"read1",
+        "arguments":json!({"files":["one","two"]}).to_string()});
+    let mut invalid = call("bad", "touch never");
+    invalid["arguments"] = json!("{}");
+    let (out, _) = run(
+        d,
+        &["--yes", "-p", "test"],
+        vec![
+            complete(vec![
+                read,
+                invalid,
+                call("a", "printf 'private-value' | /bin/cat; cat /dev/null"),
+            ]),
+            complete(vec![text("ok")]),
+        ],
+    )
+    .await;
+    assert_eq!(ok(out), "ok\n");
+    let ledger = transcript_path(d).with_file_name("usage.jsonl");
+    let data = fs::read_to_string(&ledger).unwrap();
+    assert!(
+        !data.contains("private-value") && !data.contains("/dev/null") && !data.contains("one")
+    );
+    let (out, _) = run_with(
+        d,
+        &["--yes", "-p", "-c", "again"],
+        vec![
+            complete(vec![call("b", "false")]),
+            complete(vec![text("done")]),
+        ],
+        |c| {
+            c.env("NOVI_MODEL", "other");
+        },
+    )
+    .await;
+    ok(out);
+    ok(local(
+        d,
+        &["sessions", "fork", list(d)[0]["id"].as_str().unwrap()],
+    ));
+    let report = ok(local(d, &["stats", "--tools"]));
+    for expected in [
+        "120 input",
+        "Tool calls (3)",
+        "2  bash",
+        "1  read",
+        "0  edit",
+        "Bash commands (4)",
+        "2  cat",
+        "1  printf",
+        "1  false",
+    ] {
+        assert!(report.contains(expected), "{report}");
+    }
+    assert!(!ok(local(d, &["stats"])).contains("Tool calls"));
+    let report = ok(local(d, &["stats", "--all", "--tools", "--by-model"]));
+    let (other, rest) = report.split_once("test-model ·").unwrap();
+    assert!(
+        other.contains("1  false") && !other.contains("cat"),
+        "{report}"
+    );
+    assert!(rest.contains("Tool calls (2)"), "{report}");
+    let data = fs::read_to_string(&ledger).unwrap();
+    let mut rows: Vec<Value> = data
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for row in &mut rows {
+        if row["model"] == "other" {
+            row["at"] = json!("2001-01-01T00:00:00Z");
+        }
+    }
+    fs::write(
+        ledger,
+        rows.iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    let recent = ok(local(d, &["stats", "--tools", "--days", "1"]));
+    assert!(
+        recent.contains("Tool calls (2)") && !recent.contains("false"),
+        "{recent}"
+    );
+}
+
+#[tokio::test]
 async fn export_home_stats_and_no_overwrite() {
     let home = tempdir().unwrap();
     let d = home.path();

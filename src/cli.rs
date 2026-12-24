@@ -83,6 +83,8 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// Run a read-only native tool locally without starting a session
+    Tool(crate::agent::tools::Tool),
     /// Manage MCP servers, inspect tools or make one call
     Mcp(crate::extensions::Mcp),
     /// List available skills locally, without contacting a model
@@ -147,6 +149,9 @@ enum Command {
         days: Option<f64>,
         #[arg(long)]
         by_model: bool,
+        /// Rank built-in tool calls and command names in Bash scripts
+        #[arg(long)]
+        tools: bool,
     },
 }
 
@@ -519,6 +524,9 @@ impl Console {
         }
         if let Some(id) = source {
             self.ui.notice(&format!("Branched from {id}"));
+        }
+        if tui::active() {
+            tui::line!();
         }
     }
 
@@ -954,6 +962,7 @@ async fn execute(args: Cli) -> Result<()> {
             }
             Command::Sessions(sessions) => return sessions.run(terminal).await,
             Command::Acp { yes } => return crate::acp::run(yes, max_turns()?).await,
+            Command::Tool(tool) => return tool.run(),
             Command::Mcp(mcp) => return mcp.run().await,
             Command::Models {
                 sync,
@@ -1052,7 +1061,8 @@ async fn execute(args: Cli) -> Result<()> {
                 all,
                 days,
                 by_model,
-            } => return session::stats(all, days, by_model),
+                tools,
+            } => return session::stats(all, days, by_model, tools),
         }
         return Ok(());
     }
@@ -1161,6 +1171,14 @@ async fn conversation(
     let mut warmed = std::collections::HashSet::new();
     let mut first = (!args.task.is_empty()).then(|| args.task.join(" "));
     loop {
+        if let Some(agent) = &mut console.active {
+            agent
+                .session
+                .notify_start(Some(&agent.model.config.hooks))
+                .await?;
+        } else if let Some(session) = &mut console.pending {
+            session.notify_start(None).await?;
+        }
         if let Some(ui) = tui::take_theme() {
             console.ui = ui;
             if let Some(agent) = &mut console.active {
@@ -1329,10 +1347,10 @@ async fn conversation(
             .cost_usd
             .map(|n| format!(" · ${n:.4}"))
             .unwrap_or_default();
-        ui.notice(&format!(
+        tui::exit_notice(&format!(
             "Session saved · {} in · {} out{cost} · novi -c resumes it here (or --resume {})",
             info.input_tokens, info.output_tokens, info.id
-        ));
+        ))?;
     }
     Ok(())
 }

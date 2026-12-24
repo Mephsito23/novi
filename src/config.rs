@@ -1283,6 +1283,9 @@ pub fn thinking() -> Result<String> {
 pub fn notify() -> Result<String> {
     Ok(settings()?.1.notify.unwrap_or_else(|| "bell".into()))
 }
+pub fn hooks() -> Result<crate::extensions::Hooks> {
+    Ok(raw_settings()?.1.hooks)
+}
 pub fn status_line() -> Result<Option<crate::extensions::Script>> {
     Ok(settings()?.1.status_line)
 }

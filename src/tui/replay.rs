@@ -1,10 +1,11 @@
-//! Keep older steps out of Markdown layout until Ctrl+O. Never replay tools.
+//! Restore the conversation through the live display paths without executing tools.
 use super::*;
 use crate::session::{Session, content_text};
 use std::collections::HashMap;
 
-pub(super) enum Step {
+enum Step {
     User(String, Vec<String>),
+    Shell(String),
     Reply(String),
     Tool(ToolDisplay, String, Option<std::path::PathBuf>),
     Summary(String),
@@ -12,7 +13,7 @@ pub(super) enum Step {
     Notice(String),
 }
 impl Step {
-    pub(super) fn show(self, screen: &mut Screen, ui: Ui) {
+    fn show(self, screen: &mut Screen, ui: Ui) {
         match self {
             Self::User(text, labels) => {
                 screen.prompt(ui.user_text(&text));
@@ -20,15 +21,17 @@ impl Step {
                     screen.append(&format!(" ◇ {}\n", single(&label)));
                 }
             }
+            Self::Shell(text) => {
+                let (command, output) = tools::shared_shell(&text);
+                let (body, time) = tools::split_exit(output);
+                screen.prompt(ui.user_text(&format!("Shared shell · {command}")));
+                screen.shell_result(body, time, false);
+            }
             Self::Summary(s) => show_summary(screen, ui, &s),
             Self::Reply(s) => screen.reply(s),
             Self::Tool(display, out, file) => screen.tool(display, &out, file),
             Self::Notice(note) => screen.append(&format!(" ◇ {}\n", single(&note))),
-            Self::Receipt(note) => screen.append(&format!(
-                "{}\n ╰─ {}\n\n",
-                ui.paint(Rule, " │"),
-                single(&note)
-            )),
+            Self::Receipt(note) => screen.append(&ui.tui_receipt(&note)),
         }
     }
 }
@@ -94,8 +97,8 @@ pub fn replay(session: &Session) -> Result<()> {
                 let text = match item["source"].as_str() {
                     Some("queue") => format!("Queued · {text}"),
                     Some("shell") => {
-                        let (body, time) = tools::split_exit(&text);
-                        format!("Shared shell{} · {body}", tools::clock(time))
+                        steps.push(Step::Shell(text));
+                        return;
                     }
                     _ => text,
                 };
@@ -107,21 +110,8 @@ pub fn replay(session: &Session) -> Result<()> {
             _ => {}
         }
     })?;
-    let mut cut = steps.len().saturating_sub(40);
-    if cut > 0 {
-        cut += steps[cut..]
-            .iter()
-            .take_while(|s| !matches!(s, Step::User(..)))
-            .count();
-    }
     with(|v| {
-        let recent = steps.split_off(cut);
-        if cut > 0 {
-            v.screen.earlier = steps;
-            v.screen
-                .append(&format!(" … {cut} earlier steps · Ctrl+O shows them\n"));
-        }
-        for step in recent {
+        for step in steps {
             step.show(&mut v.screen, v.ui);
         }
     });

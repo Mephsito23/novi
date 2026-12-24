@@ -20,6 +20,13 @@ pub(super) enum Grammar {
 impl TryFrom<String> for Grammar {
     type Error = ast_grep_language::SupportLangErr;
     fn try_from(name: String) -> Result<Self, Self::Error> {
+        name.parse()
+    }
+}
+
+impl std::str::FromStr for Grammar {
+    type Err = ast_grep_language::SupportLangErr;
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
         if name.eq_ignore_ascii_case("gdscript") || name.eq_ignore_ascii_case("gd") {
             Ok(Self::Gdscript)
         } else {

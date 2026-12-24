@@ -2,22 +2,21 @@
 //! replace changed rows on each frame. Never replay cursor controls from data.
 use super::ToolDisplay;
 use crate::style::{
-    Tone::{Code, Rule, Shell},
+    Tone::{Accent, Code, Dim, Rule, Shell},
     Ui, clean, fit,
 };
 use crossterm::{
-    event::{DisableMouseCapture, EnableMouseCapture},
+    event::{DisableMouseCapture, EnableMouseCapture, MouseButton, MouseEvent, MouseEventKind},
     queue, terminal,
 };
 use std::{
     collections::VecDeque,
     io::{self, Write},
+    time::{Duration, Instant},
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-const EXIT_LINES: usize = 5000;
-// The live scrollback is independent of the much smaller shell handoff.
 const LIMIT: usize = 100_000;
 
 // Only carry renderer SGR and validated web links across soft wraps.
@@ -172,10 +171,322 @@ impl LogLine<'_> {
     }
 }
 
+// Previews keep just their visible rows in the scrollback. Alt+O still
+// exposes the full logical lines for keyboard navigation and transcript search.
+#[derive(Default)]
+enum WindowPosition {
+    #[default]
+    Start,
+    Latest,
+    Pinned(usize),
+}
+
+#[derive(Default)]
+pub(super) struct ToolWindow {
+    rows: Vec<(String, Option<usize>)>,
+    position: WindowPosition,
+    live_start: usize,
+    live_bytes: usize,
+    diff: super::tools::Diff,
+    height: usize,
+    reveal: bool,
+    selection: super::select::Selection,
+}
+impl ToolWindow {
+    fn limit(available: usize) -> usize {
+        // Leave room for the summary and the newer-lines hint.
+        available.saturating_sub(2).clamp(1, 8)
+    }
+    // Reserve a gap and a rail up front so new output never rewraps earlier rows.
+    fn content_width(width: usize) -> usize {
+        width.saturating_sub(2).max(5)
+    }
+    fn push_line(&mut self, line: LogLine<'_>, width: usize) {
+        let (rows, guide) = line.layout(Self::content_width(width));
+        for (i, row) in rows.into_iter().enumerate() {
+            self.rows.push((row, (i > 0).then(|| guide.width())));
+        }
+    }
+    pub(super) fn layout(&mut self, ui: Ui, width: usize, details: &str) {
+        self.rows.clear();
+        for line in LineKind::Tool(ui).lines(details).skip(1) {
+            self.push_line(line, width);
+        }
+        self.live_start = self.rows.len();
+        self.live_bytes = 0;
+        self.resize(self.height);
+    }
+    pub(super) fn new_output(&mut self) {
+        if !self.selection.dragging() && !matches!(self.position, WindowPosition::Pinned(_)) {
+            self.position = WindowPosition::Latest;
+        }
+    }
+    fn sync_live(&mut self, ui: Ui, width: usize, text: &str) {
+        if !text
+            .get(..self.live_bytes)
+            .is_some_and(|s| s.ends_with('\n'))
+        {
+            self.live_bytes = 0;
+            self.rows.truncate(self.live_start);
+            self.diff = Default::default();
+        }
+        let indent = ui.paint(Rule, " │    ");
+        for line in text[self.live_bytes..].lines() {
+            let row = indent.clone() + &ui.paint(self.diff.tone(line), line);
+            self.push_line(LineKind::Tool(ui).line(&row), width);
+        }
+        self.live_bytes = text.len();
+        // A redaction or a rewritten progress line can shrink the window before redraw.
+        self.resize(self.height);
+    }
+    fn top(&self) -> usize {
+        let bottom = self.rows.len().saturating_sub(self.height);
+        match self.position {
+            WindowPosition::Start => 0,
+            WindowPosition::Latest => bottom,
+            WindowPosition::Pinned(top) => top.min(bottom),
+        }
+    }
+    fn resize(&mut self, limit: usize) {
+        self.height = limit.min(self.rows.len());
+    }
+    fn visible(&self) -> &[(String, Option<usize>)] {
+        let top = self.top();
+        &self.rows[top..top + self.height]
+    }
+    fn decorate_header(&self, ui: Ui, width: usize, header: &mut String) {
+        let total = self.rows.len();
+        if total <= self.height || self.height == 0 {
+            return;
+        }
+        let room = width.saturating_sub(clean(header).width());
+        if room < 3 {
+            return;
+        }
+        let top = self.top();
+        let end = top + self.height;
+        let arrow = if top == 0 {
+            "↓"
+        } else if end == total {
+            "↑"
+        } else {
+            "↕"
+        };
+        let range = format!("{}–{end}/{total} ", top + 1);
+        let label = if range.width() + 3 <= room {
+            range
+        } else {
+            let short = format!("{end}/{total} ");
+            if short.width() + 3 <= room {
+                short
+            } else {
+                String::new()
+            }
+        };
+        let gap = room - label.width() - 1;
+        if gap >= 8 {
+            *header += "  ";
+            *header += &ui.paint(Rule, &"─".repeat(gap - 4));
+            *header += "  ";
+        } else {
+            *header += &" ".repeat(gap);
+        }
+        *header += &ui.paint(Dim, &label);
+        *header += &ui.paint(Accent, arrow);
+    }
+    fn select(
+        &mut self,
+        m: MouseEvent,
+        end: usize,
+        repeat: &mut Option<(MouseEvent, std::time::Instant)>,
+    ) -> Option<String> {
+        let y = usize::from(m.row);
+        let index = self
+            .height
+            .saturating_sub(end.saturating_sub(y))
+            .min(self.height - 1);
+        if m.kind == MouseEventKind::Down(MouseButton::Left) {
+            self.position = WindowPosition::Pinned(self.top());
+        }
+        if m.kind == MouseEventKind::Drag(MouseButton::Left) {
+            let delta = if index == 0 {
+                1
+            } else if index + 1 == self.height {
+                -1
+            } else {
+                0
+            };
+            let old = self.top();
+            self.scroll(delta);
+            if self.top() != old {
+                *repeat = Some((m, std::time::Instant::now()));
+            }
+        }
+        let row = self.top() + index;
+        let selected = self.selection.mouse(m, row, &self.rows[row].0);
+        if !self.selection.dragging() && self.top() + self.height == self.rows.len() {
+            self.position = WindowPosition::Latest;
+        }
+        let (a, b) = selected?;
+        let slice = self.rows.get(a.0..=b.0)?;
+        let (lines, joins): (Vec<_>, Vec<_>) = slice.iter().cloned().unzip();
+        Some(super::select::selected(
+            &lines,
+            &joins,
+            (0, a.1),
+            (b.0 - a.0, b.1),
+        ))
+    }
+    // Paint only the visible slice. Keep the rail out of copy and search text.
+    fn scrollbar(&self, ui: Ui, width: usize, lines: &mut [String], end: usize) {
+        let start = end.saturating_sub(self.height);
+        let stop = end.min(lines.len());
+        let Some(body) = lines.get_mut(start..stop) else {
+            return;
+        };
+        let skipped = self.height.saturating_sub(end);
+        self.selection.highlight(body, self.top() + skipped);
+        let total = self.rows.len();
+        if total <= self.height || self.height == 0 {
+            return;
+        }
+        let size = (self.height * self.height / total).max(1);
+        let travel = total - self.height;
+        let pos = (self.top() * (self.height - size) + travel / 2) / travel;
+        let thumb = ui.paint(Accent, "┃");
+        let track = ui.paint(Rule, "│");
+        for (i, line) in (skipped..).zip(body) {
+            let room = width.saturating_sub(clean(line).width());
+            if room > 0 {
+                *line += &" ".repeat(room - 1);
+                *line += if (pos..pos + size).contains(&i) {
+                    &thumb
+                } else {
+                    &track
+                };
+            }
+        }
+    }
+    fn refresh(&self, rows: &mut VecDeque<String>, end: usize) {
+        for (i, (text, _)) in self.visible().iter().rev().take(end).enumerate() {
+            rows[end - 1 - i].clone_from(text);
+        }
+    }
+    fn scroll(&mut self, delta: i32) {
+        let top = self.top().saturating_add_signed(-(delta as isize));
+        self.position = if top >= self.rows.len() - self.height {
+            WindowPosition::Latest
+        } else {
+            WindowPosition::Pinned(top)
+        };
+    }
+}
+
+// Footer rows are relative to the editor, not part of conversation scrollback.
+#[derive(Default)]
+pub(super) struct CommandOutput {
+    text: String,
+    pub command: String,
+    window: ToolWindow,
+    layout: (usize, bool),
+    reserved: usize,
+    pub hit: std::ops::Range<usize>,
+}
+impl CommandOutput {
+    pub fn update(&mut self, text: &str, replace_last: bool, clear: bool) {
+        if clear {
+            self.text.clear();
+        } else if replace_last {
+            self.text
+                .truncate(self.text.rfind('\n').map_or(0, |i| i + 1));
+        }
+        if clear || replace_last {
+            self.window.live_bytes = 0;
+        }
+        self.text.push_str(&clean(text));
+    }
+    pub fn render(
+        &mut self,
+        ui: Ui,
+        width: usize,
+        limit: usize,
+        lines: &mut Vec<String>,
+        mut header: String,
+    ) {
+        let w = &mut self.window;
+        if self.layout.0 != width {
+            self.reserved = 0;
+        }
+        if self.layout != (width, ui.light()) {
+            self.layout = (width, ui.light());
+            w.live_bytes = 0;
+        }
+        if w.live_bytes != self.text.len() || (self.text.is_empty() && !w.rows.is_empty()) {
+            w.sync_live(ui, width, &self.text);
+            w.new_output();
+        }
+        w.resize(limit);
+        let start = lines.len();
+        w.decorate_header(ui, width, &mut header);
+        lines.push(header);
+        lines.extend(w.visible().iter().map(|(text, _)| text.clone()));
+        self.hit = start..lines.len();
+        w.scrollbar(ui, width, lines, self.hit.end);
+        // A rewritten progress line may shrink. Keep its space, not its hit area.
+        self.reserved = self.reserved.max(w.height).min(limit);
+        lines.resize(start + 1 + self.reserved, String::new());
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Button {
     Group(usize),
     Latest,
+}
+
+// Smooth network bursts on the existing display clock. Only the preview is paced.
+#[derive(Default)]
+struct ReplyPreview {
+    text: String,
+    shown: usize,
+    deadline: Option<Instant>,
+}
+impl ReplyPreview {
+    fn push(&mut self, delta: &str, now: Instant) {
+        if !delta.is_empty() {
+            self.text.push_str(delta);
+            self.deadline = Some(now + Duration::from_millis(120));
+        }
+    }
+    fn visible(&self) -> &str {
+        &self.text[..self.shown]
+    }
+    fn advance(&mut self, now: Instant, immediate: bool) -> bool {
+        let Some(deadline) = self.deadline else {
+            return false;
+        };
+        let frames =
+            (deadline.saturating_duration_since(now).as_secs_f64() * super::FPS).ceil() as usize;
+        if immediate || frames <= 1 {
+            self.shown = self.text.len();
+        } else {
+            // Include the previous glyph: an emoji may span two network chunks.
+            let start = self
+                .visible()
+                .grapheme_indices(true)
+                .next_back()
+                .map_or(0, |(i, _)| i);
+            let mut glyphs = self.text[start..]
+                .grapheme_indices(true)
+                .skip(usize::from(self.shown > 0));
+            let step = glyphs.clone().count().div_ceil(frames);
+            self.shown = glyphs.nth(step).map_or(self.text.len(), |(i, _)| start + i);
+        }
+        if self.shown == self.text.len() {
+            self.deadline = None;
+        }
+        true
+    }
 }
 
 pub(super) struct Screen {
@@ -185,14 +496,18 @@ pub(super) struct Screen {
     width: usize,
     tool_width: usize,
     offset: usize,
+    // Keep the conversation still even before there are enough new rows for an offset.
+    reading_window: bool,
     last: Vec<String>,
     held: Option<Vec<String>>,
     cursor: Option<(usize, usize)>,
     groups: VecDeque<super::tools::Group>,
     buttons: Vec<(usize, std::ops::Range<usize>, Button)>,
     pressed: Option<Button>,
-    pub live_tool: String,
-    pub preview: String,
+    drag_repeat: Option<(MouseEvent, std::time::Instant)>,
+    pub live_tool: CommandOutput,
+    pub side_output: CommandOutput,
+    preview: ReplyPreview,
     pub summary_preview: String,
     preview_body: String,
     rendered_preview: Vec<String>,
@@ -201,7 +516,6 @@ pub(super) struct Screen {
     ui: crate::style::Ui,
     light: bool,
     pub(super) expanded: bool,
-    pub(super) earlier: Vec<super::replay::Step>,
     pub(super) dirty: bool,
     pub find: Option<String>,
     pub mouse: bool,
@@ -227,14 +541,17 @@ impl Screen {
             width: 0,
             tool_width: crate::style::size().0,
             offset: 0,
+            reading_window: false,
             last: Vec::new(),
             held: None,
             cursor: None,
             groups: VecDeque::new(),
             buttons: Vec::new(),
             pressed: None,
-            live_tool: String::new(),
-            preview: String::new(),
+            drag_repeat: None,
+            live_tool: Default::default(),
+            side_output: Default::default(),
+            preview: ReplyPreview::default(),
             summary_preview: String::new(),
             preview_body: String::new(),
             rendered_preview: vec![],
@@ -243,7 +560,6 @@ impl Screen {
             ui,
             light: ui.light(),
             expanded: false,
-            earlier: vec![],
             dirty: true,
             find: None,
             mouse: true,
@@ -266,8 +582,15 @@ impl Screen {
         let tool = self.groups.binary_search_by_key(&index, |g| g.at).is_ok();
         LineKind::entry(self.ui, tool, self.messages.get(&index))
     }
+    fn window(&self, index: usize) -> Option<&ToolWindow> {
+        let i = self.groups.binary_search_by_key(&index, |g| g.at).ok()?;
+        self.groups[i].window.as_ref()
+    }
     fn entry(&self, index: usize) -> impl DoubleEndedIterator<Item = LogLine<'_>> {
-        self.kind(index).lines(&self.log[index])
+        let visible = self.window(index).map_or(&[][..], ToolWindow::visible);
+        self.kind(index)
+            .lines(&self.log[index])
+            .chain(visible.iter().map(|(text, _)| LineKind::Plain.line(text)))
     }
     fn log_lines(&self) -> impl DoubleEndedIterator<Item = LogLine<'_>> {
         (0..self.log.len()).flat_map(|i| self.entry(i))
@@ -331,6 +654,15 @@ impl Screen {
         self.suspended = true;
         result
     }
+    // Standalone login/logout have no conversation; their notices are the command result.
+    pub fn finish_account(&mut self) -> io::Result<()> {
+        self.leave()?;
+        let mut out = io::stderr().lock();
+        for line in &self.log {
+            writeln!(out, "{}", clean(line))?;
+        }
+        Ok(())
+    }
     pub fn append(&mut self, s: &str) {
         for piece in s.split_inclusive('\n') {
             if let Some(line) = piece.strip_suffix('\n') {
@@ -393,7 +725,11 @@ impl Screen {
                 crate::style::recolor(line, self.light);
             }
             // Syntax colors come from the active highlighter theme, not Ui::paint.
-            for g in self.groups.iter().filter(|g| g.expanded) {
+            for g in self
+                .groups
+                .iter_mut()
+                .filter(|g| g.expanded || g.window.is_some())
+            {
                 self.log[g.at] = g.render(ui, self.tool_width);
             }
             crate::style::recolor(&mut self.partial, self.light);
@@ -414,19 +750,59 @@ impl Screen {
         self.push(rendered, Some(Message::Prompt));
         self.trim_log();
     }
-    pub fn prompt_time(&mut self, time: &str) {
-        if let Some((&at, _)) = self
-            .messages
-            .iter()
-            .rev()
-            .find(|(_, m)| matches!(m, Message::Prompt))
-        {
-            self.log[at] += &self
-                .ui
-                .paint(crate::style::Tone::Dim, &super::tools::clock(time));
-            self.width = 0;
-            self.dirty = true;
+    pub fn shell_result(&mut self, body: &str, time: &str, side: bool) {
+        if body.is_empty() && time.is_empty() {
+            return;
         }
+        // The foreground prompt is already in the log. A concurrent shell needs
+        // its own header, even when the model still has a tool in flight.
+        if side
+            || !matches!(
+                self.log
+                    .len()
+                    .checked_sub(1)
+                    .and_then(|i| self.messages.get(&i)),
+                Some(Message::Prompt)
+            )
+        {
+            let command = if side {
+                &self.side_output.command
+            } else {
+                &self.live_tool.command
+            };
+            let label = super::tools::command_preview(command, self.tool_width.saturating_sub(24));
+            self.push(
+                self.ui.paint(Rule, " ├─ ")
+                    + &self.ui.paint(Shell, "local $ ")
+                    + &self.ui.paint(Dim, &label),
+                None,
+            );
+            self.trim_log();
+        }
+        let at = self.log.len() - 1;
+        self.log[at] += &self.ui.paint(Dim, &super::tools::clock(time));
+        if !body.is_empty() {
+            let live = if side {
+                &self.side_output
+            } else {
+                &self.live_tool
+            };
+            let mut group = super::tools::Group::default();
+            group.at = at;
+            group.shell = Some((self.log[at].clone(), clean(body)));
+            group.expanded = self.expanded;
+            group.window = (!self.expanded).then(|| ToolWindow {
+                position: match live.window.position {
+                    WindowPosition::Pinned(top) => WindowPosition::Pinned(top),
+                    _ => WindowPosition::Latest,
+                },
+                ..Default::default()
+            });
+            self.log[at] = group.render(self.ui, self.tool_width);
+            self.groups.push_back(group);
+        }
+        self.width = 0;
+        self.dirty = true;
     }
     pub fn reply(&mut self, raw: String) {
         if raw.is_empty() {
@@ -462,8 +838,29 @@ impl Screen {
                     .map(|text| LineKind::Reply(self.ui).line(text)),
             )
     }
+    pub fn preview(&mut self, delta: &str) {
+        self.preview.push(delta, Instant::now());
+    }
+    pub fn advance_preview(&mut self) {
+        let immediate = self.scrolled() || self.find.is_some() || self.selection.dragging();
+        self.dirty |= self.preview.advance(Instant::now(), immediate);
+    }
+    fn layout_preview(&mut self, width: usize) {
+        let len = self.preview.visible().len() + self.summary_preview.len();
+        if len == self.preview_len && (len == 0 || self.width == width) {
+            return;
+        }
+        // Use the final reply's position and width even with a tool preview open.
+        self.preview_body = crate::markdown::preview(self.ui, self.preview.visible(), width);
+        let separator = self.ui.paint(Rule, " │");
+        self.rendered_preview = self
+            .preview_lines(&separator)
+            .flat_map(|line| line.layout(width).0)
+            .collect();
+        self.preview_len = len;
+    }
     pub fn finish_preview(&mut self, keep: bool) {
-        let text = std::mem::take(&mut self.preview);
+        let text = std::mem::take(&mut self.preview).text;
         self.summary_preview.clear();
         self.preview_body.clear();
         self.rendered_preview.clear();
@@ -476,7 +873,6 @@ impl Screen {
     pub fn clear(&mut self) {
         self.hold(false);
         self.bottom();
-        self.earlier.clear();
         self.messages.clear();
         self.finish_preview(false);
         self.log.clear();
@@ -486,16 +882,45 @@ impl Screen {
         self.pressed = None;
         self.rows.clear();
         self.selection = Default::default();
-        self.live_tool.clear();
+        self.live_tool = Default::default();
         self.expanded = false;
         self.find_text(None);
         self.redraw();
+    }
+    // Local shell results can follow a still-running model tool.
+    fn latest_tool_index(&self) -> Option<usize> {
+        self.groups.iter().rposition(|g| g.shell.is_none())
+    }
+    fn running_index(&self) -> Option<usize> {
+        self.latest_tool_index().filter(|&i| self.groups[i].running)
+    }
+    pub fn update_live(&mut self, text: &str, replace_last: bool, clear: bool) {
+        self.live_tool.update(text, replace_last, clear);
+        self.dirty = true;
+        if let Some(g) = self.running_index().map(|i| &mut self.groups[i])
+            && let Some(window) = &mut g.window
+        {
+            window.new_output();
+            if clear || replace_last {
+                window.live_bytes = 0;
+            }
+            if self.width > 0 {
+                let old_height = window.height;
+                window.sync_live(self.ui, self.width, &self.live_tool.text);
+                // Reflow only when the window changes height.
+                if old_height == window.rows.len().min(ToolWindow::limit(self.visible)) {
+                    window.refresh(&mut self.rows, g.end_row);
+                } else {
+                    self.width = 0;
+                }
+            }
+        }
     }
     pub fn live_tail(&self, limit: usize) -> &str {
         if limit == 0 {
             return "";
         }
-        let text = self.live_tool.trim_end_matches('\n');
+        let text = self.live_tool.text.trim_end_matches('\n');
         let start = text
             .rmatch_indices('\n')
             .nth(limit.min(2) - 1)
@@ -503,27 +928,45 @@ impl Screen {
         &text[start.max(text.ceil_char_boundary(text.len().saturating_sub(40000)))..]
     }
     pub fn live_expanded(&self) -> bool {
-        self.groups
-            .back()
-            .filter(|g| g.running)
-            .map_or(self.expanded, |g| g.expanded)
+        self.running_index().map_or(self.expanded, |i| {
+            let g = &self.groups[i];
+            g.expanded || g.window.is_some()
+        })
     }
     pub fn running_tool(&self) -> Option<&ToolDisplay> {
-        self.groups.back()?.running_tool()
+        self.groups[self.running_index()?].running_tool()
     }
     pub fn start_tool(&mut self, display: &ToolDisplay) {
-        self.tool(display.clone(), "", None);
-        if let Some(g) = self.groups.back_mut() {
-            g.running = true;
-            self.log[g.at] = g.render(self.ui, self.tool_width);
-        }
+        self.record_tool(display.clone(), None, None);
     }
     pub fn tool(&mut self, display: ToolDisplay, output: &str, file: Option<std::path::PathBuf>) {
-        self.live_tool.clear();
-        if self
-            .groups
-            .back()
-            .is_none_or(|g| !g.running && g.at + 1 != self.log.len())
+        self.record_tool(display, Some(output), file);
+    }
+    fn record_tool(
+        &mut self,
+        display: ToolDisplay,
+        output: Option<&str>,
+        file: Option<std::path::PathBuf>,
+    ) {
+        self.live_tool = Default::default();
+        let latest = self.latest_tool_index();
+        let running = latest.filter(|&i| self.groups[i].running);
+        if let Some(i) = latest
+            && let g = &mut self.groups[i]
+            && !g.running
+            && std::mem::take(&mut g.auto_preview)
+            && let Some(window) = g.window.take()
+        {
+            if matches!(window.position, WindowPosition::Pinned(_)) || window.selection.dragging() {
+                self.reading_window = false;
+            }
+            self.log[g.at] = g.render(self.ui, self.tool_width);
+        }
+        if running.is_none()
+            && self
+                .groups
+                .back()
+                .is_none_or(|g| g.shell.is_some() || g.at + 1 != self.log.len())
         {
             self.append(&format!(
                 "{}\n\n",
@@ -534,10 +977,18 @@ impl Screen {
             group.expanded = self.expanded;
             self.groups.push_back(group);
         }
-        if let Some(g) = self.groups.back_mut() {
-            g.push(display, output, file);
-            self.log[g.at] = g.render(self.ui, self.tool_width);
+        let index = running.unwrap_or(self.groups.len() - 1);
+        let g = &mut self.groups[index];
+        g.push(display, output.unwrap_or_default(), file);
+        g.running = output.is_none();
+        if g.running && !g.expanded && g.window.is_none() {
+            g.auto_preview = true;
+            g.window = Some(ToolWindow {
+                position: WindowPosition::Latest,
+                ..Default::default()
+            });
         }
+        self.log[g.at] = g.render(self.ui, self.tool_width);
         self.width = 0;
         self.dirty = true;
     }
@@ -579,7 +1030,17 @@ impl Screen {
         self.find = query;
         self.query_changed();
     }
-    pub fn select(&mut self, m: crossterm::event::MouseEvent) -> Option<String> {
+    pub fn repeat_drag(&mut self) {
+        if let Some((m, at)) = self.drag_repeat
+            && at.elapsed().as_millis() >= 75
+        {
+            self.drag_repeat = None;
+            if self.mouse && self.find.is_none() {
+                self.select(m);
+            }
+        }
+    }
+    pub fn select(&mut self, m: MouseEvent) -> Option<String> {
         use crossterm::event::{MouseButton::Left, MouseEventKind as Kind};
         self.dirty = true;
         let hit = self
@@ -599,17 +1060,56 @@ impl Screen {
                 }
                 if hit == Some(Button::Latest) {
                     self.bottom();
-                } else if let Some(Button::Group(at)) = hit
-                    && let Some(g) = self.groups.iter_mut().find(|g| g.at == at && !g.running)
-                {
-                    g.expanded = !g.expanded;
-                    self.log[g.at] = g.render(self.ui, self.tool_width);
-                    self.width = 0;
+                } else if let Some(Button::Group(at)) = hit {
+                    self.toggle_preview(Some(at));
                 }
                 return None;
             }
             Kind::Down(Left) | Kind::Drag(Left) => self.pressed = None,
             _ => {}
+        }
+        if matches!(m.kind, Kind::Down(Left) | Kind::Drag(Left) | Kind::Up(Left))
+            && !self.selection.dragging()
+        {
+            self.drag_repeat = None;
+            let y = usize::from(m.row);
+            let down = m.kind == Kind::Down(Left);
+            for output in [&mut self.live_tool, &mut self.side_output] {
+                let end = self.visible + output.hit.end;
+                let w = &mut output.window;
+                if w.height > 0
+                    && !output.hit.is_empty()
+                    && (if down {
+                        (end - w.height..end).contains(&y)
+                    } else {
+                        w.selection.dragging()
+                    })
+                {
+                    return w.select(m, end, &mut self.drag_repeat);
+                }
+            }
+            for g in self
+                .groups
+                .iter_mut()
+                .rev()
+                .take_while(|g| g.end_row > self.first)
+            {
+                let end = g.end_row - self.first;
+                if let Some(w) = &mut g.window
+                    && w.height > 0
+                    && (if down {
+                        y < self.visible && (end.saturating_sub(w.height)..end).contains(&y)
+                    } else {
+                        w.selection.dragging()
+                    })
+                {
+                    let text = w.select(m, end, &mut self.drag_repeat);
+                    w.refresh(&mut self.rows, g.end_row);
+                    self.reading_window =
+                        w.selection.dragging() || matches!(w.position, WindowPosition::Pinned(_));
+                    return text;
+                }
+            }
         }
         let height = self.visible;
         let count = self.rows.len() + self.rendered_preview.len() + self.extra.len();
@@ -649,7 +1149,11 @@ impl Screen {
         for i in extra_start.max(a.0)..=b.0 {
             joins[i - a.0] = self.extra_joins[i - extra_start];
         }
-        let mut record = |mut end: usize, entry: &str, kind: LineKind, raw: Option<&String>| {
+        let record = |mut end: usize,
+                      entry: &str,
+                      kind: LineKind,
+                      raw: Option<&str>,
+                      joins: &mut [Option<usize>]| {
             let mut padding = std::collections::BTreeMap::new();
             if entry.contains('\n')
                 && let Some(raw) = raw
@@ -676,12 +1180,17 @@ impl Screen {
             }
             end
         };
-        if b.0 >= self.rows.len() && a.0 < extra_start && !self.preview_body.is_empty() {
+        if b.0 >= self.rows.len()
+            && a.0 < extra_start
+            && !self.rendered_preview.is_empty()
+            && !self.preview_body.is_empty()
+        {
             record(
                 extra_start,
                 &self.preview_body,
                 LineKind::Reply(self.ui),
-                Some(&self.preview),
+                Some(self.preview.visible()),
+                &mut joins,
             );
         }
         let mut end = self.rows.len();
@@ -689,11 +1198,23 @@ impl Screen {
             if end <= a.0 {
                 break;
             }
+            if let Some(window) = self.window(index) {
+                for (i, (_, join)) in window.visible().iter().enumerate().rev() {
+                    if end <= a.0 {
+                        break;
+                    }
+                    end -= 1;
+                    if end <= b.0 {
+                        // The first visible row never continues the summary above it.
+                        joins[end - a.0] = if i == 0 { None } else { *join };
+                    }
+                }
+            }
             let raw = match self.messages.get(&index) {
-                Some(Message::Reply(raw)) => Some(raw),
+                Some(Message::Reply(raw)) => Some(raw.as_str()),
                 _ => None,
             };
-            end = record(end, entry, self.kind(index), raw);
+            end = record(end, entry, self.kind(index), raw, &mut joins);
         }
         Some(super::select::selected(
             &lines,
@@ -703,6 +1224,7 @@ impl Screen {
         ))
     }
     pub fn navigate(&mut self, older: bool) {
+        self.reading_window = false;
         let mut messages = self
             .rows
             .iter()
@@ -725,49 +1247,97 @@ impl Screen {
         self.first = row.min(bottom);
         self.offset = bottom - self.first;
     }
+    pub fn wheel(&mut self, y: u16, delta: i32) {
+        let y = usize::from(y);
+        if self.mouse
+            && let Some(row) = y.checked_sub(self.visible)
+        {
+            for output in [&mut self.live_tool, &mut self.side_output] {
+                if output.hit.contains(&row) && output.window.rows.len() > output.window.height {
+                    output.window.scroll(delta);
+                    self.dirty = true;
+                    return;
+                }
+            }
+        }
+        if self.mouse
+            && self.width > 0
+            && self.find.is_none()
+            && self.held.is_none()
+            && !self.selection.dragging()
+            && y + usize::from(self.offset > 0) < self.visible
+        {
+            let row = self.first + y;
+            for g in self.groups.iter_mut().rev().take_while(|g| g.end_row > row) {
+                if let Some(window) = &mut g.window
+                    && window.rows.len() > window.height
+                    && row >= g.end_row.saturating_sub(window.height)
+                {
+                    window.scroll(delta);
+                    self.reading_window = matches!(window.position, WindowPosition::Pinned(_));
+                    window.refresh(&mut self.rows, g.end_row);
+                    self.dirty = true;
+                    return;
+                }
+            }
+        }
+        self.scroll(delta);
+    }
     pub fn scroll(&mut self, delta: i32) {
+        self.reading_window = false;
         self.scroll_to(self.first.saturating_add_signed(-(delta as isize)));
         self.dirty = true;
     }
     pub fn scrolled(&self) -> bool {
-        self.offset > 0
+        self.offset > 0 || self.reading_window
     }
     pub fn bottom(&mut self) {
+        self.reading_window = false;
         self.offset = 0;
         self.dirty = true;
     }
-    pub fn toggle_output(&mut self) {
-        if !self.earlier.is_empty() {
-            let mut log = std::mem::take(&mut self.log);
-            let messages = std::mem::take(&mut self.messages);
-            let groups = std::mem::take(&mut self.groups);
-            let live = std::mem::take(&mut self.live_tool);
-            let partial = std::mem::take(&mut self.partial);
-            self.width = 0;
-            for step in std::mem::take(&mut self.earlier) {
-                step.show(self, self.ui);
+    pub fn toggle_preview(&mut self, clicked: Option<usize>) {
+        // At the live end target the latest group, even below a long reply.
+        // When reading history, stay in the current viewport.
+        let Some(g) = self.groups.iter_mut().rev().find(|g| {
+            if let Some(at) = clicked {
+                return g.at == at;
             }
-            let n = self.log.len();
-            if let Some(hint) = log
-                .iter_mut()
-                .take(3)
-                .find(|s| s.ends_with("earlier steps · Ctrl+O shows them"))
-            {
-                *hint = " … earlier steps shown above".into();
+            if g.shell.is_some() && g.window.as_ref().is_some_and(|w| w.rows.len() <= w.height) {
+                return false;
             }
-            self.log.append(&mut log);
-            self.messages
-                .extend(messages.into_iter().map(|(i, r)| (i + n, r)));
-            self.groups.extend(groups.into_iter().map(|mut g| {
-                g.at += n;
-                g
-            }));
-            self.live_tool = live;
-            self.partial = partial;
-        }
-        // Expand once after replay, not once per call in a group.
+            let height = g.window.as_ref().map_or(0, |w| w.height);
+            self.offset == 0
+                || (g.end_row > self.first
+                    && g.end_row.saturating_sub(height) < self.first + self.visible)
+        }) else {
+            return;
+        };
+        g.auto_preview = false;
+        g.window = (!g.expanded && g.window.is_none()).then(|| ToolWindow {
+            reveal: true,
+            position: if g.running {
+                WindowPosition::Latest
+            } else {
+                WindowPosition::Start
+            },
+            ..Default::default()
+        });
+        self.reading_window = g.window.is_some() && g.at + 1 < self.log.len();
+        g.expanded = false;
+        self.log[g.at] = g.render(self.ui, self.tool_width);
+        self.width = 0;
+        self.dirty = true;
+    }
+    pub fn toggle_all_output(&mut self) {
+        self.reading_window = false;
         self.expanded = !self.expanded;
         for g in &mut self.groups {
+            g.auto_preview = false;
+            g.window = (!self.expanded && g.shell.is_some()).then(|| ToolWindow {
+                position: WindowPosition::Latest,
+                ..Default::default()
+            });
             g.expanded = self.expanded;
             self.log[g.at] = g.render(self.ui, self.tool_width);
         }
@@ -794,6 +1364,21 @@ impl Screen {
         let available = height - editor.len();
         let mut frame = String::new();
         let mut anchor = None;
+        let mut reveal = None;
+        let window_limit = ToolWindow::limit(available);
+        if window_limit != ToolWindow::limit(self.visible)
+            && self.groups.iter().any(|g| g.window.is_some())
+        {
+            self.width = 0;
+        }
+        // A zero layout width requests reflow, not a terminal resize.
+        let resized = self.tool_width != width || self.last.len() != height;
+        if self.tool_width != width {
+            for g in self.groups.iter_mut().filter(|g| !g.expanded) {
+                self.log[g.at] = g.render(self.ui, width);
+            }
+        }
+        self.layout_preview(width);
         if self.width != width || self.last.len() != height {
             if self.width != width {
                 self.selection = Default::default();
@@ -815,7 +1400,6 @@ impl Screen {
             }
             if self.width != width {
                 self.width = width;
-                self.preview_len = 0;
                 for (&at, message) in &self.messages {
                     if let Message::Reply(raw) = message {
                         self.log[at] = crate::markdown::render(self.ui, raw, width);
@@ -826,14 +1410,9 @@ impl Screen {
                 let guide = self.ui.paint(Rule, " │");
                 let spacer = format!("\n{guide}");
                 for (i, entry) in self.log.iter_mut().enumerate() {
-                    let mut group = groups.next_if(|g| g.at == i);
-                    if let Some(g) = group.as_mut() {
-                        if !g.expanded && self.tool_width != width {
-                            *entry = g.render(self.ui, width);
-                        }
-                        if entry.ends_with(&spacer) {
-                            entry.truncate(entry.len() - spacer.len());
-                        }
+                    let group = groups.next_if(|g| g.at == i);
+                    if group.is_some() && entry.ends_with(&spacer) {
+                        entry.truncate(entry.len() - spacer.len());
                     }
                     let kind = LineKind::entry(self.ui, group.is_some(), self.messages.get(&i));
                     for line in kind.lines(entry) {
@@ -842,7 +1421,10 @@ impl Screen {
                     if let Some(g) = group {
                         // Reserve a row only if the last visual line can't fit even "  ▸".
                         if self.mouse
-                            && !g.running
+                            && !(g.shell.is_some()
+                                && g.window
+                                    .as_ref()
+                                    .is_some_and(|w| w.rows.len() <= window_limit))
                             && self
                                 .rows
                                 .back()
@@ -851,14 +1433,31 @@ impl Screen {
                             *entry += &spacer;
                             self.rows.push_back(guide.clone());
                         }
+                        if let Some(window) = &mut g.window {
+                            if g.running {
+                                window.sync_live(self.ui, width, &self.live_tool.text);
+                            }
+                            window.resize(window_limit);
+                            self.rows
+                                .extend(window.visible().iter().map(|(text, _)| text.clone()));
+                            if std::mem::take(&mut window.reveal) {
+                                reveal = Some((self.rows.len(), window.height));
+                            }
+                        }
                         g.end_row = self.rows.len();
                     }
                 }
                 self.tool_width = width;
+                let dropped = self.rows.len().saturating_sub(LIMIT);
                 self.trim_rows();
+                if let Some((end, _)) = &mut reveal {
+                    *end = end.saturating_sub(dropped);
+                }
             }
-            self.last.clear();
-            frame.push_str("\x1b[2J");
+            if resized {
+                self.last.clear();
+                frame.push_str("\x1b[2J");
+            }
             self.dirty = true;
         }
         if self.dirty || self.last.get(available..) != Some(&editor) {
@@ -866,20 +1465,15 @@ impl Screen {
             if !self.partial.is_empty() {
                 extra.extend(wrap(&self.partial, width));
             }
-            let preview_len = self.preview.len() + self.summary_preview.len();
-            if preview_len != self.preview_len {
-                self.preview_body = crate::markdown::preview(self.ui, &self.preview, width);
-                let separator = self.ui.paint(Rule, " │");
-                self.rendered_preview = self
-                    .preview_lines(&separator)
-                    .flat_map(|line| line.layout(width).0)
-                    .collect();
-                self.preview_len = preview_len;
-            }
             let preview = &self.rendered_preview;
             // Keep the logical live lines for searches spanning two display rows.
-            let output = if self.live_expanded() {
-                &self.live_tool
+            let output = if self
+                .running_index()
+                .is_some_and(|i| self.groups[i].window.is_some())
+            {
+                ""
+            } else if self.live_expanded() {
+                &self.live_tool.text
             } else if self.find.is_some() {
                 self.live_tail(2)
             } else {
@@ -912,8 +1506,21 @@ impl Screen {
             }
             // Anchor the first visible row while reading. Preview rows can grow,
             // become committed history, or disappear between two paints.
-            if self.scrolled() || self.selection.dragging() {
+            if self.offset > 0
+                || (self.reading_window && reveal.is_none())
+                || self.selection.dragging()
+            {
                 self.offset = len.saturating_sub(self.first + available);
+            }
+            // Move the conversation only as far as needed to expose the clicked
+            // summary and its window, including when reading older messages.
+            if let Some((end, height)) = reveal {
+                let header = end.saturating_sub(height + 1);
+                let first = len
+                    .saturating_sub(available + self.offset)
+                    .max((end + 1).saturating_sub(available))
+                    .min(header);
+                self.offset = len.saturating_sub(first + available);
             }
             let mut found = Vec::new();
             if let Some(query) = self.find.as_ref().filter(|q| !q.is_empty()) {
@@ -922,6 +1529,7 @@ impl Screen {
                     let separator = self.ui.paint(Rule, " │");
                     let active = self
                         .preview_lines(&separator)
+                        .filter(|_| !preview.is_empty())
                         .chain(
                             extra[..partial_len]
                                 .iter()
@@ -996,21 +1604,37 @@ impl Screen {
                     super::select::mark_matches(line, ranges);
                 }
             }
-            // Overlay controls only on the displayed frame, never in copied or searched text.
+            self.selection.highlight(&mut lines, first);
+            // Overlay controls after selection so a multi-row drag never highlights them.
             self.buttons.clear();
+            let mut headers = Vec::new();
             if self.mouse && self.find.is_none() && self.held.is_none() {
                 for group in self.groups.iter().rev() {
                     if group.end_row <= first {
                         break;
                     }
-                    let y = group.end_row - first - 1;
-                    if group.running
-                        || y >= lines.len()
-                        || (self.offset > 0 && y + 1 == lines.len())
+                    if let Some(window) = &group.window
+                        && !self.selection.dragging()
+                    {
+                        window.scrollbar(self.ui, width, &mut lines, group.end_row - first);
+                    }
+                    if group.shell.is_some()
+                        && group
+                            .window
+                            .as_ref()
+                            .is_some_and(|w| w.rows.len() <= w.height)
                     {
                         continue;
                     }
-                    let button = if group.expanded {
+                    let height = group.window.as_ref().map_or(0, |w| w.height);
+                    let Some(y) = group.end_row.checked_sub(first + height + 1) else {
+                        continue;
+                    };
+                    if y >= lines.len() || (self.offset > 0 && y + 1 == lines.len()) {
+                        continue;
+                    }
+                    let open = group.expanded || group.window.is_some();
+                    let button = if open {
                         super::tools::COLLAPSE
                     } else {
                         super::tools::EXPAND
@@ -1018,14 +1642,18 @@ impl Screen {
                     let start = clean(&lines[y]).width() + 2;
                     let button = if start + button.width() <= width {
                         button
-                    } else if group.expanded {
+                    } else if open {
                         "▾"
                     } else {
                         "▸"
                     };
                     if start + button.width() <= width {
                         lines[y] += "  ";
-                        lines[y] += &self.ui.paint(Code, button);
+                        lines[y] += &self.ui.paint(Dim, button);
+                        if let Some(w) = &group.window {
+                            headers.push(y);
+                            w.decorate_header(self.ui, width, &mut lines[y]);
+                        }
                         self.buttons.push((
                             y,
                             start..start + button.width(),
@@ -1038,7 +1666,6 @@ impl Screen {
             self.visible = available;
             self.extra = extra;
             self.extra_joins = extra_joins;
-            self.selection.highlight(&mut lines, first);
             if self.offset > 0
                 && !self.selection.dragging()
                 && self.find.is_none()
@@ -1064,10 +1691,33 @@ impl Screen {
             lines.resize(available, String::new());
             lines.extend(editor);
 
-            for (i, line) in lines.iter().enumerate() {
-                if self.last.get(i) != Some(line) {
-                    frame.push_str(&format!("\x1b[{};1H\x1b[2K{line}\x1b[0m", i + 1));
+            for output in [&self.live_tool, &self.side_output] {
+                if !output.hit.is_empty() {
+                    headers.push(available + output.hit.start);
                 }
+            }
+            for (i, line) in lines.iter().enumerate() {
+                let previous = self.last.get(i);
+                if previous == Some(line) {
+                    continue;
+                }
+                let (mut col, mut text) = (1, line.as_str());
+                if let Some(old) = previous
+                    && headers.contains(&i)
+                {
+                    // Leave the command in place when just the clock or range changes.
+                    // Resume only after a style reset, at a display-cell boundary.
+                    let bytes = line
+                        .split_inclusive("\x1b[0m")
+                        .zip(old.split_inclusive("\x1b[0m"))
+                        .take_while(|(a, b)| a == b && a.ends_with("\x1b[0m"))
+                        .map(|(span, _)| span.len())
+                        .sum::<usize>();
+                    col += clean(&line[..bytes]).width();
+                    text = &line[bytes..];
+                }
+                // Overwrite first, then clear only the stale tail in the spare column.
+                frame.push_str(&format!("\x1b[{};{col}H{text}\x1b[0m\x1b[K", i + 1));
             }
             self.last = lines;
             self.dirty = false;
@@ -1077,36 +1727,17 @@ impl Screen {
             return Ok(());
         }
         self.cursor = Some(cursor);
-        let mut out = io::stderr().lock();
-        write!(
-            out,
-            "\x1b[?25l{frame}\x1b[{};{}H\x1b[?25h",
-            available + y + 1,
-            x.min(width) + 1
-        )
+        // Synchronized updates present one frame; older terminals ignore mode 2026.
+        let update = format!(
+            "\x1b[?2026h\x1b[?25l{frame}\x1b[{};{}H\x1b[?25h\x1b[?2026l",
+            cursor.0, cursor.1
+        );
+        io::stderr().write_all(update.as_bytes())
     }
 }
 impl Drop for Screen {
     fn drop(&mut self) {
         let _ = self.leave();
-        let mut out = io::stderr().lock();
-        let width = crate::style::size().0.max(5);
-        let lines = self.log_lines().rev().take(EXIT_LINES).collect::<Vec<_>>();
-        for line in lines.into_iter().rev() {
-            if !matches!(line.kind, LineKind::Plain) {
-                if clean(line.text) == " │" {
-                    continue;
-                }
-                for row in line.layout(width).0 {
-                    let _ = writeln!(out, "{}", clean(&row));
-                }
-            } else {
-                let _ = writeln!(out, "{}", clean(line.text));
-            }
-        }
-        if !self.partial.is_empty() {
-            let _ = writeln!(out, "{}", clean(&self.partial));
-        }
     }
 }
 
@@ -1158,6 +1789,181 @@ fn search<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reply_animation_keeps_graphemes_whole_and_catches_up_after_a_stall() {
+        let mut preview = ReplyPreview::default();
+        let now = Instant::now();
+        preview.push("中👩‍💻e\u{301}文", now);
+        for (i, expected) in ["中", "中👩‍💻", "中👩‍💻e\u{301}", "中👩‍💻e\u{301}文"]
+            .iter()
+            .enumerate()
+        {
+            assert!(preview.advance(now + Duration::from_millis(17 * i as u64), false));
+            assert_eq!(preview.visible(), *expected);
+        }
+        assert!(!preview.advance(now + Duration::from_millis(70), false));
+        let later = now + Duration::from_secs(1);
+        preview.push(&"字".repeat(500), later);
+        preview.advance(later, false);
+        assert!((50..100).contains(&preview.visible().graphemes(true).count()));
+        preview.advance(later + Duration::from_millis(120), false);
+        assert_eq!(preview.visible(), preview.text);
+    }
+
+    #[test]
+    fn reply_animation_combines_split_emoji_and_skips_delay_while_reading() {
+        let mut preview = ReplyPreview::default();
+        let now = Instant::now();
+        preview.push("👩", now);
+        preview.advance(now, false);
+        preview.push("‍💻继续输出", now);
+        preview.advance(now, false);
+        assert_eq!(preview.visible(), "👩‍💻继");
+        preview.advance(now, true);
+        assert_eq!(preview.visible(), "👩‍💻继续输出");
+        assert!(!preview.advance(now, false));
+    }
+
+    #[test]
+    fn preview_follows_new_calls_until_scrolled_back_then_resumes_at_the_bottom() {
+        let ui = Ui::new(Default::default());
+        let mut g = super::super::tools::Group::default();
+        let add = |g: &mut super::super::tools::Group, name: &str| {
+            g.push(
+                ToolDisplay {
+                    name: "bash",
+                    command: name.into(),
+                    description: String::new(),
+                    count: 1,
+                },
+                "result\n[exit 0, 0s]",
+                None,
+            );
+            g.render(ui, 80);
+        };
+        add(&mut g, "first");
+        add(&mut g, "second");
+        g.window = Some(ToolWindow::default());
+        g.render(ui, 80);
+        let w = g.window.as_mut().unwrap();
+        w.resize(2);
+        assert!(clean(&w.visible()[0].0).contains("first"));
+        add(&mut g, "third");
+        let w = g.window.as_mut().unwrap();
+        assert!(clean(&w.visible()[0].0).contains("third"));
+        w.scroll(2);
+        let pinned = w.visible().to_vec();
+        add(&mut g, "fourth");
+        let w = g.window.as_mut().unwrap();
+        assert_eq!(w.visible(), pinned);
+        w.scroll(-4);
+        add(&mut g, "fifth");
+        assert!(clean(&g.window.unwrap().visible()[0].0).contains("fifth"));
+    }
+
+    #[test]
+    fn footer_reflows_output_and_replaces_progress_without_stale_rows() {
+        let mut ui = Ui::new(Default::default());
+        ui.live = false;
+        let mut output = CommandOutput::default();
+        let draw = |output: &mut CommandOutput, width| {
+            let mut lines = vec![];
+            output.render(ui, width, 4, &mut lines, "$ job".into());
+            lines
+        };
+        output.update("abcdefghij\n10%", false, false);
+        let narrow = draw(&mut output, 14);
+        assert_eq!(narrow, ["$ job", " │    abcdef", " │    ghij", " │    10%"]);
+        output.update("90%", true, false);
+        assert_eq!(draw(&mut output, 14)[3], " │    90%");
+        assert_eq!(
+            draw(&mut output, 80),
+            ["$ job", " │    abcdefghij", " │    90%"]
+        );
+        output.update("a longer progress message", true, false);
+        let tall = draw(&mut output, 14);
+        output.update("1%", true, false);
+        let short = draw(&mut output, 14);
+        assert_eq!(short.len(), tall.len());
+        assert!(short.last().unwrap().is_empty());
+        assert_eq!(output.hit, 0..4);
+        output.update("", false, true);
+        assert_eq!(draw(&mut output, 14), ["$ job", "", "", "", ""]);
+    }
+
+    #[test]
+    fn scroll_indicator_tracks_both_edges_and_fits_narrow_headers() {
+        for theme in [crate::style::Theme::Dark, crate::style::Theme::Light] {
+            let mut ui = Ui::new(theme);
+            ui.live = true;
+            let mut output = CommandOutput::default();
+            output.update(&"中文│ok\n".repeat(8), false, false);
+            for (delta, label, rail) in [
+                (0, "5–8/8 ↑", "││┃┃"),
+                (2, "3–6/8 ↕", "│┃┃│"),
+                (2, "1–4/8 ↓", "┃┃││"),
+            ] {
+                output.window.scroll(delta);
+                let mut lines = vec![];
+                output.render(ui, 26, 4, &mut lines, ui.paint(Shell, "$ 测试"));
+                assert!(clean(&lines[0]).ends_with(label));
+                assert!(lines.iter().all(|line| clean(line).width() == 26));
+                for (row, mark) in lines[1..].iter().zip(rail.chars()) {
+                    assert!(clean(row).starts_with(" │    中文│ok"));
+                    let tone = if mark == '┃' { Accent } else { Rule };
+                    assert!(row.ends_with(&ui.paint(tone, &mark.to_string())));
+                }
+            }
+            for (width, expected) in [(13, "$ 测试  4/8 ↓"), (9, "$ 测试  ↓"), (8, "$ 测试")]
+            {
+                let mut header = ui.paint(Shell, "$ 测试");
+                output.window.decorate_header(ui, width, &mut header);
+                assert_eq!(clean(&header), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn live_preview_replaces_progress_and_clears_stale_rows() {
+        let mut ui = Ui::new(Default::default());
+        ui.live = false;
+        let mut w = ToolWindow::default();
+        w.layout(ui, 80, "\n │  $ job");
+        w.sync_live(ui, 80, "line\n");
+        w.sync_live(ui, 80, "line\n10%");
+        w.resize(8);
+        w.sync_live(ui, 80, "line\n90%");
+        assert_eq!(w.visible().len(), 3);
+        assert_eq!(w.visible()[2].0, " │    90%");
+        w.sync_live(ui, 80, "");
+        assert_eq!(w.visible(), [(" │  $ job".to_owned(), None)]);
+    }
+
+    #[test]
+    fn preview_counts_wrapped_rows_and_clamps_at_both_ends_and_on_resize() {
+        let mut ui = Ui::new(Default::default());
+        ui.live = false;
+        let mut w = ToolWindow::default();
+        let details = "\n │    中文abcdefghij\n │    last";
+        w.layout(ui, 12, details);
+        w.resize(ToolWindow::limit(4));
+        assert_eq!(w.visible().len(), 2);
+        assert_eq!(w.visible()[1].1, Some(6));
+        w.scroll(-30);
+        assert_eq!(w.visible()[1].0, " │    last");
+        let mut lines = vec![" │    last".to_owned()];
+        w.scrollbar(ui, 12, &mut lines, 1);
+        assert_eq!(lines[0], " │    last ┃");
+        w.scroll(30);
+        assert_eq!(w.top(), 0);
+        w.scroll(-30);
+        w.layout(ui, 80, details);
+        w.resize(ToolWindow::limit(24));
+        assert_eq!(w.top(), 0);
+        assert_eq!(w.visible().len(), 2);
+        assert_eq!(w.visible()[0].0, " │    中文abcdefghij");
+    }
+
     #[test]
     fn ran_continuations_stay_inside_the_guide() {
         let mut ui = crate::style::Ui::new(crate::style::Theme::Dark);

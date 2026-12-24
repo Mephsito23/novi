@@ -20,7 +20,7 @@ const OUTPUT_LIMIT: usize = 40_000;
 pub fn spec() -> Value {
     json!({
         "type":"function", "name":"bash", "strict":false,
-        "description":"Run Bash in the project directory. Returns combined stdout/stderr and exit code. Default timeout: 120 seconds. $NOVI_SESSION contains transcript.json.",
+        "description":"Run Bash in the project directory. First choice for pipelines, loops, conditionals, Git, builds and tests. In scripts prefer nread over cat, nsearch over rg/grep on files, nglob over find, nast_search for syntax and nsymbols for outlines. Filter their output normally. For standalone file operations call native tools directly; use edit/write for changes. Returns combined stdout/stderr and exit code. Default timeout: 120 seconds. $NOVI_SESSION contains transcript.json.",
         "parameters": {"type":"object", "properties":{
             "command":{"type":"string"},
             "description":{"type":"string", "description":"Briefly describe the action and its effects in the user's language."},
@@ -130,14 +130,56 @@ pub(crate) fn exit_status(code: impl std::fmt::Display, elapsed: Duration) -> St
     format!("[exit {code}, {time}s]")
 }
 
+// Count command sites, not argv or expanded shell traces (which can contain secrets).
+pub fn command_names(script: &str, key: Option<&str>) -> Vec<String> {
+    let Ok(tree) = ast_grep_core::AstGrep::try_new(script, ast_grep_language::SupportLang::Bash)
+    else {
+        return Vec::new();
+    };
+    tree.root()
+        .dfs()
+        .filter(|node| node.kind() == "command_name")
+        .filter_map(|node| {
+            let words = shlex::split(&node.text())?;
+            let [word] = words.as_slice() else {
+                return None;
+            };
+            let name = word.rsplit('/').next()?;
+            if name.is_empty()
+                || name.len() > 255
+                || key.is_some_and(|k| name.contains(k))
+                || !name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "_-.+:[".contains(c))
+            {
+                return None;
+            }
+            Some(name.to_owned())
+        })
+        .collect()
+}
+
 pub async fn execute(
     command: &str,
     dir: Option<&Path>,
     seconds: u64,
     key: Option<&str>,
 ) -> Result<String> {
+    crate::tui::shell_command(command, key);
     Ok(run_command(command, dir, seconds, key).await?.0)
 }
+// Use the running executable, not a possibly older `novi` on PATH. Keep project
+// paths stable across `cd` and leave Bash builtins (especially `read`) alone.
+const TOOL_FUNCTIONS: &str = r#"
+_novi_root=$PWD
+_novi_tool() ( builtin cd -- "$_novi_root" && exec "$NOVI_BIN" tool "$@" )
+nread() { _novi_tool read "$@"; }
+nglob() { _novi_tool glob "$@"; }
+nsearch() { _novi_tool search "$@"; }
+nast_search() { _novi_tool ast_search "$@"; }
+nsymbols() { _novi_tool symbols "$@"; }
+"#;
+
 pub(crate) async fn run_command(
     command: &str,
     dir: Option<&Path>,
@@ -161,8 +203,10 @@ pub(crate) async fn run_command(
     };
     let mut group = ProcessGroup::spawn(
         Command::new(crate::platform::bash())
-            .args(["--noprofile", "--norc", "-c", command])
+            .args(["--noprofile", "--norc", "-c"])
+            .arg(format!("{TOOL_FUNCTIONS}{command}"))
             .env_clear()
+            .env("NOVI_BIN", env::current_exe()?)
             .envs(env::vars_os().filter(|(k, _)| {
                 matches!(
                     k.to_str(),
@@ -377,6 +421,21 @@ pub fn redact_output(output: &str) -> String {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_bash_command_names_not_arguments_or_script_data() {
+        let script = r#"LANG=C /bin/cat file | grep 'fake | sed' && head -2
+            # awk
+            echo "$(pwd)"; 'cat' <<'EOF'
+            not_a_tool | other
+EOF
+            "$tool"; unit-secret; ./build.sh > log
+        "#;
+        assert_eq!(
+            command_names(script, Some("unit-secret")),
+            ["cat", "grep", "head", "echo", "pwd", "cat", "build.sh"]
+        );
+    }
 
     #[tokio::test]
     async fn detached_command_still_stops_its_process_group_on_cancel() {

@@ -34,7 +34,7 @@ pub fn specs() -> &'static Value {
             bash::spec(),
             spec(
                 "search",
-                "Search UTF-8 lines with ripgrep regex. Optional file or directory path, file glob, context lines and match limit (default 100).",
+                "Search UTF-8 files in-process instead of running rg or grep. Use ripgrep regex or literal text, optional path, glob and context. Return matching lines, file paths or counts (default limit 100).",
                 json!({
                     "pattern":string,"path":string,"glob":string,"literal":{"type":"boolean"},"context":{"type":"integer","minimum":0,"maximum":50},"limit":limit,
                     "mode":{"type":"string","enum":["content","files","count"]}
@@ -43,13 +43,13 @@ pub fn specs() -> &'static Value {
             ),
             spec(
                 "glob",
-                "Find files by glob under path (default project root). Use **/*.rs or a basename. Respects .gitignore.",
+                "Find files by name or path instead of find, ls or rg --files. Use **/*.rs or a basename under path (default project root). Respects .gitignore.",
                 json!({"pattern":string,"path":string,"limit":limit}),
                 &["pattern"]
             ),
             spec(
                 "ast_search",
-                "Match code with ast-grep, e.g. $X.unwrap() or console.log($$$ARGS). Specify language and optional file or directory. Escape uppercase GDScript node paths like \\$HUD.",
+                "Match syntax with ast-grep instead of complex regexes, e.g. $X.unwrap() or console.log($$$ARGS) across lines. Specify language and optional path. Escape uppercase GDScript node paths like \\$HUD.",
                 json!({
                     "pattern":string,"language":language,"path":string,"glob":string,"limit":limit
                 }),
@@ -57,13 +57,13 @@ pub fn specs() -> &'static Value {
             ),
             spec(
                 "symbols",
-                "Outline declarations in one file with nesting and inclusive line ranges for read. Language inferred from extension. Offset is a 1-based symbol index, default limit 200.",
+                "Start here to explore a large unfamiliar file without reading it all. Get nested declarations and inclusive line ranges for read. Language inferred from extension. offset is a 1-based symbol index; default limit 200.",
                 json!({"path":string,"language":language,"offset":{"type":"integer","minimum":1},"limit":limit}),
                 &["path"]
             ),
             spec(
                 "read",
-                "Read numbered UTF-8 lines from path, or files (up to 16 paths). offset starts at 1, limit defaults to 200 lines per file.",
+                "Read numbered UTF-8 lines instead of cat, head, tail or sed -n. Supply path or files (up to 16 paths). offset starts at 1; default limit 200 lines per file. Required before editing or overwriting; nread does not count.",
                 json!({
                     "path":string,"files":{"type":"array","items":string,"minItems":1,"maxItems":16},"offset":{"type":"integer","minimum":1},"limit":limit
                 }),
@@ -71,7 +71,7 @@ pub fn specs() -> &'static Value {
             ),
             spec(
                 "edit",
-                "After read, replace unique exact text. Supply old and new, or ordered edits. All must succeed before saving.",
+                "After a direct read, make precise changes instead of sed -i or a full rewrite. Supply old and new or ordered edits. Each match must be unique; all edits must succeed before saving.",
                 json!({
                     "path":string,"old":string,"new":string,"edits":{"type":"array","items":change,"minItems":1,"maxItems":100}
                 }),
@@ -79,7 +79,7 @@ pub fn specs() -> &'static Value {
             ),
             spec(
                 "write",
-                "Create a UTF-8 file in an existing directory. To replace a file, read it first and set overwrite=true.",
+                "Create a UTF-8 file in an existing directory. For intentional full replacement, call read directly first and set overwrite=true. Use edit for partial changes.",
                 json!({
                     "path":string,"content":string,"overwrite":{"type":"boolean"}
                 }),
@@ -87,7 +87,7 @@ pub fn specs() -> &'static Value {
             ),
             spec(
                 "view_image",
-                "Attach a project PNG, JPEG, GIF or WebP to the next model request.",
+                "Inspect a project image or screenshot by attaching a PNG, JPEG, GIF or WebP to the next model request.",
                 json!({"path":string}),
                 &["path"]
             )
@@ -196,71 +196,102 @@ impl ToolDisplay {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(clap::Args)]
+pub(crate) struct Tool {
+    #[command(subcommand)]
+    request: Request,
+}
+
+#[derive(Deserialize, clap::Subcommand)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[command(rename_all = "snake_case")]
 enum Request {
+    #[command(skip)]
     Bash {
         command: String,
         #[serde(rename = "description")]
         _description: Option<String>,
         timeout_s: Option<u64>,
     },
+    /// Search lines using a regular expression or literal text
     Search {
         pattern: String,
         path: Option<String>,
+        #[arg(long)]
         glob: Option<String>,
+        #[arg(long)]
         #[serde(default)]
         literal: bool,
+        #[arg(long, default_value_t = 0)]
         #[serde(default)]
         context: usize,
+        #[arg(long, value_enum, default_value = "content")]
         #[serde(default)]
         mode: search::Mode,
+        #[arg(long)]
         limit: Option<usize>,
     },
+    /// List matching project paths
     Glob {
         pattern: String,
         path: Option<String>,
+        #[arg(long)]
         limit: Option<usize>,
     },
+    /// Search syntax trees with an ast-grep pattern
     AstSearch {
-        pattern: String,
         language: grammar::Grammar,
+        pattern: String,
         path: Option<String>,
+        #[arg(long)]
         glob: Option<String>,
+        #[arg(long)]
         limit: Option<usize>,
     },
+    /// Outline declarations and their line ranges
     Symbols {
         path: String,
+        #[arg(long)]
         language: Option<grammar::Grammar>,
+        #[arg(long)]
         offset: Option<usize>,
+        #[arg(long)]
         limit: Option<usize>,
     },
+    /// Read numbered lines from up to 16 files
     Read {
+        #[arg(skip)]
         path: Option<String>,
+        #[arg(required = true, num_args = 1..=16, value_name = "PATH")]
         files: Option<Vec<String>>,
+        #[arg(long)]
         offset: Option<usize>,
+        #[arg(long)]
         limit: Option<usize>,
     },
+    #[command(skip)]
     Edit {
         path: String,
         old: Option<String>,
         new: Option<String>,
         edits: Option<Vec<files::Edit>>,
     },
+    #[command(skip)]
     Write {
         path: String,
         content: String,
         #[serde(default)]
         overwrite: bool,
     },
-    ViewImage {
-        path: String,
-    },
+    #[command(skip)]
+    ViewImage { path: String },
 }
 
 #[derive(Default)]
 struct Output {
     text: String,
+    // Keep search diagnostics out of stdout when piping paths to another program.
+    notes: String,
     image: Option<String>,
     versions: Versions,
     change: Option<files::Change>,
@@ -269,42 +300,43 @@ struct Output {
 impl Request {
     fn prepare(self, image_limit: usize, stopped: impl Fn() -> bool) -> Result<Output> {
         let root = env::current_dir()?.canonicalize()?;
-        let text = match self {
+        match self {
             Self::Symbols {
                 path,
                 language,
                 offset,
                 limit,
-            } => symbols::outline(
-                &root,
-                &path,
-                language,
-                offset.unwrap_or(1),
-                limit.unwrap_or(200),
-                stopped,
-            )?,
+            } => Ok(Output {
+                text: symbols::outline(
+                    &root,
+                    &path,
+                    language,
+                    offset.unwrap_or(1),
+                    limit.unwrap_or(200),
+                    stopped,
+                )?,
+                ..Output::default()
+            }),
             Self::Read {
                 path,
                 files,
                 offset,
                 limit,
-            } => {
-                return files::read(
-                    &root,
-                    path,
-                    files,
-                    offset.unwrap_or(1),
-                    limit.unwrap_or(200),
-                );
-            }
+            } => files::read(
+                &root,
+                path,
+                files,
+                offset.unwrap_or(1),
+                limit.unwrap_or(200),
+            ),
             Self::ViewImage { path } => {
                 let target = files::target(&root, &path)?;
                 let url = crate::tui::project_image(&target, image_limit)?;
-                return Ok(Output {
+                Ok(Output {
                     text: format!("{path} · {}", crate::attachments::describe(&url)),
                     image: Some(url),
                     ..Output::default()
-                });
+                })
             }
             Self::Edit {
                 path,
@@ -317,15 +349,15 @@ impl Request {
                     (None, None, Some(edits)) => edits,
                     _ => anyhow::bail!("provide old and new or edits"),
                 };
-                return files::prepare(&root, &path, true, |original| {
+                files::prepare(&root, &path, true, |original| {
                     files::replace(original, edits)
-                });
+                })
             }
             Self::Write {
                 path,
                 content,
                 overwrite,
-            } => return files::prepare(&root, &path, overwrite, |_| Ok(content)),
+            } => files::prepare(&root, &path, overwrite, |_| Ok(content)),
             Self::Glob {
                 pattern,
                 path,
@@ -337,7 +369,7 @@ impl Request {
                 limit,
                 search::Query::Paths,
                 stopped,
-            )?,
+            ),
             Self::Search {
                 pattern,
                 path,
@@ -353,7 +385,7 @@ impl Request {
                 limit,
                 search::Query::text(pattern, literal, context, mode)?,
                 stopped,
-            )?,
+            ),
             Self::AstSearch {
                 pattern,
                 language,
@@ -367,13 +399,29 @@ impl Request {
                 limit,
                 search::Query::ast(pattern, language)?,
                 stopped,
-            )?,
+            ),
             Self::Bash { .. } => anyhow::bail!("expected a native tool"),
-        };
-        Ok(Output {
-            text,
-            ..Output::default()
-        })
+        }
+    }
+}
+
+impl Tool {
+    pub(crate) fn run(self) -> Result<()> {
+        use std::io::{self, IsTerminal, Write};
+        // Only read-only variants are exposed by clap. Never commit or export session state.
+        let output = self.request.prepare(0, || false)?;
+        eprint!("{}", output.notes);
+        let mut text = bash::redact_output(&output.text);
+        let mut stdout = io::stdout().lock();
+        if stdout.is_terminal() {
+            text = crate::style::clean(&text);
+        }
+        if let Err(err) = stdout.write_all(text.as_bytes())
+            && err.kind() != io::ErrorKind::BrokenPipe
+        {
+            return Err(err.into());
+        }
+        Ok(())
     }
 }
 
@@ -391,6 +439,7 @@ async fn native(request: Request, image_limit: usize, versions: &mut Versions) -
     if let Some(change) = output.change.take() {
         change.commit(versions)?;
     }
+    output.text.push_str(&output.notes);
     versions.extend(output.versions.drain());
     Ok(output)
 }
@@ -471,6 +520,14 @@ impl Agent {
                     "pre_bash rejected or failed; command not run · {why}"
                 ));
             }
+        }
+        let commands = if name == "bash" {
+            bash::command_names(&command, cfg.key.as_deref())
+        } else {
+            Vec::new()
+        };
+        if let Err(e) = self.session.info.record_tool(&cfg.model, name, commands) {
+            crate::tui::line!("novi: could not save tool usage: {e}");
         }
         crate::tui::start_tool(display);
         let started = Instant::now();

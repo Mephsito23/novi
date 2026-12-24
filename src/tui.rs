@@ -35,6 +35,7 @@ use tokio::sync::oneshot;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+const FPS: f64 = 60.;
 const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Show commands and shortcuts"),
     ("/new", "Start a fresh conversation"),
@@ -181,6 +182,10 @@ pub fn prompt(rendered: String) {
         line!("{rendered}");
     }
 }
+pub fn exit_notice(text: &str) -> io::Result<()> {
+    VIEW.with(|v| v.borrow_mut().screen.leave())?;
+    writeln!(io::stderr(), " ◇ {}", single(text))
+}
 pub fn write(text: &str) -> io::Result<()> {
     if with(|v| v.screen.append(text)).is_none() {
         io::stderr().write_all(text.as_bytes())?;
@@ -193,6 +198,21 @@ macro_rules! line {
 }
 pub(crate) use line;
 
+pub fn shell_command(command: &str, key: Option<&str>) {
+    with(|v| {
+        let output = if v.side_stop.is_some() {
+            &mut v.screen.side_output
+        } else {
+            &mut v.screen.live_tool
+        };
+        let mut safe = crate::bash::redact_output(command);
+        if let Some(key) = key {
+            safe = safe.replace(key, "[redacted]");
+        }
+        output.command = clean(&safe);
+    });
+}
+
 pub fn shell_output(output: String) {
     let output = crate::bash::for_model(output);
     if !active() {
@@ -200,19 +220,7 @@ pub fn shell_output(output: String) {
         return;
     }
     let (body, time) = tools::split_exit(&output);
-    with(|v| {
-        if !time.is_empty() {
-            if v.side_stop.is_some() {
-                v.screen
-                    .append(&(v.ui.paint(Dim, &format!("  Local shell · {time}")) + "\n"));
-            } else {
-                v.screen.prompt_time(time);
-            }
-        }
-        if !body.is_empty() {
-            v.screen.append(&(clean(body) + "\n"));
-        }
-    });
+    with(|v| v.screen.shell_result(body, time, v.side_stop.is_some()));
 }
 
 pub fn vim(arg: &str) -> Result<bool> {
@@ -267,6 +275,7 @@ pub fn phase(label: &'static str) -> bool {
 pub fn streamed(delta: &str) {
     with(|v| {
         v.partial.push_str(delta);
+        v.screen.preview(delta);
         v.phase = "Writing";
         v.chars += delta.chars().count();
     });
@@ -375,12 +384,6 @@ pub fn take_summaries() -> Vec<String> {
 pub fn usage(footer: Footer) {
     with(|v| v.footer = footer);
 }
-pub fn preview(text: &str) {
-    with(|v| {
-        v.screen.preview.push_str(text);
-        v.screen.dirty = true;
-    });
-}
 pub fn end_preview(keep: bool) {
     with(|v| v.screen.finish_preview(keep));
 }
@@ -406,17 +409,7 @@ pub fn live_tool(text: &str, replace_last: bool, clear: bool) {
     if busy::preview(text, replace_last, clear) {
         return;
     }
-    with(|v| {
-        let live = &mut v.screen.live_tool;
-        if clear {
-            live.clear();
-        }
-        if replace_last {
-            live.truncate(live.rfind('\n').map_or(0, |i| i + 1));
-        }
-        live.push_str(&clean(text));
-        v.screen.dirty = true;
-    });
+    with(|v| v.screen.update_live(text, replace_last, clear));
 }
 pub fn retry(note: String) {
     with(|v| {
@@ -513,7 +506,8 @@ impl Queued {
         if self.custom {
             &self.message
         } else if self.draft.shared_shell {
-            tools::split_exit(&self.draft.text).0
+            // The output already has a window. Only echo the command when queued.
+            tools::shared_shell(&self.draft.text).0
         } else {
             &self.draft.text
         }
@@ -576,13 +570,21 @@ async fn refresh_status() {
         }
     }
 }
+pub async fn run_account(ui: Ui, app: impl Future<Output = Result<()>>) -> Result<()> {
+    run(ui, "Account", async {
+        let result = app.await;
+        let output = VIEW.with(|v| v.borrow_mut().screen.finish_account());
+        result.and(output.map_err(Into::into))
+    })
+    .await
+}
 pub async fn run(ui: Ui, label: &str, app: impl Future<Output = Result<()>>) -> Result<()> {
     let mut view = View::new(ui, label)?;
     view.set_thinking(&crate::config::thinking()?)?;
     VIEW.scope(RefCell::new(view), async {
         #[cfg(windows)] let mut events = event::EventStream::new();
         #[cfg(unix)] let mut events=events::Events::new()?;
-        let mut tick = tokio::time::interval(Duration::from_secs_f64(1. / 60.));
+        let mut tick = tokio::time::interval(Duration::from_secs_f64(1. / FPS));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let status_task = refresh_status();
         tokio::pin!(app, status_task);
@@ -621,7 +623,11 @@ pub async fn run(ui: Ui, label: &str, app: impl Future<Output = Result<()>>) -> 
                     VIEW.with(|v| {
                         let mut v = v.borrow_mut();
                         let ui = v.ui;
-                        if !v.screen.suspended { v.background.poll(ui, false)?; }
+                        if !v.screen.suspended {
+                            v.background.poll(ui, false)?;
+                            v.screen.repeat_drag();
+                            v.screen.advance_preview();
+                        }
                         Ok::<_,io::Error>(())
                     })?;
                     if !VIEW.with(|v| v.borrow().needs_tick()) {continue;}
@@ -836,7 +842,7 @@ pub async fn work(local: bool, f: impl Future<Output = Result<()>>) -> Result<()
     with(|v| {
         refresh_footer();
         v.phase = "idle";
-        v.screen.live_tool.clear();
+        v.screen.live_tool = Default::default();
         v.screen.dirty = true;
         v.steering = 0;
         v.cancel = None;
@@ -848,7 +854,7 @@ pub async fn work(local: bool, f: impl Future<Output = Result<()>>) -> Result<()
         }
         v.side = None;
         v.side_stop = None;
-        v.side_tail.clear();
+        v.screen.side_output = Default::default();
     });
     result
 }
@@ -1064,7 +1070,6 @@ struct View {
     changed_theme: Option<Ui>,
     side: Option<tokio::sync::mpsc::Sender<String>>,
     side_stop: Option<oneshot::Sender<()>>,
-    side_tail: String,
     thinking: &'static str,
     summary: String,
     title: String,
@@ -1128,7 +1133,6 @@ impl View {
             changed_theme: None,
             side: None,
             side_stop: None,
-            side_tail: String::new(),
             thinking: "titles",
             summary: String::new(),
             title: String::new(),
@@ -1432,8 +1436,8 @@ impl View {
                     let _ = self.background.poll(self.ui, true);
                 }
                 Event::Mouse(m) => match m.kind {
-                    event::MouseEventKind::ScrollUp => self.screen.scroll(3),
-                    event::MouseEventKind::ScrollDown => self.screen.scroll(-3),
+                    event::MouseEventKind::ScrollUp => self.screen.wheel(m.row, 3),
+                    event::MouseEventKind::ScrollDown => self.screen.wheel(m.row, -3),
                     _ if self.screen.mouse && self.question.is_none() => {
                         if let Some(text) = self.screen.select(m)
                             && !text.is_empty()
@@ -1567,11 +1571,15 @@ impl View {
                 return;
             }
             Key::Char('o') if ctrl && self.question.is_none() => {
-                self.screen.toggle_output();
+                self.screen.toggle_preview(None);
+                return;
+            }
+            Key::Char('o' | 'O') if key.modifiers.contains(Mod::ALT) && self.question.is_none() => {
+                self.screen.toggle_all_output();
                 self.flash(if self.screen.expanded {
-                    "Showing every step and tool call · Ctrl+O to fold"
+                    "All tool output expanded · Alt+O to fold"
                 } else {
-                    "Tool calls folded · Ctrl+O to expand"
+                    "Tool calls folded · Alt+O to expand all"
                 });
                 return;
             }
@@ -1598,7 +1606,8 @@ impl View {
             }
             return;
         }
-        if (key.code == Key::Esc || ctrl && key.code == Key::Char('c'))
+        if (key.code == Key::Esc
+            || ctrl && key.code == Key::Char('c') && self.editor.draft.text.is_empty())
             && let Some(tx) = self.side_stop.take()
         {
             let _ = tx.send(());
@@ -1842,12 +1851,12 @@ impl View {
             return;
         }
         match key.code {
-            Key::Char('c') if ctrl && busy => {
-                self.interrupt();
-                return;
-            }
             Key::Char('c') if ctrl && !e.draft.text.is_empty() => {
                 self.clear_draft();
+                return;
+            }
+            Key::Char('c') if ctrl && busy => {
+                self.interrupt();
                 return;
             }
             Key::Char('c') if ctrl => {
@@ -2021,6 +2030,8 @@ impl View {
             return Ok(());
         }
         self.screen.theme(self.ui);
+        self.screen.live_tool.hit = 0..0;
+        self.screen.side_output.hit = 0..0;
         if self.question.is_some()
             || self.picker.is_some()
             || self.screen.find.is_some()
@@ -2085,13 +2096,12 @@ impl View {
                 lines.push(ui.paint(Rule, " ┆"));
             }
             let elapsed = self.started.elapsed();
-            let pulse = ui.tint(
-                "●",
-                0.675
-                    + 0.325
-                        * (self.started.elapsed().as_secs_f64() * std::f64::consts::TAU / 2.6)
-                            .sin(),
-            );
+            let pulse = if self.phase == "Writing" {
+                ui.paint(Accent, "●")
+            } else {
+                let angle = elapsed.as_secs_f64() * std::f64::consts::TAU / 2.6;
+                ui.tint("●", 0.675 + 0.325 * angle.sin())
+            };
             let tool = self.screen.running_tool();
             let wait;
             let label = if matches!(self.phase, "Thinking" | "Retrying") && !self.title.is_empty() {
@@ -2119,7 +2129,11 @@ impl View {
                 extra(&format!(" · ↓ ~{} tokens", self.chars.div_ceil(4)));
             }
             if self.phase != "Stopping" {
-                extra(" · esc to interrupt");
+                extra(if self.side_stop.is_some() {
+                    " · Esc stops local shell"
+                } else {
+                    " · esc to interrupt"
+                });
             }
             let name = fit(label, width.saturating_sub(3 + tail.width()).max(1));
             let light = if self.phase == "Retrying"
@@ -2132,11 +2146,7 @@ impl View {
                     &format!("{name}…"),
                     width.saturating_sub(3 + tail.width()).max(1),
                 );
-                if matches!(
-                    self.phase,
-                    "Thinking" | "Writing" | "Running Bash" | "Stopping"
-                ) || tool.is_some()
-                {
+                if matches!(self.phase, "Thinking" | "Stopping") && tool.is_none() {
                     shimmer(ui, &doing, self.phase_time.elapsed())
                 } else {
                     ui.paint(Dim, &doing)
@@ -2149,54 +2159,43 @@ impl View {
                     &fit(&tail, width.saturating_sub(3 + clean(&light).width()))
                 )
             ));
+            let side = self.side_stop.is_some();
+            let limit = (height / 6).clamp(2, 8);
             if (tool.is_some() || self.phase == "Running Bash")
                 && self.phase != "Stopping"
                 && height > 8
                 && !self.screen.live_expanded()
             {
-                if let Some(display) = tool {
-                    let elapsed = self.phase_time.elapsed();
-                    let clock = if elapsed.as_secs() == 0 {
-                        String::new()
-                    } else {
-                        tools::clock(&crate::ui::duration(elapsed))
-                    };
-                    let label = tools::command_preview(
-                        &display.command,
-                        width.saturating_sub(6 + clock.width()),
-                    );
-                    if !label.is_empty() {
-                        lines.push(format!(
-                            "{}{}{}{}",
-                            ui.paint(Rule, " │  "),
-                            display.prompt(ui),
-                            label,
-                            ui.paint(Dim, &clock)
-                        ));
-                    }
-                }
-                for row in self
-                    .screen
-                    .live_tail(height.saturating_sub(lines.len() + 5))
-                    .lines()
-                {
-                    lines.push(
-                        ui.paint(Rule, " │    ")
-                            + &ui.paint(
-                                Dim,
-                                &fit(&row.replace('\t', "    "), width.saturating_sub(6)),
-                            ),
-                    );
-                }
+                let elapsed = self.phase_time.elapsed();
+                let clock = if elapsed.as_secs() == 0 {
+                    String::new()
+                } else {
+                    tools::clock(&crate::ui::duration(elapsed))
+                };
+                let command = tool.map_or(&self.screen.live_tool.command, |t| &t.command);
+                let label =
+                    tools::command_preview(command, width.saturating_sub(6 + clock.width()));
+                let prompt = tool.map_or_else(|| ui.paint(Shell, "$ "), |t| t.prompt(ui));
+                let header = ui.paint(Rule, " │  ")
+                    + &prompt
+                    + &ui.paint(Dim, &label)
+                    + &ui.paint(Dim, &clock);
+                let budget = height.saturating_sub(lines.len() + 6 + if side { 3 } else { 0 });
+                self.screen
+                    .live_tool
+                    .render(ui, width, limit.min(budget), &mut lines, header);
             }
-            if self.side_stop.is_some() {
-                lines.push(ui.paint(
-                    Shell,
-                    &fit("   Local shell running · Esc stops shell", width),
-                ));
-                for row in self.side_tail.lines() {
-                    lines.push(ui.paint(Dim, &format!("   {}", fit(row, width - 4))));
-                }
+            if side {
+                let label = tools::command_preview(
+                    &self.screen.side_output.command,
+                    width.saturating_sub(12),
+                );
+                let header =
+                    ui.paint(Rule, " │  ") + &ui.paint(Shell, "local $ ") + &ui.paint(Dim, &label);
+                let budget = height.saturating_sub(lines.len() + 6);
+                self.screen
+                    .side_output
+                    .render(ui, width, limit.min(budget), &mut lines, header);
             }
             if let Some(hint) = &self.login_hint {
                 lines.extend(hint.lines().flat_map(|s| screen::wrap(s, width)));

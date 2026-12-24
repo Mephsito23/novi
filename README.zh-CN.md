@@ -9,6 +9,7 @@
   <a href="#安装">安装</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#日常使用">日常使用</a> ·
+  <a href="#保存与恢复会话">会话管理</a> ·
   <a href="#原生工具">原生工具</a> ·
   <a href="#脚本调用">脚本调用</a> ·
   <a href="integrations/magpie/README.md">Magpie 集成</a>
@@ -28,7 +29,7 @@ novi 的核心是一个[任务循环](src/agent.rs)。模型根据对话决定�
 
 ### Homebrew（macOS）
 
-本仓库同时是 Homebrew tap，首次使用时需要指定仓库地址。首次发布前，[配方](Formula/novi.rb)从源码编译；发布后直接安装适用于 Apple Silicon 和 Intel 的通用二进制包。
+本仓库同时是 Homebrew tap，首次使用时需要指定仓库地址。首次发布前，[配方](Formula/novi.rb)从指定提交编译，不会自动跟进 `master` 的最新改动；发布后直接安装适用于 Apple Silicon 和 Intel 的通用二进制包。想试用最新代码，请用 Cargo 从当前源码构建。
 
 ```sh
 brew tap mephsito23/novi https://github.com/Mephsito23/novi.git
@@ -76,7 +77,7 @@ novi --ask
 1. 在 novi 的输入框中输入 `/login`，选择 ChatGPT、GitHub Copilot、API 服务或自定义网关，按提示完成连接。已有可用连接时可跳过这一步。
 2. 输入 `/model` 查看或选择模型，然后发送第一条消息，例如「阅读 `AGENTS.md`，告诉我怎么运行测试，先不要执行命令」。
 3. 核对工具请求，只批准需要的读取操作。看完答复后，可以追问「运行 `cargo test --locked --test compaction`，解释这些测试如何检查长对话的压缩行为」。批准 Bash 命令前请检查具体内容。
-4. 输入 `/exit` 退出。下次在同一目录运行 `novi --ask -c`，即可继续对话并保持逐条确认。
+4. 输入 `/exit` 退出。全屏模式退出后，终端只显示会话保存提示，不回放对话或工具输出。下次在同一目录运行 `novi --ask -c`，即可继续对话并保持逐条确认。
 
 > **Bash 没有沙箱。** 交互终端默认自动执行工具。想逐条确认，每次启动时都要加 `--ask`。按 Esc 停止任务不会撤销已产生的改动。
 
@@ -84,12 +85,14 @@ novi --ask
 
 在对话中用 `/login` 切换连接，已有对话会保留原连接，输入 `/new` 可使用新连接。用 `/effort` 调整推理强度。API 密钥请通过环境变量或登录流程中的专用密钥输入框提供，避免贴进对话或写入 `~/.novi/config.json`。
 
-如果首次发送消息时提示缺少凭据，按提示登录后再按 Enter 发送。也可以在终端检查本地配置。
+如果首次发送消息时提示缺少凭据，按提示登录后再按 Enter 发送。排查连接问题时，先在终端检查本地配置：
 
 ```sh
-novi status  # 查看当前连接和凭据来源
+novi status  # 查看新会话使用的连接和凭据来源
 novi doctor  # 在本地检查配置，不请求模型服务
 ```
+
+`novi check --list-only` 检查服务端的模型列表，不发起推理请求。如需验证模型能否请求工具并接收结果，可运行 `novi check`。它会发起两次可能计费的模型请求，不执行 Shell 命令。
 
 如果你使用 Magpie，可在仓库根目录运行 [`./scripts/magpie-install.sh`](scripts/magpie-install.sh) 注册插件，然后在 Magpie 中管理模型、技能和 MCP 服务。详见 [Magpie 集成指南](integrations/magpie/README.md)。
 
@@ -102,25 +105,40 @@ novi --resume               # 从列表选择会话
 novi --ask --trust-project  # 加载项目指令和命令模板，逐条确认工具调用
 ```
 
-`--ask` 控制工具执行前是否需要确认。`--trust-project` 允许加载仓库里的指令和命令模板，只在信任的项目中使用。两者可以同时开启。
+`--ask` 控制工具执行前是否需要确认。`--trust-project` 允许加载仓库里的指令和命令模板，只在信任的项目中使用。输入 `/trust` 可查看项目根目录和信任状态。[项目技能](#使用项目技能)有独立的开关。
 
 | 对话中 | 作用 |
 | --- | --- |
+| Enter / Ctrl+J | 发送消息 / 插入换行。任务运行时按 Enter 可将追问加入队列 |
+| Ctrl+G / Ctrl+R | 用外部编辑器修改草稿 / 搜索输入历史 |
 | `@` / Ctrl+V | 补全文件路径 / 粘贴截图。项目内的图片路径会作为附件发送 |
-| `!git status` / `!!git status` | 执行本地命令，前者把结果发给模型，后者仅在终端显示 |
+| `!git status` / `!!git status` | 执行本地命令。`!` 将结果加入模型上下文，`!!` 的结果不进入对话 |
 | 滚轮 / PgUp、PgDn | 上翻暂停自动跟随。点击 `↓ … newer lines`、滚回底部或按 End 恢复跟随 |
 | 鼠标拖选 | 松开后复制正文，跳过左侧指示线，保留代码缩进。若由终端接管选区，用 `/mouse on` 启用 novi 拖选 |
-| Ctrl+O / Ctrl+F | 展开或收起全部工具组 / 搜索对话 |
+| Ctrl+C | 有选区时复制，否则清空草稿。只有输入框为空时才会中断正在运行的任务。 |
+| Ctrl+O / Alt+O | 切换单个工具组的滚动预览 / 完整展开或收起全部工具组 |
+| Ctrl+F | 搜索对话 |
+| `/copy` / `/copy code` | 复制最近一条回复的全文 / 其中的代码块。用 `/copy 2` 复制倒数第二条回复 |
+| `/review` / `/init` | 请模型审查未提交的改动 / 创建或更新 `AGENTS.md` |
 | `/model` / Alt+P | 输入名称筛选模型，↑↓ 移动，Enter 确认，Esc 取消。选择 `Use “…”` 可使用列表外的模型 |
 | `/context show` / `/context` | 查看上下文 / 用编辑器修改上下文 |
 | `/new` / `/clear` | 保留原会话，回到欢迎页开始新对话 |
-| `/usage` | 查看会话用量和费用 |
-| `/fork` / `/export` | 在会话副本中继续 / 导出为 HTML 或 Markdown |
+| `/usage` | 查看会话用量、费用和当前分支的工具调用次数 |
+| `/sessions` / `/resume` | 列出已保存的会话 / 不退出 novi 直接切换会话 |
+| `/fork` / `/export` | 在会话副本中继续 / 导出为 HTML。用 `/export notes.md` 导出 Markdown |
 | `/help` / `/exit` | 查看命令和快捷键 / 退出 |
 
 ### 流式 Markdown
 
+流式回复只显示在主对话中，不会插入工具预览。一次收到较多文字时，显示速度会自动加快。向上滚动阅读、拖选正文或搜索时会跳过动画。回复完成后立即显示全文。
+
 交互界面会在回复生成时排版标题、强调、链接、引用、任务列表、表格和代码块。`-p` 直接输出到彩色终端时也会排版，表格在列宽确定后对齐。重定向到文件、管道或使用 `--json` 时，回复保留 Markdown 原文。
+
+### 项目指令与命令模板
+
+在受信任的项目中，novi 从 Git 仓库根目录逐层查到启动目录，每层优先读取 `AGENTS.md`，没有时再读取 `CLAUDE.md`。首条消息会保存这些指令。修改后用 `/new` 开始新对话即可加载新内容。
+
+要复用提示词，可以在仓库根目录或启动目录创建 `.novi/commands/explain.md`，写入 `解释 $ARGUMENTS 并列出调用它的位置。`。输入 `/explain Agent::turn` 时，novi 会把 `$ARGUMENTS` 替换为 `Agent::turn`。放在 `~/.novi/commands/` 下的模板可跨项目使用。
 
 ### 使用项目技能
 
@@ -128,11 +146,18 @@ novi --ask --trust-project  # 加载项目指令和命令模板，逐条确认�
 
 novi 先加载 `~/.novi/skills/`，再从 Git 仓库根目录逐层查到启动目录。非 Git 项目只查启动目录。每层按 `skills/`、`.github/skills/`、`.cursor/skills/`、`.codex/skills/`、`.claude/skills/`、`.agents/skills/`、`.novi/skills/` 的顺序查找 `<名称>/SKILL.md`，同名技能以后加载的为准。
 
-项目技能的名称、描述和路径默认会进入新对话的模型上下文。处理不熟悉的仓库时，可在 `~/.novi/config.json` 中设置 `"project_skills": false` 并重启 novi。关闭后仍可使用全局技能，`--trust-project` 也不会重新开启项目技能。
+项目技能的名称、描述和路径默认会进入新对话的模型上下文。在技能文件的头部元数据中设置 `disable-model-invocation: true`，即可从这份列表中隐藏该技能，仍可用斜杠命令手动调用。处理不熟悉的仓库时，可在 `~/.novi/config.json` 中设置 `"project_skills": false` 并重启 novi。关闭后仍可使用全局技能，`--trust-project` 也不会重新开启项目技能。
 
 ### 查看工具执行过程
 
-工具组默认按操作类型显示摘要，失败时会预览最近的错误正文，不单独显示退出码或失败次数。耗时达到 1 秒的操作会在命令旁显示用时。`edit` 和覆盖写入有完整差异时，摘要中的 `+3 -1` 表示新增 3 行、移除 1 行。按 Ctrl+O 或点击 `▸ Expand` 展开详情：
+工具组默认按操作类型显示摘要，失败时会预览最近的错误正文，不单独显示退出码或失败次数。耗时达到 1 秒的操作会在命令旁显示用时。`edit` 和覆盖写入有完整差异时，摘要中的 `+3 -1` 表示新增 3 行、移除 1 行。
+
+- **模型调用工具时**，摘要下立即展开当前命令，跟随实时输出，最多显示末尾 8 行。下一条命令开始时自动收起上一条，即使两条命令在同一组。手动展开的工具组会保留；手动收起后，当前命令不会再次自动展开。
+- **本地命令**在底部窗口显示实时输出。并行运行的本地命令有独立的 `local $` 窗口。`!` 和 `!!` 结束后，结果按自动换行后的行数计算，最多显示 8 行。默认显示末尾，执行期间已上翻时则保留阅读位置。
+- **查看某一组**，点击 `▸ Expand` 展开或 `▾ Collapse` 收起。已结束的工具组从头显示。Ctrl+O 默认切换最近一组，上翻时切换当前可见的最后一组。Alt+O 可完整展开或收起全部工具组。
+- **回看输出时**，在窗口内上滚可暂停跟随，滚回底部后恢复。在窗口外滚动则浏览主对话。`1–8/31 ↓` 表示当前显示 31 行中的前 8 行，`↕` 表示上下都有内容，`↑` 表示已到底部。拖选到窗口边缘时，窗口会自动滚动，方便跨行复制。
+
+阅读代码和差异时：
 
 - `read`、`search`、`ast_search` 按文件扩展名高亮支持的代码，行号保持灰色。
 - 修改和 `git diff` 的统一差异中，绿色 `+` 表示新增，红色 `-` 表示移除，蓝色 `@@` 标出变更位置。关闭颜色后仍保留这些符号。
@@ -148,11 +173,36 @@ novi 先加载 `~/.novi/skills/`，再从 Git 仓库根目录逐层查到启动�
 
 在 macOS 和 Linux 上，Bash 工具和 `!` / `!!` 命令不共享 novi 的控制终端。需要交互输入的程序请在单独的终端里运行。
 
+### 统计工具使用情况
+
+```sh
+novi stats --tools                           # 当前目录，按调用次数降序排列
+novi stats --tools --all --days 7 --by-model # 所有项目最近 7 天，按模型分组并汇总
+```
+
+`Tool calls` 统计通过参数校验、授权和前置钩子后开始的调用，执行失败也计入。一次 `read` 读取多个文件只算一次。未使用的内置工具显示为 0。`/usage` 和 `/status` 可在运行中查看当前分支已使用的工具。
+
+`Bash commands` 按脚本中写出的命令名统计。例如，`rg foo | head; rg bar` 算 1 次 `bash`、2 次 `rg`、1 次 `head`。这是静态统计，不跟踪实际进程：未执行的分支也可能计入，循环体只按写出的次数计数，不展开动态命令和子脚本。手动输入的 `!` 和 `!!` 不计入。
+
+明细从升级后开始写入本地会话的 `usage.jsonl`，只记录工具名和命令名，不额外保存参数或输出。分支不重复计算继承的历史。
+
 ### 保存与恢复会话
 
-如提示 `session in use`，请等原任务完成，在原终端输入 `/exit` 退出，再用 `novi --resume 会话ID` 恢复。按 Esc 只停止当前任务，不会释放会话锁。
+用 `novi -c` 或 `novi --resume` 恢复会话时，novi 会加载已保存的历史，不会重新执行命令。恢复后可直接上翻或按 Ctrl+F 搜索，工具组默认收起。`!` 共享的结果仍可在独立窗口里滚动查看，`!!` 的结果不会恢复。
 
-会话保存在 `~/.novi/sessions/`。分支只复制会话，不复制项目文件。上下文接近窗口上限时，novi 会尝试生成摘要，可能产生额外费用。
+用 `novi sessions` 查看会话 ID。将下面的 `ID` 替换为完整 ID 或能唯一匹配的前缀：
+
+```sh
+novi sessions --all                      # 列出所有项目的会话
+novi --ask --resume ID --fork            # 在会话副本中继续，逐条确认工具调用
+novi sessions export ID -o notes.md      # 在本地导出，不覆盖已有文件
+novi sessions --trash                    # 查看回收站中的会话
+novi sessions restore ID                 # 从回收站恢复会话
+```
+
+分支只复制会话，不复制项目文件。如提示 `session in use`，请等原任务完成，在原终端输入 `/exit` 退出。按 Esc 只停止当前任务，不会释放会话锁。
+
+**会话历史和模型上下文是两回事。** 会话保存在 `~/.novi/sessions/`。接近上下文上限时，novi 可能额外请求模型为早期消息生成摘要，产生额外费用。用 `/context show` 查看当前上下文。用 `/context` 编辑的是下次发给模型的内容，不会改写已保存的对话历史。
 
 ## 原生工具
 
@@ -175,6 +225,33 @@ novi 内置 8 个在进程内运行的工具，无需另装 `rg`、`fd` 或 `ast
 | `write` | 在已有目录中新建文件。覆盖已有文件需要先读取并显式指定 `overwrite=true` |
 | `view_image` | 把项目内的 PNG、JPEG、GIF 或 WebP 快照附到下一次模型请求，每轮最多 8 张 |
 
+### 在终端直接使用只读工具
+
+`novi tool` 在本地运行，不启动会话，也不调用模型。可以在 novi 仓库里试试：
+
+```sh
+novi tool search --glob '*.rs' --mode files 'impl Agent' src
+novi tool symbols src/agent.rs --limit 10
+novi tool read src/main.rs --limit 8
+```
+
+还可使用 `glob` 和 `ast_search`，完整列表见 `novi tool --help`。即使从 Git 仓库的子目录启动，工具路径也以启动目录为准。
+
+### 在 Bash 里组合原生工具
+
+在 novi 执行的 Bash 命令里，这 5 个只读工具都有对应的 Shell 函数。模型可以用管道和循环组合它们，例如：
+
+```bash
+nsearch --glob '*.rs' --mode files 'impl Agent' src | while IFS= read -r f; do nsymbols -- "$f"; done
+nast_search rust '$X.unwrap()' src | head -30
+nglob '*.rs' src | sort
+nread src/main.rs --offset 10 --limit 8
+```
+
+这些函数使用当前 novi 可执行文件启动只读子进程，即使脚本中执行了 `cd`，路径仍相对启动目录。搜索结果写入标准输出，未匹配、截断等提示写入标准错误。模型的整条脚本统一确认、触发 Bash 钩子并计作一次 `bash`；函数名计入 `Bash commands`，不重复计作直接调用。
+
+`nread` 和 `novi tool read` 都不登记会话文件版本。修改已有文件前仍需直接调用 `read`。`edit`、`write`、`view_image` 仅作为会话工具提供。
+
 ### 代码结构与语言支持
 
 `ast_search` 和 `symbols` 支持 17 种语言：Rust、JavaScript、TypeScript、TSX、Python、Go、Java、C、C++、C#、Swift、GDScript、Lua、CSS、HTML、JSON 和 Bash。`ast_search` 需要指定 `language`；`symbols` 默认按扩展名推断，也可手动指定。
@@ -186,6 +263,8 @@ novi 内置 8 个在进程内运行的工具，无需另装 `rg`、`fd` 或 `ast
 - 原生工具使用项目相对路径，拒绝 `..`、符号链接、`.env` 和常见凭据文件。文本文件上限为 4 MB。
 - 目录搜索遵循 `.gitignore`，默认跳过隐藏文件和常见构建目录。
 - 修改已有文件前先用 `read` 读取。写入时校验内容指纹，若文件已被外部修改则拒绝覆盖；校验通过后用同目录临时文件替换。重启 novi 后需重新读取。
+
+进入新建或恢复的交互会话时，novi 在等待输入前触发一次 `on_session_start` 钩子。发送首条消息不会重复触发。
 
 配置的 `pre_bash` 和 `post_bash` 钩子也会收到原生调用。`tool` 字段标明工具名，`command` 对 Bash 保留原命令，对原生工具则为工具名加完整 JSON 参数。钩子应将其作为数据处理，避免执行或记录其中的敏感内容。
 
@@ -208,11 +287,13 @@ novi -p '解释 Rust 的 Result 类型'
 printf '解释 Rust 的 Result 类型\n' | novi -p - --json
 ```
 
-`-p` 执行一次后退出，最终答案写入 stdout，进度和错误写入 stderr。加 `--json` 后 stdout 改为逐行 JSON 事件。
+`-p` 执行一次后退出，`-p -` 从标准输入读取任务。纯文本模式下，最终答案写入 stdout，进度和错误写入 stderr。
+
+使用 `-p --json` 时，stdout 每行输出一个 JSON 事件。`session` 事件包含 `schema: 1` 和会话 `id`。脚本应读取最后的 `result` 事件并检查进程退出码。成功时，`summary` 是最终答案，`status` 在新会话中为 `done`，恢复会话后为 `replied`。需要兼容旧版事件格式时，用 `--json-legacy` 替代 `--json`。
 
 `-p` 或管道输入默认禁止执行工具，包括只读工具。需要访问项目时可显式传入 `--yes`，但这也会允许写文件和执行无沙箱的 Bash 命令。
 
-更多选项见 `novi --help`。开发与测试见 [AGENTS.md](AGENTS.md)。
+更多选项见 `novi --help`。开发与测试见 [AGENTS.md](AGENTS.md)。使用本地模拟服务对比 novi 与 FreeHand 的方法见[离线基准测试](benchmarks/README.md)。
 
 ## 发布新版本（维护者）
 

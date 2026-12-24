@@ -245,6 +245,17 @@ impl Ui {
                 info.context_edits
             ),
         );
+        match info.tool_usage() {
+            Ok([tools, commands]) => {
+                if !tools.is_empty() {
+                    row("Branch tools", tools);
+                }
+                if !commands.is_empty() {
+                    row("Bash cmds", commands);
+                }
+            }
+            Err(e) => row("Branch tools", format!("unavailable: {e}")),
+        }
         row("Session ID", info.id.clone());
         if info.input_tokens > 0 {
             row(
@@ -472,15 +483,23 @@ impl Ui {
             .join("\n")
     }
 
+    pub(crate) fn tui_receipt(self, note: &str) -> String {
+        let note = single(note);
+        let body = match note.strip_prefix("✓ ") {
+            Some(text) => format!("{} {}", self.paint(Success, "✓"), self.paint(Dim, text)),
+            None => self.paint(Dim, &note),
+        };
+        format!(
+            "{}\n{}{body}\n\n",
+            self.paint(Rule, " │"),
+            self.paint(Rule, " ╰─ ")
+        )
+    }
+
     pub fn receipt(self, info: &Info, elapsed: Duration, context: Option<u64>) {
         if crate::tui::active() {
-            crate::tui::line!(
-                "{}\n{}{} {}\n",
-                self.paint(Rule, " │"),
-                self.paint(Rule, " ╰─ "),
-                self.paint(Success, "✓"),
-                self.paint(Dim, &format!("Done in {:.1}s", elapsed.as_secs_f64()))
-            );
+            let note = format!("✓ Done in {:.1}s", elapsed.as_secs_f64());
+            let _ = crate::tui::write(&self.tui_receipt(&note));
             return;
         }
         let width = size().0;
@@ -669,9 +688,7 @@ impl Preview {
     pub fn show(&mut self, delta: &str) -> io::Result<()> {
         if self.enabled {
             crate::tui::streamed(delta);
-            if crate::tui::active() {
-                crate::tui::preview(delta);
-            } else {
+            if !crate::tui::active() {
                 crate::tui::write(&self.render(delta, false))?;
             }
             self.shown.push_str(delta);

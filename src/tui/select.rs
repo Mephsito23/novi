@@ -46,37 +46,95 @@ fn range(s: &str, left: usize, right: usize) -> std::ops::Range<usize> {
     }
     start.min(end)..end
 }
-// Guides are painted separately. Use the end of that span to distinguish
-// tool padding (six cells) from indentation authored in a reply (four cells).
+// Exclude the guide and its padding. Extra indentation belongs to the text.
 fn gutter(line: &str, plain: &str) -> usize {
-    if let Some((prefix, _)) = line
+    if let Some((prefix, rest)) = line
         .strip_prefix("\x1b[")
         .and_then(|s| s.split_once("\x1b[0m"))
         && let Some((_, guide)) = prefix.split_once('m')
-        && matches!(guide, " │    " | " │ " | " │  ")
+        && matches!(
+            guide,
+            " ├─ " | " ╰─ " | " │    " | " │ " | " │  " | " › " | " │"
+        )
     {
+        // Only strip a separately painted tool label, never literal source text.
+        if let Some((span, _)) = rest
+            .strip_prefix("\x1b[")
+            .and_then(|s| s.split_once("\x1b[0m"))
+            && let Some((_, label)) = span.split_once('m')
+            && ((guide == " │  " && matches!(label, "$ " | "› "))
+                || (guide == " │    "
+                    && label
+                        .strip_suffix(" | ")
+                        .is_some_and(|n| n.parse::<usize>().is_ok())))
+        {
+            return guide.width() + label.width();
+        }
         return guide.width();
     }
-    if plain == " │" {
-        return 2;
+    let guide = if plain == " │" {
+        plain
+    } else {
+        [" ├─ ", " ╰─ ", " │  ", " › ", " │ "]
+            .into_iter()
+            .find(|prefix| plain.starts_with(prefix))
+            .unwrap_or_default()
+    };
+    guide.width()
+}
+
+// Ranges use plain UTF-8 byte offsets. Keep the rendered row intact outside
+// them, restoring the active SGR even when a range ends mid-token.
+fn overlay(line: &mut String, spans: impl Iterator<Item = (std::ops::Range<usize>, &'static str)>) {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line.as_str();
+    let mut style = "";
+    let mut pos = 0;
+    for (r, paint) in spans {
+        if r.is_empty() || r.start < pos {
+            continue;
+        }
+        while pos < r.end {
+            if let Some((_, tail)) = rest
+                .strip_prefix("\x1b]8;;")
+                .and_then(|s| s.split_once("\x1b\\"))
+            {
+                out += &rest[..rest.len() - tail.len()];
+                rest = tail;
+                continue;
+            }
+            if let Some((codes, tail)) = rest.strip_prefix("\x1b[").and_then(|s| s.split_once('m'))
+            {
+                let seq = &rest[..rest.len() - tail.len()];
+                style = if codes == "0" { "" } else { seq };
+                if pos <= r.start {
+                    out += seq;
+                }
+                rest = tail;
+                continue;
+            }
+            if pos == r.start {
+                if !style.is_empty() {
+                    out += "\x1b[0m";
+                }
+                out += paint;
+            }
+            let Some(c) = rest.chars().next() else { return };
+            out.push(c);
+            pos += c.len_utf8();
+            rest = &rest[c.len_utf8()..];
+        }
+        out += "\x1b[0m";
+        out += style;
     }
-    [" ├─ ", " ╰─ ", " │  ", " › ", " │ "]
-        .into_iter()
-        .find(|prefix| plain.starts_with(prefix))
-        .map_or(0, UnicodeWidthStr::width)
+    out += rest;
+    *line = out;
 }
 
 fn mark(line: &mut String, left: usize, right: usize) {
     let s = clean(line);
     let r = range(&s, left.max(gutter(line, &s)), right);
-    if !r.is_empty() {
-        *line = format!(
-            "{}\x1b[7m{}\x1b[0m{}",
-            &s[..r.start],
-            &s[r.clone()],
-            &s[r.end..]
-        );
-    }
+    overlay(line, std::iter::once((r, "\x1b[7m")));
 }
 pub(super) fn mark_matches(line: &mut String, mut spans: Vec<(usize, usize, bool)>) {
     if spans.is_empty() {
@@ -84,20 +142,13 @@ pub(super) fn mark_matches(line: &mut String, mut spans: Vec<(usize, usize, bool
     }
     spans.sort_unstable();
     let text = clean(line);
-    let mut end = 0;
-    line.clear();
-    for (start, stop, current) in spans {
-        let r = range(&text, start, stop);
-        if r.is_empty() || r.start < end {
-            continue;
-        }
-        line.push_str(&text[end..r.start]);
-        line.push_str(if current { "\x1b[1;7m" } else { "\x1b[4;7m" });
-        line.push_str(&text[r.clone()]);
-        line.push_str("\x1b[0m");
-        end = r.end;
-    }
-    line.push_str(&text[end..]);
+    overlay(
+        line,
+        spans.into_iter().map(|(start, stop, current)| {
+            let paint = if current { "\x1b[1;7m" } else { "\x1b[4;7m" };
+            (range(&text, start, stop), paint)
+        }),
+    );
 }
 impl Selection {
     pub fn dragging(&self) -> bool {
@@ -248,11 +299,80 @@ mod tests {
             selected(&rows, &[None; 5], (0, 1), (4, 99)),
             "第一行\n    code()\n│ left │ right │\n✓ Done"
         );
+        for (i, guide) in [(0, " ├─ "), (1, " │    "), (2, " │  "), (4, " ╰─ ")] {
+            assert!(
+                display[i].starts_with(&ui.paint(Rule, guide)),
+                "{:?}",
+                display[i]
+            );
+        }
         assert!(display[0].contains("\x1b[7m第一行"));
         assert!(display[1].contains("\x1b[7m    code()"));
         assert_eq!(display[3], rows[3]);
         assert!(display[4].contains("\x1b[7m✓ Done"));
         assert!(selected(&rows, &[None; 5], (4, 0), (4, 2)).is_empty());
+    }
+    #[test]
+    fn selecting_chinese_reply_keeps_the_guide_dim_even_in_a_partial_selection() {
+        use crate::style::{Theme, Tone::Rule, Ui};
+        for theme in [Theme::Light, Theme::Dark] {
+            let mut ui = Ui::new(theme);
+            ui.live = true;
+            let guide = ui.paint(Rule, " ├─ ");
+            let original = crate::markdown::render(ui, "已完成。底部命令", 80);
+            let mut line = original.clone();
+            mark(&mut line, 0, 2);
+            assert_eq!(line, original);
+            mark(&mut line, 0, 9);
+            assert!(line.starts_with(&guide), "{line:?}");
+            assert!(line.contains("\x1b[7m已完成\x1b[0m"));
+            assert_eq!(selected(&[original], &[None], (0, 0), (0, 9)), "已完成");
+        }
+    }
+    #[test]
+    fn selecting_code_keeps_styles_on_both_sides_and_inside_a_split_token() {
+        let original = "\x1b[36mnovi stats \x1b[31m--tools\x1b[0m \x1b[2m# 当前项目\x1b[0m";
+        let mut line = original.to_owned();
+        mark(&mut line, 0, 3);
+        assert!(line.contains("\x1b[7mnovi\x1b[0m"), "{line:?}");
+        assert!(line.ends_with(&original.replace("novi", "")), "{line:?}");
+
+        let mut line = original.to_owned();
+        mark(&mut line, 5, 12);
+        assert!(line.starts_with("\x1b[36mnovi "), "{line:?}");
+        assert!(
+            line.contains("\x1b[7mstats --\x1b[0m\x1b[31mtools"),
+            "{line:?}"
+        );
+        assert_eq!(clean(&line), clean(original));
+    }
+    #[test]
+    fn matches_keep_link_targets_and_colors_between_wide_characters() {
+        let link = "\x1b]8;;https://example.org\x1b\\";
+        let close = "\x1b]8;;\x1b\\";
+        let mut line = format!("{link}\x1b[36m甲乙丙丁\x1b[0m{close}");
+        mark_matches(&mut line, vec![(4, 5, false), (0, 1, true)]);
+        assert!(line.starts_with(link) && line.ends_with(close));
+        assert!(line.contains("\x1b[1;7m甲\x1b[0m\x1b[36m乙"));
+        assert!(line.contains("\x1b[4;7m丙\x1b[0m\x1b[36m丁"));
+        assert_eq!(clean(&line), "甲乙丙丁");
+    }
+    #[test]
+    fn numbered_output_skips_only_the_rendered_number_and_prompt() {
+        use crate::style::{Tone::*, Ui};
+        let mut ui = Ui::new(Default::default());
+        ui.live = true;
+        let prefix = ui.paint(Rule, " │    ") + &ui.paint(Dim, "123 | ");
+        let mut rows = [
+            prefix.clone() + "  1 | text",
+            ui.paint(Rule, " │  ") + &ui.paint(Shell, "$ ") + "echo hi",
+        ];
+        assert_eq!(
+            selected(&rows, &[None; 2], (0, 0), (1, 99)),
+            "  1 | text\necho hi"
+        );
+        mark(&mut rows[0], 0, 99);
+        assert!(rows[0].starts_with(&(prefix + "\x1b[7m  1 | text")));
     }
     #[test]
     fn copying_indented_code_preserves_blank_lines_and_literal_guides() {

@@ -89,7 +89,7 @@ impl Login {
             }
             None => name.to_string(),
         };
-        crate::tui::run(ui, "Account", dispatch(&arg, login, &self)).await
+        crate::tui::run_account(ui, dispatch(&arg, login, &self)).await
     }
 }
 

@@ -24,6 +24,13 @@ pub(super) fn split_exit(output: &str) -> (&str, &str) {
     (output, "")
 }
 
+pub(super) fn shared_shell(text: &str) -> (&str, &str) {
+    let text = text
+        .strip_prefix("I ran this command myself:\n")
+        .unwrap_or(text);
+    text.split_once('\n').unwrap_or((text, ""))
+}
+
 pub(super) fn clock(time: &str) -> String {
     if time.is_empty() {
         String::new()
@@ -132,7 +139,12 @@ pub(super) struct Group {
     pub at: usize,
     pub running: bool,
     pub expanded: bool,
+    // Only live calls opt in. Manual toggles take ownership of the window.
+    pub auto_preview: bool,
+    pub window: Option<super::screen::ToolWindow>,
     pub end_row: usize,
+    // Local shell results own a prompt and output, independent of model calls.
+    pub shell: Option<(String, String)>,
     calls: Vec<Call>,
 }
 impl Group {
@@ -144,6 +156,9 @@ impl Group {
     }
 
     pub fn push(&mut self, display: ToolDisplay, output: &str, file: Option<std::path::PathBuf>) {
+        if let Some(window) = &mut self.window {
+            window.new_output();
+        }
         if self.running {
             self.calls.pop();
             self.running = false;
@@ -154,8 +169,29 @@ impl Group {
             file,
         });
     }
-    pub fn render(&self, ui: Ui, width: usize) -> String {
-        let expanded = self.expanded;
+    pub fn render(&mut self, ui: Ui, width: usize) -> String {
+        let expanded = self.expanded || self.window.is_some();
+        if let Some((header, body)) = &mut self.shell {
+            crate::style::recolor(header, ui.light());
+            let mut result = header.clone();
+            if expanded {
+                let indent = ui.paint(Rule, " │    ");
+                let mut details = String::new();
+                let mut diff = Diff::default();
+                for line in body.lines() {
+                    details.push('\n');
+                    details += &indent;
+                    details += &ui.paint(diff.tone(line), line);
+                }
+                if let Some(window) = &mut self.window {
+                    window.layout(ui, width, &details);
+                } else {
+                    result += &details;
+                }
+            }
+            return result;
+        }
+        let first_running = self.running && self.calls.len() == 1;
         let mut counts = [0; 10];
         let (mut added, mut removed) = (0usize, 0usize);
         let mut complete = true;
@@ -174,13 +210,15 @@ impl Group {
             },
         ) in self.calls.iter().enumerate()
         {
+            let latest = idx + 1 == self.calls.len();
+            let show = expanded && (!self.auto_preview || latest);
             let full = file
                 .as_ref()
-                .filter(|_| expanded)
+                .filter(|_| show)
                 .and_then(|path| crate::bash::capture(path.parent()?, path.file_name()?.to_str()?))
                 .map(|text| clean(&text));
             let output = full.as_ref().unwrap_or(output);
-            let running = self.running && idx + 1 == self.calls.len();
+            let running = self.running && latest;
             let interrupted =
                 output.starts_with("[interrupted;") || output.starts_with("[stopped;");
             let ok = output
@@ -190,20 +228,21 @@ impl Group {
             let (body, time) = split_exit(output);
             let lines = body.lines();
             let changed = ok && matches!(display.name, "edit" | "write");
-            if running || ok || display.name == "bash" {
+            // Once the group has history, only committed calls belong in the summary.
+            if first_running || (!running && (ok || display.name == "bash")) {
                 let (kind, n) = classify(display);
                 counts[kind] += n;
             }
             stopped += usize::from(interrupted);
             has_error |= !running && !ok && !interrupted;
-            if !expanded && !changed {
-                // Keep the most recent failure visible even if later calls succeeded.
-                if !running && !ok && (!interrupted || !has_error) {
+            if !show && !changed {
+                // Keep the most recent failure visible only in the folded group.
+                if !expanded && !running && !ok && (!interrupted || !has_error) {
                     problem = Some(&self.calls[idx]);
                 }
                 continue;
             }
-            if expanded {
+            if show {
                 if !display.description.is_empty() {
                     details += &lead;
                     details += &ui.paint(Dim, &display.description);
@@ -211,11 +250,11 @@ impl Group {
                 details += &lead;
                 details += &display.prompt(ui);
                 let mut command = display.command.split('\n');
-                details += command.next().unwrap_or_default();
+                details += &ui.paint(Dim, command.next().unwrap_or_default());
                 details += &ui.paint(Dim, &clock(time));
                 for line in command {
                     details += &indent;
-                    details += line;
+                    details += &ui.paint(Dim, line);
                 }
             }
             if ok && matches!(display.name, "read" | "search" | "ast_search") {
@@ -240,7 +279,7 @@ impl Group {
                             _ => {}
                         }
                     }
-                    if expanded {
+                    if show {
                         details += &indent;
                         details += &ui.paint(tone, line);
                     }
@@ -253,10 +292,11 @@ impl Group {
             details += &call.display.prompt(ui);
             let (body, time) = split_exit(&call.output);
             let clock = clock(time);
-            details += &command_preview(
+            let command = command_preview(
                 &call.display.command,
                 room.saturating_sub(clock.chars().count()),
             );
+            details += &ui.paint(Dim, &command);
             details += &ui.paint(Dim, &clock);
             let mut lines = body.lines();
             let timeout = if lines
@@ -324,7 +364,7 @@ impl Group {
             if n == 0 {
                 continue;
             }
-            let verb = if self.running { present } else { past };
+            let verb = if first_running { present } else { past };
             let lead = if first {
                 first = false;
                 let mut lead = format!("{verb} ");
@@ -334,13 +374,7 @@ impl Group {
                 format!(", {verb} ")
             };
             let noun = if n == 1 { noun } else { plural };
-            if self.running {
-                summary += &format!("{lead}{n} {noun}");
-            } else {
-                summary += &ui.paint(Dim, &lead);
-                summary += &ui.paint(DimBold, &n.to_string());
-                summary += &ui.paint(Dim, &format!(" {noun}"));
-            }
+            summary += &ui.paint(Dim, &format!("{lead}{n} {noun}"));
         }
         if first {
             summary += &ui.paint(Dim, "Tool calls");
@@ -354,8 +388,8 @@ impl Group {
         if stopped > 0 {
             summary += &ui.paint(Dim, &format!(" · {stopped} stopped"));
         }
-        if self.running {
-            summary.push('…');
+        if first_running {
+            summary += &ui.paint(Dim, "…");
         }
         if !expanded
             && problem.is_none()
@@ -363,7 +397,12 @@ impl Group {
         {
             summary += &ui.paint(Dim, &clock(split_exit(&call.output).1));
         }
-        summary + &details
+        if let Some(window) = &mut self.window {
+            window.layout(ui, width, &details);
+            summary
+        } else {
+            summary + &details
+        }
     }
 }
 // Presentation only: never infer permission or the actual targets from this classification.
@@ -552,6 +591,15 @@ mod tests {
                 && !preview.contains("0.1s")
         );
         assert!(!preview.contains("Wrote"));
+        let mut ui = plain();
+        ui.live = true;
+        for expanded in [false, true] {
+            g.expanded = expanded;
+            let colored = g.render(ui, 80);
+            assert!(colored.contains(&ui.paint(Dim, "write demo")));
+            assert!(colored.contains(&ui.paint(Dim, "permission denied")));
+        }
+        g.expanded = false;
         g.push(bash("read name"), "[exit 0, 0s]", None);
         assert!(g.render(plain(), 80).contains("Ran 1 command"));
     }
@@ -570,7 +618,34 @@ mod tests {
         assert_eq!(clean(&line), " ├─ Ran 3 commands");
         recolor(&mut line, true);
         assert_eq!(line, group.render(light, 80));
-        assert!(line.contains(&light.paint(DimBold, "3")));
+        assert!(line.contains(&light.paint(Dim, "Ran 3 commands")));
+    }
+    #[test]
+    fn running_call_does_not_restyle_or_recount_completed_work() {
+        let mut ui = plain();
+        ui.live = true;
+        let mut g = Group::default();
+        for (name, count) in [("read", 7), ("search", 6), ("bash", 1)] {
+            g.push(
+                ToolDisplay {
+                    name,
+                    count,
+                    ..bash("task")
+                },
+                "[exit 0, 0s]",
+                None,
+            );
+        }
+        let summary = g.render(ui, 80);
+        assert_eq!(
+            clean(&summary),
+            " ├─ Read 7 files, searched for 6 patterns, ran 1 command"
+        );
+        g.push(bash("next"), "", None);
+        g.running = true;
+        assert_eq!(g.render(ui, 80), summary);
+        g.push(bash("next"), "[exit 0, 0s]", None);
+        assert_eq!(g.render(ui, 80), summary.replace("1 command", "2 commands"));
     }
     #[test]
     fn running_is_replaced_by_stopped_in_the_same_group() {

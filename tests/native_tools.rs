@@ -29,6 +29,77 @@ async fn batch(dir: &Path, calls: Vec<Value>) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn bash_composes_project_tools_without_granting_edit_access() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    fs::create_dir(dir.join("src")).unwrap();
+    let source = "fn first() {\n    x.unwrap();\n}\n";
+    fs::write(dir.join("src/a file.rs"), source).unwrap();
+    fs::write(dir.join(".env"), "hidden").unwrap();
+    let script = r#"set -eo pipefail
+cd src
+nglob '*.rs' src | while IFS= read -r f; do nsymbols -- "$f"; done
+nsearch --mode files --literal 'x.unwrap' src | while IFS= read -r f; do nread --offset 2 --limit 1 -- "$f"; done
+nast_search rust '$X.unwrap()' src | grep 'unwrap' && echo success"#;
+    let results = batch(
+        dir,
+        vec![
+            call("a", script),
+            tool(
+                "b",
+                "edit",
+                json!({"path":"src/a file.rs","old":"first","new":"lost"}),
+            ),
+            call("c", "nread .env"),
+            call(
+                "d",
+                "nglob '*.missing' | while read -r f; do echo bogus; done",
+            ),
+            call(
+                "e",
+                "nglob '*.rs' --limit 1 | while read -r f; do echo path:$f; done",
+            ),
+        ],
+    )
+    .await;
+    assert!(results[0].contains("fn first  1-3"), "{results:?}");
+    assert_eq!(results[0].matches("2 |     x.unwrap()").count(), 2);
+    assert!(results[0].contains("success\n[exit 0"));
+    assert!(results[1].contains("not read yet"));
+    assert_eq!(
+        fs::read_to_string(dir.join("src/a file.rs")).unwrap(),
+        source
+    );
+    assert!(results[2].contains("exit 1") && !results[2].contains("hidden"));
+    assert!(!results[3].contains("bogus"));
+    assert_eq!(results[4].matches("path:").count(), 1);
+
+    let usage = fs::read_to_string(transcript_path(dir).with_file_name("usage.jsonl")).unwrap();
+    let calls: Vec<Value> = usage
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["tool"].is_string())
+        .collect();
+    assert_eq!(calls.len(), 5);
+    let commands = calls[0]["commands"].as_array().unwrap();
+    for name in ["nglob", "nsymbols", "nsearch", "nread", "nast_search"] {
+        assert!(commands.contains(&json!(name)), "{commands:?}");
+    }
+    assert!(!commands.contains(&json!("_novi_tool")));
+}
+
+#[test]
+fn local_tool_command_does_not_expose_stateful_requests() {
+    for name in ["edit", "write", "view_image", "bash"] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_novi"))
+            .args(["tool", name, "--help"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{name}");
+    }
+}
+
+#[tokio::test]
 async fn searches_share_filters_and_ast_ignores_comments() {
     let home = tempdir().unwrap();
     let dir = home.path();

@@ -8,7 +8,7 @@ use grep_searcher::{Searcher, sinks::UTF8};
 use serde::Deserialize;
 use std::path::Path;
 
-#[derive(Default, Deserialize, PartialEq)]
+#[derive(Clone, Default, Deserialize, PartialEq, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Mode {
     #[default]
@@ -51,7 +51,7 @@ pub(super) fn run(
     limit: Option<usize>,
     query: Query,
     stopped: impl Fn() -> bool,
-) -> Result<String> {
+) -> Result<super::Output> {
     let base = files::target(root, path.as_deref().unwrap_or("."))?;
     ensure!(base.try_exists()?, "search path not found");
     let limit = limit.unwrap_or(100);
@@ -87,6 +87,7 @@ pub(super) fn run(
                         .is_some_and(crate::project::safe_name))
         })
         .build();
+    let mut notes = String::new();
     let mut out = String::new();
     let mut searcher = Searcher::new();
     let mut skipped = 0;
@@ -189,17 +190,21 @@ pub(super) fn run(
             }
         }
         if count >= limit || out.len() >= MAX_OUTPUT {
-            out.push_str("[result limit reached]\n");
+            notes.push_str("[result limit reached]\n");
             break;
         }
     }
     if count == 0 {
-        out.push_str("No matches\n");
+        notes.push_str("No matches\n");
     }
     if skipped > 0 {
-        out.push_str(&format!(
+        notes.push_str(&format!(
             "[skipped {skipped} unreadable, binary or oversized entries]\n"
         ));
     }
-    Ok(out)
+    Ok(super::Output {
+        text: out,
+        notes,
+        ..Default::default()
+    })
 }

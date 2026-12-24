@@ -229,6 +229,6 @@ pub(super) fn prepare(
             before,
             staged,
         }),
-        image: None,
+        ..Output::default()
     })
 }

@@ -90,7 +90,6 @@ pub struct Agent {
     warned: bool,
     title_candidate: bool,
     pending_title: Option<(String, String)>,
-    started_hooks: bool,
     turn_started: Option<Instant>,
     pub ui: Ui,
     context_estimate: Option<u64>,
@@ -154,7 +153,6 @@ impl Agent {
             warned: false,
             title_candidate: session.info.title.is_empty(),
             pending_title: None,
-            started_hooks: false,
             turn_started: None,
             ui,
             context_estimate: None,
@@ -335,14 +333,9 @@ impl Agent {
         self.session.info.status = Some("running".into());
         crate::tui::session_status(&self.session.info, &self.model.config);
         crate::tui::refresh_footer();
-        if !self.started_hooks {
-            self.started_hooks = true;
-            let payload = json!({
-                "event": "on_session_start", "session": self.session.info.id,
-                "cwd": std::env::current_dir()?
-            });
-            crate::extensions::notify(&self.model.config.hooks.on_session_start, payload).await;
-        }
+        self.session
+            .notify_start(Some(&self.model.config.hooks))
+            .await?;
         let result = crate::tui::during(
             self.yes,
             self.model.config.key.clone(),
