@@ -1,20 +1,14 @@
 class Novi < Formula
   desc "Terminal coding assistant written in Rust"
   homepage "https://github.com/Mephsito23/novi"
-  url "https://github.com/Mephsito23/novi.git", revision: "0d3794d086b4194e789410ecb3d7c80f37390612"
+  url "https://github.com/Mephsito23/novi/releases/download/v0.1.0/novi-v0.1.0-macos-universal.tar.gz"
   version "0.1.0"
+  sha256 "73bd1109b63d24bd552ac6251d16c5270e529bb62c1b0fc2b83243c3cb181b40"
 
-  depends_on "rust" => :build
   depends_on :macos
 
-  deny_network_access!
-
-  def fetch
-    system "cargo", "fetch", *std_cargo_fetch_args
-  end
-
   def install
-    system "cargo", "install", *std_cargo_args
+    bin.install "novi"
     pkgshare.install "LICENSE-FreeHand", "LICENSE-pi-mono"
   end
 
