@@ -10,6 +10,7 @@ mod meter;
 mod picker;
 pub use picker::secret;
 pub use picker::{ask, fixed_pick, model_picker, pick};
+mod remote;
 mod replay;
 mod screen;
 pub use replay::replay;
@@ -57,6 +58,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/copy", "Copy last reply · N or code [N]"),
     ("/thinking", "Reasoning summaries · titles, full or off"),
     ("/mcp", "List MCP servers · /mcp SERVER [TOOL]"),
+    (
+        "/remote",
+        "SSH workspace · ssh HOST, cd, status, exec, reconnect, disconnect",
+    ),
     ("/login", "Sign in · ChatGPT, Copilot, API keys or gateway"),
     ("/logout", "Sign out or remove a saved API key"),
     ("/model", "Choose a model · Alt+P"),
@@ -793,7 +798,7 @@ pub async fn confirm(question: String) -> Result<bool> {
     Ok(rx.await?)
 }
 
-pub async fn work(local: bool, f: impl Future<Output = Result<()>>) -> Result<()> {
+pub async fn work<T>(local: bool, f: impl Future<Output = Result<T>>) -> Result<T> {
     if !active() {
         return f.await;
     }
@@ -907,6 +912,7 @@ struct Editor {
     scratch: Draft,
     replaced: Option<Draft>,
     files: input::Index,
+    ssh_hosts: std::cell::OnceCell<Vec<String>>,
     undo: Vec<Draft>,
     redo: Vec<Draft>,
     chord: bool,
@@ -941,6 +947,7 @@ impl Editor {
         self.help = false;
     }
     fn take(&mut self) -> Draft {
+        self.ssh_hosts.take();
         let draft = std::mem::take(&mut self.draft);
         if !draft.text.trim().is_empty()
             && !draft.text.trim_start().starts_with("!!")
@@ -984,9 +991,14 @@ impl Editor {
     }
     fn complete(&mut self, value: &str) {
         let start = self.token().0;
+        let remote = self.remote_argument().is_some();
         let d = &mut self.draft;
         let mut end = d.pos;
-        if d.text[start..].starts_with('/') {
+        if remote {
+            end += d.text[end..]
+                .find(char::is_whitespace)
+                .unwrap_or(d.text.len() - end);
+        } else if d.text[start..].starts_with('/') {
             end += d.text[end..]
                 .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
                 .unwrap_or(d.text.len() - end);
@@ -1214,6 +1226,8 @@ impl View {
                 .collect()
         } else if self.editor.hidden {
             Vec::new()
+        } else if let Some(choices) = self.editor.remote_choices() {
+            choices
         } else if let Some(q) = self.editor.token().1.strip_prefix('@') {
             let q = q.replace("\\ ", " ");
             self.editor.files.matches(&q)
@@ -2300,7 +2314,8 @@ impl View {
             .selected
             .saturating_sub(count / 2)
             .min(choices.len() - count);
-        let slash = self.sessions.is_none() && e.token().1.starts_with('/');
+        let remote_args = self.sessions.is_none() && e.remote_argument().is_some();
+        let slash = self.sessions.is_none() && (remote_args || e.token().1.starts_with('/'));
         let label_width = choices
             .iter()
             .map(|(name, _)| name.width())
@@ -2386,6 +2401,12 @@ impl View {
             } else {
                 "! shell · the model sees the output · !! keeps it private"
             })
+        } else if remote_args && count > 0 {
+            Some("↑↓ choose · Tab or Enter fill · Esc dismiss")
+        } else if !e.hidden
+            && let Some(hint) = e.remote_hint()
+        {
+            Some(hint)
         } else if e.vim && count == 0 {
             Some(if e.anchor.is_some() {
                 "VISUAL"
@@ -2399,6 +2420,14 @@ impl View {
         } else {
             None
         };
+        if height > lines.len() + 1
+            && let Some(remote) = self.info.as_ref().and_then(|i| i.ssh())
+        {
+            lines.push(ui.paint(
+                Accent,
+                &fit(&format!("   {}", single(&remote.label())), width),
+            ));
+        }
         if count == 0 && height > lines.len() + 1 && !self.custom_status.is_empty() {
             let clipped = screen::wrap(&self.custom_status, width - 4)
                 .into_iter()

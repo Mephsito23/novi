@@ -4,6 +4,7 @@ use crate::{
     agent::Agent,
     config::{Config, Overrides},
     read_input,
+    remote::{Target, Workspace},
     session::{self, Session},
     style::{Theme, Ui, clean},
     tui,
@@ -42,6 +43,12 @@ struct Cli {
     /// Load this repository's instructions and command templates
     #[arg(long)]
     trust_project: bool,
+    /// Run tools over SSH (OpenSSH alias or '[user@]host [-p PORT] [-i KEY] [-J JUMP]')
+    #[arg(long, value_name = "HOST")]
+    remote: Option<String>,
+    /// Initial directory on the SSH host (default: remote home or saved directory)
+    #[arg(long, requires = "remote", value_name = "PATH")]
+    remote_dir: Option<String>,
     /// Override the configured model for this process
     #[arg(long)]
     model: Option<String>,
@@ -64,6 +71,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(hide = true)]
+    SshWorker {
+        #[arg(long, required = true)]
+        allow_tools: bool,
+    },
     /// Configure or select a connection in a terminal
     Login(crate::account::Login),
     /// Disconnect a saved account in a terminal
@@ -495,7 +507,8 @@ impl Console {
     }
 
     fn new_session(&mut self) -> Result<()> {
-        let pending = Session::reserve(self.interactive)?;
+        let mut pending = Session::reserve(self.interactive)?;
+        pending.info.remote = self.workspace().filter(|w| w.active).cloned();
         let connection = tui::active()
             .then(|| self.overrides.label(self.initial_model.as_deref()))
             .transpose()?;
@@ -570,12 +583,106 @@ impl Console {
         Ok(())
     }
 
+    fn workspace(&self) -> Option<&Workspace> {
+        self.active
+            .as_ref()
+            .map(|a| &a.session)
+            .or(self.pending.as_ref())?
+            .info
+            .remote
+            .as_ref()
+    }
+
+    fn workspace_status(&self) {
+        match self.workspace() {
+            Some(w) if w.active => {
+                let mode = if w.portable {
+                    " · portable (Python)"
+                } else {
+                    ""
+                };
+                self.ui
+                    .notice(&format!("{} · tools run remotely{mode}", w.label()));
+            }
+            Some(w) => self
+                .ui
+                .notice(&format!("Local tools · disconnected from {}", w.label())),
+            None => self
+                .ui
+                .notice("Local tools · /remote ssh [user@]host [-p PORT] [-i KEY] [-J JUMP]"),
+        }
+    }
+
+    fn set_workspace(&mut self, workspace: Workspace) -> Result<()> {
+        if !self.interactive && self.active.is_none() && self.pending.is_none() {
+            let mut session = Session::reserve(false)?;
+            session.info.remote = Some(workspace);
+            self.pending = Some(session);
+            self.workspace_status();
+            return Ok(());
+        }
+        let session = self.current()?;
+        let previous = session.info.remote.replace(workspace);
+        if let Err(error) = session.save_info() {
+            session.info.remote = previous;
+            return Err(error);
+        }
+        if let Some(agent) = &mut self.active {
+            agent.workspace_changed();
+        }
+        self.workspace_status();
+        Ok(())
+    }
+
+    async fn remote(&mut self, arg: &str) -> Result<()> {
+        let (action, args) = arg.split_once(char::is_whitespace).unwrap_or((arg, ""));
+        let args = args.trim();
+        let saved = self.workspace();
+        let connected = || {
+            saved
+                .filter(|w| w.active)
+                .context("SSH disconnected; use /remote ssh HOST")
+        };
+        if arg == "status" || (arg.is_empty() && saved.is_none()) {
+            self.workspace_status();
+            return Ok(());
+        }
+        let workspace = match action {
+            "ssh" => Target::parse_ssh(args)?.connect("~").await?,
+            "cd" if !args.is_empty() => {
+                let words = shlex::split(args).context("invalid path quoting")?;
+                ensure!(
+                    words.len() == 1 && !words[0].is_empty(),
+                    "usage: /remote cd PATH (quote spaces)"
+                );
+                connected()?.cd(&words[0]).await?
+            }
+            "" | "reconnect" | "reload" if args.is_empty() => {
+                let w = saved.context("no saved SSH workspace; use /remote ssh HOST")?;
+                w.target.clone().connect(&w.cwd).await?
+            }
+            "disconnect" if args.is_empty() => Workspace {
+                active: false,
+                ..connected()?.clone()
+            },
+            "exec" if !args.is_empty() => {
+                connected()?;
+                return self.shell(&format!("!!{args}")).await;
+            }
+            _ => bail!(
+                "usage: /remote ssh HOST [-p PORT] [-i KEY] [-J JUMP] | cd PATH | exec COMMAND | status | reconnect | disconnect"
+            ),
+        };
+        self.set_workspace(workspace)
+    }
+
     async fn local(&mut self, line: &str) -> Result<()> {
         let (cmd, arg) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         let arg = arg.trim();
         match cmd {
             "/help" => tui::help(self.ui),
             "/mcp" => interactive::mcp(arg).await?,
+            "/remote" => tui::work(true, self.remote(arg)).await?,
             "/login" | "/logout" => {
                 self.change_account(arg, cmd == "/login").await?;
             }
@@ -614,6 +721,9 @@ impl Console {
                 self.ui.notice(&format!("{count} skills"));
             }
             "/status" | "/usage" => {
+                if cmd == "/status" && self.workspace().is_some() {
+                    self.workspace_status();
+                }
                 if let Some(s) = &self.pending {
                     tui::line!("  Session ID    {}", s.info.id);
                 }
@@ -718,7 +828,11 @@ impl Console {
                     if current.is_some_and(|s| s.info.id == id) {
                         self.ui.notice("Already in this session");
                     } else {
+                        let was_remote = self.workspace().is_some_and(|w| w.active);
                         self.resume(Session::open(&id)?, false).await?;
+                        if was_remote || self.workspace().is_some() {
+                            self.workspace_status();
+                        }
                     }
                 }
             }
@@ -831,9 +945,10 @@ impl Console {
         let private = task.starts_with("!!");
         let cmd = task[if private { 2 } else { 1 }..].trim();
         ensure!(!cmd.is_empty(), "expected a shell command");
+        let remote = self.workspace().filter(|w| w.active);
         if !self.yes {
             ensure!(
-                crate::bash::confirm(cmd, 120, !private).await?,
+                crate::bash::confirm(cmd, 120, !private, remote).await?,
                 "Bash denied; command not run"
             );
         }
@@ -841,7 +956,7 @@ impl Console {
             let output = self
                 .ui
                 .activity("Running Bash")
-                .wait(crate::bash::execute(cmd, None, 120, None))
+                .wait(crate::bash::execute(cmd, None, 120, None, remote))
                 .await?;
             tui::shell_output(output);
             return Ok(());
@@ -855,9 +970,13 @@ impl Console {
     fn agent(&mut self) -> Result<&mut Agent> {
         if self.active.is_none() {
             let config = self.current_config()?;
-            let session = match self.pending.take() {
-                Some(s) => s,
-                None => Session::reserve(self.interactive)?,
+            // Keep the SSH selection if agent initialization fails at the prompt.
+            let session = if self.interactive && self.workspace().is_some_and(|w| w.active) {
+                self.current()?.reopen()?
+            } else if let Some(session) = self.pending.take() {
+                session
+            } else {
+                Session::reserve(self.interactive)?
             };
             self.switch(session, config)?;
         }
@@ -924,7 +1043,8 @@ pub async fn run() -> Result<()> {
         tokio::select! {
             biased;
             _ = tokio::signal::ctrl_c() => Err(io::Error::new(io::ErrorKind::Interrupted,"interrupted").into()),
-            result = execute(args) => result,
+            // Don't carry the entire conversation future through the JSON event wrapper.
+            result = Box::pin(execute(args)) => result,
         }
     };
     if json {
@@ -944,6 +1064,7 @@ async fn execute(args: Cli) -> Result<()> {
                 && !args.fork
                 && !args.cont
                 && args.resume.is_none()
+                && args.remote.is_none()
                 && (!args.trust_project || matches!(command, Command::Skills))
                 && args.model.is_none()
                 && !args.overrides.connection()
@@ -951,6 +1072,13 @@ async fn execute(args: Cli) -> Result<()> {
             "task options cannot be used with subcommands"
         );
         match command {
+            Command::SshWorker { allow_tools } => {
+                ensure!(
+                    allow_tools && !io::stdin().is_terminal(),
+                    "expected an SSH tool channel"
+                );
+                return crate::remote::worker().await;
+            }
             Command::Login(options) => return options.run(true, terminal).await,
             Command::Logout {
                 service,
@@ -1080,6 +1208,10 @@ async fn execute(args: Cli) -> Result<()> {
         !args.fork || args.cont || args.resume.is_some(),
         "--fork requires --resume or -c"
     );
+    ensure!(
+        terminal || args.remote.is_none() || args.yes,
+        "--remote requires --yes without a terminal"
+    );
     let max_turns = max_turns()?;
     let (theme, label) = args
         .overrides
@@ -1181,6 +1313,23 @@ async fn conversation(
     }
     if console.interactive && console.active.is_none() && console.pending.is_none() {
         console.pending = Some(Session::reserve(true)?);
+    }
+    if let Some(host) = args.remote {
+        let target = Target::parse_ssh(&host)?;
+        let saved = console.workspace().filter(|w| w.target == target);
+        let cwd = args
+            .remote_dir
+            .as_deref()
+            .or_else(|| saved.map(|w| w.cwd.as_str()))
+            .unwrap_or("~");
+        let workspace = tui::work(true, target.connect(cwd)).await?;
+        console.set_workspace(workspace)?;
+    } else if console.workspace().is_some_and(|w| w.active) {
+        ensure!(
+            terminal,
+            "resuming an SSH workspace without a terminal requires --remote HOST --yes"
+        );
+        console.workspace_status();
     }
     if !tui::active() && (!args.task.is_empty() || !terminal) {
         let task = if args.print && args.task == ["-"] {

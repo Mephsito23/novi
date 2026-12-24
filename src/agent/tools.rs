@@ -291,17 +291,25 @@ enum Request {
     ViewImage { path: String },
 }
 
-#[derive(Default)]
-struct Output {
+#[derive(Default, serde::Serialize, Deserialize)]
+pub(crate) struct Output {
     text: String,
     // Keep search diagnostics out of stdout when piping paths to another program.
     notes: String,
     image: Option<String>,
     versions: Versions,
+    #[serde(skip)]
     change: Option<files::Change>,
 }
 
 impl Request {
+    fn write_path(&self) -> Option<&str> {
+        match self {
+            Self::Edit { path, .. } | Self::Write { path, .. } => Some(path),
+            _ => None,
+        }
+    }
+
     fn prepare(
         self,
         image_limit: usize,
@@ -439,7 +447,7 @@ async fn native(
     request: Request,
     image_limit: usize,
     skills: std::sync::Arc<[PathBuf]>,
-    versions: &mut Versions,
+    versions: &Versions,
 ) -> Result<Output> {
     // Dropping the receiver stops long walks. Only this task can commit a staged change.
     let (send, recv) = tokio::sync::oneshot::channel();
@@ -455,8 +463,20 @@ async fn native(
         change.commit(versions)?;
     }
     output.text.push_str(&output.notes);
-    versions.extend(output.versions.drain());
     Ok(output)
+}
+
+pub(crate) async fn worker(
+    raw: &str,
+    image_limit: usize,
+    version: Option<[u8; 32]>,
+) -> Result<Output> {
+    let request: Request = serde_json::from_str(raw)?;
+    let mut versions = Versions::new();
+    if let (Some(path), Some(hash)) = (request.write_path(), version) {
+        versions.insert(env::current_dir()?.canonicalize()?.join(path), hash);
+    }
+    native(request, image_limit, Default::default(), &versions).await
 }
 
 impl Agent {
@@ -520,7 +540,8 @@ impl Agent {
         let raw = call["arguments"].as_str().unwrap_or_default();
         // Decode directly into the enum so duplicate fields are rejected. Only registered
         // names can reach this point and positional arrays are never valid tool arguments.
-        let request = match serde_json::from_str::<Request>(&format!(r#"{{"{name}":{raw}}}"#)) {
+        let encoded = format!(r#"{{"{name}":{raw}}}"#);
+        let request = match serde_json::from_str::<Request>(&encoded) {
             Ok(request) if raw.trim_start().starts_with('{') => request,
             _ => return Ok(format!("{name}: invalid arguments; nothing was run")),
         };
@@ -547,7 +568,11 @@ impl Agent {
         };
         let model = &self.model;
         let cfg = &model.config;
-        let cwd = env::current_dir()?;
+        let remote = self.session.info.ssh().cloned();
+        let cwd = match &remote {
+            Some(workspace) => workspace.label(),
+            None => env::current_dir()?.display().to_string(),
+        };
         let label = if name == "bash" { "Bash" } else { name };
         if !crate::tui::active() && !crate::cli::events::active() {
             if self.ui.live {
@@ -562,7 +587,7 @@ impl Agent {
                 "{label} requires terminal confirmation or --yes; nothing was run"
             );
             let allowed = if name == "bash" {
-                bash::confirm(&command, timeout, true).await?
+                bash::confirm(&command, timeout, true, remote.as_ref()).await?
             } else {
                 bash::confirm_message(format!("cwd: {cwd:?} · {timeout}s\n{command:?}\nRun native tool and send output to the model? [y/N]")).await?
             };
@@ -599,7 +624,13 @@ impl Agent {
         let started = Instant::now();
         let (output, exit_code) = if let Request::Bash { .. } = request {
             let dir = self.session.transcript.dir.clone();
-            let run = bash::run_command(&command, Some(&dir), timeout, cfg.key.as_deref());
+            let run = bash::run_command(
+                &command,
+                Some(&dir),
+                timeout,
+                cfg.key.as_deref(),
+                remote.as_ref(),
+            );
             self.ui
                 .activity(display.activity())
                 .wait(Cache::during(cache, model, &mut self.session, run))
@@ -611,10 +642,36 @@ impl Agent {
                     )
                 })
         } else {
-            let run = native(
-                request,
-                cfg.image_limit,
-                if name == "read" && !self.turn_skills.is_empty() {
+            let run = async {
+                if let Some(workspace) = remote {
+                    let version = request.write_path().and_then(|path| {
+                        self.versions
+                            .get(&PathBuf::from(&workspace.cwd).join(path))
+                            .copied()
+                    });
+                    let job = crate::remote::Job::Native {
+                        request: encoded,
+                        image_limit: cfg.image_limit,
+                        version,
+                    };
+                    let output: Output = workspace.run(job, timeout).await?;
+                    if let Some(url) = &output.image {
+                        ensure!(
+                            name == "view_image"
+                                && crate::attachments::image_info(url).is_some_and(
+                                    |(size, dimensions)| {
+                                        size <= cfg.image_limit
+                                            && dimensions.is_some_and(|(w, h)| {
+                                                u64::from(w) * u64::from(h) <= 40_000_000
+                                            })
+                                    }
+                                ),
+                            "invalid SSH image"
+                        );
+                    }
+                    return Ok(output);
+                }
+                let skills = if name == "read" && !self.turn_skills.is_empty() {
                     self.skill_paths
                         .iter()
                         .chain(&self.turn_skills)
@@ -622,9 +679,9 @@ impl Agent {
                         .collect()
                 } else {
                     self.skill_paths.clone()
-                },
-                &mut self.versions,
-            );
+                };
+                native(request, cfg.image_limit, skills, &self.versions).await
+            };
             let result = self
                 .ui
                 .activity(display.activity())
@@ -632,6 +689,7 @@ impl Agent {
                 .await;
             let (text, code) = match result {
                 Ok(result) => {
+                    self.versions.extend(result.versions);
                     if let Some(url) = result.image {
                         images.push(json!({"type":"message","role":"user","source":"view_image","content":[
                             {"type":"input_text","text":format!("[harness] view_image result for {}",call["call_id"])},

@@ -133,11 +133,15 @@ async fn dispatch(task: &str, yes: bool, key: Option<&str>, output_limit: usize)
             }
         }
         _ if task.starts_with('!') => {
+            let info = with(|v| v.info.clone())
+                .flatten()
+                .context("no active session")?;
+            let remote = info.ssh();
             let private = task.starts_with("!!");
             let cmd = task[if private { 2 } else { 1 }..].trim();
             ensure!(!cmd.is_empty(), "expected a shell command");
             ensure!(
-                yes || crate::bash::confirm(cmd, 120, !private).await?,
+                yes || crate::bash::confirm(cmd, 120, !private, remote).await?,
                 "Bash denied; command not run"
             );
             let (tx, rx) = oneshot::channel();
@@ -145,7 +149,7 @@ async fn dispatch(task: &str, yes: bool, key: Option<&str>, output_limit: usize)
             let output = tokio::select! {
                 biased;
                 _=rx=>anyhow::bail!("Shell stopped · check for partial changes"),
-                output=SIDE_SHELL.scope((),crate::bash::execute(cmd,None,120,key))=>output?,
+                output=SIDE_SHELL.scope((),crate::bash::execute(cmd,None,120,key,remote))=>output?,
             };
             shell_output(output.clone());
             if !private {

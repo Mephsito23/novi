@@ -19,7 +19,7 @@
 
 ## 设计思路
 
-novi 的核心是一个[任务循环](src/agent.rs)。模型根据对话决定下一步，novi 在本机执行获准的工具调用，把结果发回模型。模型可以据此继续查找、修改或验证，直到给出答复或任务停止。
+novi 的核心是一个[任务循环](src/agent.rs)。模型根据对话决定下一步，novi 在本机或选定的 SSH 工作区执行获准的工具调用，把结果发回模型。模型可以据此继续查找、修改或验证，直到给出答复或任务停止。
 
 - **按需读取代码。** 例如，先列出文件里的函数，再只读相关实现。查找和编辑由 Rust 内置工具完成，构建和测试沿用项目自己的命令。
 - **执行过程可检查。** 用 `--ask` 在执行前核对每个操作，执行后按 Ctrl+O 查看工具输出和代码差异。
@@ -112,7 +112,7 @@ novi --ask --trust-project  # 加载项目指令和命令模板，逐条确认�
 | Enter / Ctrl+J | 发送消息 / 插入换行。任务运行时按 Enter 可将追问加入队列 |
 | Ctrl+G / Ctrl+R | 用外部编辑器修改草稿 / 搜索输入历史 |
 | `@` / Ctrl+V | 补全文件路径 / 粘贴截图。项目内的图片路径会作为附件发送 |
-| `!git status` / `!!git status` | 执行本地命令。`!` 将结果加入模型上下文，`!!` 的结果不进入对话 |
+| `!git status` / `!!git status` | 在当前工作区执行命令。`!` 将结果加入模型上下文，`!!` 的结果不进入对话 |
 | 滚轮 / PgUp、PgDn | 上翻暂停自动跟随。点击 `↓ … newer lines`、滚回底部或按 End 恢复跟随 |
 | 鼠标拖选 | 松开后复制正文，跳过左侧指示线，保留代码缩进。若由终端接管选区，用 `/mouse on` 启用 novi 拖选 |
 | Ctrl+C | 有选区时复制，否则清空草稿。只有输入框为空时才会中断正在运行的任务。 |
@@ -127,6 +127,34 @@ novi --ask --trust-project  # 加载项目指令和命令模板，逐条确认�
 | `/sessions` / `/resume` | 列出已保存的会话 / 不退出 novi 直接切换会话 |
 | `/fork` / `/export` | 在会话副本中继续 / 导出为 HTML。用 `/export notes.md` 导出 Markdown |
 | `/help` / `/exit` | 查看命令和快捷键 / 退出 |
+
+### SSH 远程工作区
+
+本机需要 OpenSSH。先在独立终端用 `ssh dev 'uname -sm'` 核对主机指纹和登录配置。可用 `~/.ssh/config` 的别名、私钥和 `ssh-agent`。Novi 严格检查已知主机，不提示输入密码或密钥口令。远端不需要模型密钥或常驻服务。
+
+远端没有 `novi` 时，只需 POSIX 系统、Bash 和 Python 3.8+。Novi 通过 SSH 临时运行内置脚本，无需安装软件。此模式支持 Bash、`read`、`edit`、`write`、`search`、`glob` 和 `view_image`（不缩放）。搜索使用 Python 正则和路径匹配规则，不解析 `.gitignore`。如需完整的语法工具、Git 忽略规则和 `nread` 等 Bash 函数，请将支持 `ssh-worker` 的同版本 `novi` 放到远端非交互 SSH 的 `PATH`，再用 `/remote reconnect`。
+
+```text
+/remote ssh dev
+/remote cd /srv/app
+/remote status
+/remote exec git status --short
+/remote disconnect
+/remote reconnect
+```
+
+全屏模式下输入 `/remote `（末尾有空格）即可查看子命令和用途。用 ↑↓ 选择，Tab 或 Enter 补全，Esc 收起。输入 `/remote ssh ` 可补全 `~/.ssh/config` 中直接声明的 `Host` 别名，输入 `-` 可查看参数。补全不会发起连接，命令填好后按 Enter 执行。
+
+也可用 `/remote ssh user@host -p 2202 -i ~/.ssh/id_ed25519 -J bastion`。连接后，状态栏和模型上下文会显示主机与目录。可用的文件工具、Bash、`!` 和 `!!` 都在远端执行；`/remote exec` 和 `!!` 一样不把结果发送给模型。用 `/remote cd` 持久切换目录，路径含空格时加引号。`/remote disconnect` 返回本地，`/remote` 可重新连接本会话上次使用的目标。
+
+```sh
+novi --ask --remote dev --remote-dir /srv/app
+novi -p --yes --remote 'user@host -p 2202' --remote-dir /srv/app '检查测试失败原因'
+```
+
+- 工作区随会话保存在本机，包含连接参数、密钥路径（如指定）和远端目录，不保存密钥内容。`/new`、`/fork` 继承当前远端，交互式 `/resume` 和 `-c` 恢复对应会话的工作区。非交互调用和恢复远端会话需显式传入 `--remote` 和 `--yes`。ACP 不加载已启用 SSH 的会话。
+- 每次操作单独调用 SSH，远端命令结束后返回输出。失败不自动重放，也不回退到本地。连接或切目录失败时保留原工作区，继续操作前请核对 `/remote status`。断线或取消后请先检查是否已产生改动。
+- `--ask`、文件版本检查和超时仍然生效。Bash 仍无沙箱。模型请求、会话、附件、`@` 补全、技能、MCP 配置和钩子在本机；远端 Bash 不提供本地 `$NOVI_SESSION`。切换不会清除已有对话，跨项目时建议用 `/new`。
 
 ### 流式 Markdown
 

@@ -123,6 +123,40 @@ fn interact_on(
 }
 
 #[tokio::test]
+async fn remote_completions_fill_subcommands_and_ssh_aliases_without_connecting() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    fs::create_dir(dir.join(".ssh")).unwrap();
+    fs::write(dir.join(".ssh/config"), "Host mainServer mainStage *.invalid !excluded\n  HostName private.invalid\n  IdentityFile /private/key\n").unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "/rem\t"),
+            ("Return to local tools", "ss\t"),
+            ("SSH config alias", "mainS\x1b[B\t"),
+            ("/remote ssh mainStage", "-"),
+            ("SSH jump host", "\x15/remote sta\t\r"),
+            ("Local tools · /remote ssh", "\x04"),
+        ],
+    );
+    let (out, _) = run_with(dir, &[], vec![], |cmd| {
+        cmd.env("TERM", "xterm-256color")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success() && out.stdout.is_empty(), "{log}");
+    assert!(
+        log.contains("mainServer")
+            && !log.contains("private.invalid")
+            && !log.contains("/private/key")
+            && !log.contains("*.invalid")
+    );
+}
+
+#[tokio::test]
 async fn editor_paste_history_completion_and_clean_piped_answers() {
     let home = tempdir().unwrap();
     let dir = home.path();

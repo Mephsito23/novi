@@ -143,7 +143,9 @@ impl Agent {
                 .context("session path isn't UTF-8")?,
             session.info.interactive == Some(true),
         )?;
-        let initial_context = if session.info.turns == 0 && transcript.items().is_empty() {
+        let initial_context = if session.info.ssh().is_some() {
+            None
+        } else if session.info.turns == 0 && transcript.items().is_empty() {
             Some(project.context_block()?)
         } else if !session.info.acp_mcp_names.is_empty() {
             Some(format!(
@@ -259,6 +261,11 @@ impl Agent {
         let partial = self.model.redact(partial);
         self.session.append(vec![json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":format!("{partial}\n[interrupted]")} ]})])
     }
+    pub fn workspace_changed(&mut self) {
+        self.versions.clear();
+        self.initial_context = None;
+    }
+
     pub async fn shell(&mut self, cmd: &str) -> Result<()> {
         let out = self
             .ui
@@ -268,6 +275,7 @@ impl Agent {
                 Some(&self.session.transcript.dir),
                 120,
                 self.model.config.key.as_deref(),
+                self.session.info.ssh(),
             ))
             .await?;
         let cmd = self.model.redact(cmd.to_owned());
@@ -493,11 +501,22 @@ impl Agent {
     async fn turn(&mut self, task: &str, draft: &crate::tui::Draft) -> Result<()> {
         self.check_budget()?;
         self.turn_skills.clone_from(&draft.skill_refs);
+        let workspace = self.session.info.remote.as_ref().map(|remote| {
+            let environment = if remote.active {
+                let mode = if remote.portable {
+                    " Portable mode: use read, edit, write, search (Python regex), glob, view_image and bash directly. Search and glob do not honor .gitignore. No ast_search, symbols or n-prefixed Bash helpers."
+                } else { "" };
+                format!("Remote SSH workspace: {:?}. All tools including Bash run there. Use project-relative paths, not ssh. The session transcript, local MCP services and local skills are not available in remote Bash.{mode}", remote.label())
+            } else {
+                format!("SSH disconnected. All tools now run locally in {:?}.", self.session.info.cwd.as_deref().unwrap_or_else(|| std::path::Path::new(".")))
+            };
+            format!("<context>\n<environment>\n{environment} This replaces earlier workspace information.\n</environment>\n</context>\n\n")
+        });
         self.session.start(
             &self.model.redact(task.to_owned()),
             &self.model,
             draft,
-            self.initial_context.as_deref(),
+            self.initial_context.as_deref().or(workspace.as_deref()),
         )?;
         self.initial_context = None;
         crate::tui::usage(self.footer());

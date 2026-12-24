@@ -19,6 +19,8 @@ use tempfile::NamedTempFile;
 pub struct Info {
     pub id: String,
     pub cwd: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<crate::remote::Workspace>,
     // Retired client names must never silently resolve to a global MCP service.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub acp_mcp_names: std::collections::BTreeSet<String>,
@@ -155,6 +157,7 @@ impl Info {
         Ok(Self {
             id,
             cwd: Some(env::current_dir()?),
+            remote: None,
             acp_mcp_names: Default::default(),
             interactive: None,
             title: String::new(),
@@ -1186,6 +1189,7 @@ pub fn remember_input(text: &str) -> Result<()> {
         || trimmed.starts_with("!!")
         || trimmed.starts_with("/login")
         || trimmed.starts_with("/logout")
+        || trimmed.starts_with("/remote")
         || matches!(trimmed, "/quit" | "/exit")
         || crate::bash::redact_output(text) != text
     {

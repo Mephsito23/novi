@@ -12,6 +12,7 @@ mod markdown;
 mod model;
 mod platform;
 mod project;
+mod remote;
 mod session;
 mod style;
 mod trace;

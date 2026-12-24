@@ -86,10 +86,18 @@ impl Drop for ProcessGroup {
     }
 }
 
-pub async fn confirm(command: &str, timeout: u64, share: bool) -> Result<bool> {
+pub async fn confirm(
+    command: &str,
+    timeout: u64,
+    share: bool,
+    remote: Option<&crate::remote::Workspace>,
+) -> Result<bool> {
     let msg = format!(
         "cwd: {:?} · {timeout}s\n$ {command:?}\nRun without sandbox{}? [y/N]",
-        env::current_dir()?,
+        match remote {
+            Some(workspace) => workspace.label(),
+            None => env::current_dir()?.display().to_string(),
+        },
         if share {
             " and send output to the model"
         } else {
@@ -164,9 +172,10 @@ pub async fn execute(
     dir: Option<&Path>,
     seconds: u64,
     key: Option<&str>,
+    remote: Option<&crate::remote::Workspace>,
 ) -> Result<String> {
     crate::tui::shell_command(command, key);
-    Ok(run_command(command, dir, seconds, key).await?.0)
+    Ok(run_command(command, dir, seconds, key, remote).await?.0)
 }
 // Use the running executable, not a possibly older `novi` on PATH. Keep project
 // paths stable across `cd` and leave Bash builtins (especially `read`) alone.
@@ -185,7 +194,20 @@ pub(crate) async fn run_command(
     dir: Option<&Path>,
     seconds: u64,
     key: Option<&str>,
+    remote: Option<&crate::remote::Workspace>,
 ) -> Result<(String, Option<i32>)> {
+    if let Some(workspace) = remote {
+        let job = crate::remote::Job::Bash {
+            command: command.into(),
+            seconds,
+        };
+        let (text, code): (String, Option<i32>) = workspace.run(job, seconds).await?;
+        let mut text = redact_output(&text);
+        if let Some(key) = key {
+            text = text.replace(key, "[redacted]");
+        }
+        return Ok((text, code));
+    }
     let start = Instant::now();
     #[cfg(unix)]
     let (fd, mut read) = {

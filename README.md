@@ -19,7 +19,7 @@ Run novi in your project directory and describe what you want to do. It can sear
 
 ## Design
 
-novi runs a single [task loop](src/agent.rs). The model decides what to do next based on the conversation. novi runs authorized tools on your machine and sends the results back to the model. The model can then inspect more code, make a change, or check the result. The loop ends when the model replies or the task stops.
+novi runs a single [task loop](src/agent.rs). The model decides what to do next based on the conversation. novi runs authorized tools locally or in the selected SSH workspace and sends the results back to the model. The model can then inspect more code, make a change, or check the result. The loop ends when the model replies or the task stops.
 
 - **Read code on demand.** For example, novi can list the functions in a file and read just the relevant implementation. Built-in Rust tools handle search and edits. Builds and tests use your project's own commands.
 - **Review each step.** Start with `--ask` to review each operation before it runs. Press Ctrl+O to inspect tool output and diffs afterward.
@@ -112,7 +112,7 @@ novi --ask --trust-project  # Load project instructions and command templates an
 | Enter / Ctrl+J | Send a message or insert a new line. During a task, Enter queues a follow-up. |
 | Ctrl+G / Ctrl+R | Edit the draft in an external editor or search your input history. |
 | `@` / Ctrl+V | Complete a file path or paste a screenshot. novi sends images referenced by paths inside the project as attachments. |
-| `!git status` / `!!git status` | Run a local command. `!` adds the result to the model context. `!!` keeps the result out of the conversation. |
+| `!git status` / `!!git status` | Run a command in the current workspace. `!` adds the result to the model context. `!!` keeps the result out of the conversation. |
 | Mouse wheel / PgUp, PgDn | Scroll up to pause auto-scroll. Click `↓ … newer lines`, scroll to the bottom, or press End to resume. |
 | Drag to select | Release to copy without the left-hand guides, preserving code indentation. Use `/mouse on` if your terminal handles selection instead of novi. |
 | Ctrl+C | Copy selected text or clear the draft. Only interrupts a running task when the input is empty. |
@@ -127,6 +127,34 @@ novi --ask --trust-project  # Load project instructions and command templates an
 | `/sessions` / `/resume` | List saved sessions or switch to one without quitting novi. |
 | `/fork` / `/export` | Continue in a copy or export the session as HTML. Use `/export notes.md` for Markdown. |
 | `/help` / `/exit` | Show commands and shortcuts or quit novi. |
+
+### SSH workspaces
+
+Use OpenSSH locally. First run `ssh dev 'uname -sm'` in a separate terminal to verify the host fingerprint and login. SSH aliases, keys and `ssh-agent` are supported. Novi requires a known host and does not prompt for passwords or passphrases. No model credentials or daemon are needed on the host.
+
+Without `novi` on the remote host, a POSIX system with Bash and Python 3.8+ is enough. Novi runs an embedded helper over SSH without installing software. This mode supports Bash, `read`, `edit`, `write`, `search`, `glob` and `view_image` (without resizing). Searches use Python regex and path matching and do not parse `.gitignore`. For syntax tools, Git ignore rules and Bash helpers such as `nread`, put the same build of `novi` with `ssh-worker` on the remote non-interactive SSH `PATH`, then use `/remote reconnect`.
+
+```text
+/remote ssh dev
+/remote cd /srv/app
+/remote status
+/remote exec git status --short
+/remote disconnect
+/remote reconnect
+```
+
+In full-screen mode, type `/remote ` with a trailing space to see subcommands and descriptions. Choose with ↑↓, fill with Tab or Enter, and dismiss with Esc. After `/remote ssh `, the menu suggests literal `Host` aliases declared directly in `~/.ssh/config`. Type `-` to see SSH options. Completion never starts a connection. Press Enter on the completed command to run it.
+
+You can also use `/remote ssh user@host -p 2202 -i ~/.ssh/id_ed25519 -J bastion`. The footer and model context identify the host and directory. Available file tools, Bash, `!` and `!!` run remotely. Like `!!`, `/remote exec` keeps the result out of model context. Use `/remote cd` to change directories across calls, quoting paths with spaces. `/remote disconnect` returns to local tools; `/remote` reconnects to the last target in this session.
+
+```sh
+novi --ask --remote dev --remote-dir /srv/app
+novi -p --yes --remote 'user@host -p 2202' --remote-dir /srv/app 'Investigate test failures'
+```
+
+- Local session metadata records the SSH options, key path if specified, and remote directory, not the private key. `/new` and `/fork` inherit the active workspace. Interactive `/resume` and `-c` restore the selected session's workspace. Non-interactive SSH runs, including resumes, require explicit `--remote` and `--yes`. ACP cannot load SSH-enabled sessions.
+- Each operation uses a separate SSH invocation and returns output on completion. A failure never replays the operation or falls back to local tools. Failed switches leave the previous workspace selected. Check `/remote status` before proceeding and inspect for partial changes after disconnects or cancellations.
+- `--ask`, version checks and timeouts still apply. Bash is unsandboxed. Model requests, sessions, attachments, `@` completion, skills, MCP configuration and hooks stay local. Remote Bash has no local `$NOVI_SESSION`. Switching does not clear existing conversation history; use `/new` when changing projects.
 
 ### Streaming Markdown
 

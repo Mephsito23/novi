@@ -171,6 +171,10 @@ impl Server {
             !load || (session.info.id == sid && session.info.cwd.as_ref() == Some(&root)),
             invalid("Unknown session or mismatched cwd")
         );
+        ensure!(
+            session.info.ssh().is_none(),
+            invalid("Resume SSH workspaces in the Novi CLI")
+        );
         let cfg = Config::for_session(&session, None).await.map_err(|e| {
             if e.is::<crate::config::MissingCredential>() {
                 RpcError(-32000, "Authentication required. Run novi login first")
