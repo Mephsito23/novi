@@ -214,6 +214,7 @@ pub(crate) async fn run_command(
                 )
             }))
             .envs(dir.map(|p| ("NOVI_SESSION", p)))
+            .envs(crate::acp::mcp_env())
             .stdin(Stdio::null())
             .stdout(fd.try_clone()?)
             .stderr(fd),
@@ -235,7 +236,7 @@ pub(crate) async fn run_command(
             output.extend_from_slice(&buf[..keep]);
             truncated |= n != keep;
             // Redact whole lines before trimming. A label or private key header can cross reads.
-            if crate::tui::active()
+            if (crate::tui::active() || crate::acp::active())
                 && !withheld
                 && let Some(newline) = buf[..keep]
                     .iter()
@@ -266,7 +267,11 @@ pub(crate) async fn run_command(
                         }
                     }
                 }
-                crate::tui::live_tool(&preview, replace_last, withheld);
+                if crate::acp::active() {
+                    crate::acp::tool_output(&preview, replace_last, withheld)?;
+                } else {
+                    crate::tui::live_tool(&preview, replace_last, withheld);
+                }
             }
         }
         group.0.wait().await

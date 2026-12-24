@@ -114,7 +114,7 @@ fn escape(text: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
 }
-fn embedded(dir: &Path, part: &Value) -> Result<String> {
+pub fn image_data(dir: &Path, part: &Value) -> Result<Option<(&'static str, String)>> {
     let bytes = if let Some(name) = part["snapshot"].as_str() {
         let p = file(dir, name)?;
         ensure!(
@@ -125,7 +125,7 @@ fn embedded(dir: &Path, part: &Value) -> Result<String> {
     } else if let Some((_, b)) = part["image_url"].as_str().and_then(decode) {
         b
     } else {
-        return Ok("<p>[image unavailable]</p>".into());
+        return Ok(None);
     };
     let format = image::guess_format(&bytes)?;
     ensure!(
@@ -138,10 +138,14 @@ fn embedded(dir: &Path, part: &Value) -> Result<String> {
         ),
         "unsupported snapshot"
     );
+    Ok(Some((format.to_mime_type(), BASE64_STANDARD.encode(bytes))))
+}
+fn embedded(dir: &Path, part: &Value) -> Result<String> {
+    let Some((mime, data)) = image_data(dir, part)? else {
+        return Ok("<p>[image unavailable]</p>".into());
+    };
     Ok(format!(
-        "<figure><img alt=\"attachment\" src=\"data:{};base64,{}\"><figcaption>{}</figcaption></figure>",
-        format.to_mime_type(),
-        BASE64_STANDARD.encode(bytes),
+        "<figure><img alt=\"attachment\" src=\"data:{mime};base64,{data}\"><figcaption>{}</figcaption></figure>",
         escape(part["label"].as_str().unwrap_or("Image"))
     ))
 }

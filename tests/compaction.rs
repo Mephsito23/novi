@@ -98,6 +98,27 @@ fn old() -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn interrupted_summary_invalidates_the_budget_before_fallback() {
+    let home = tempdir().unwrap();
+    let mut cfg = enabled();
+    cfg["max_cost_usd"] = json!(1.0);
+    fs::create_dir(home.path().join(".novi")).unwrap();
+    fs::write(home.path().join(".novi/config.json"), cfg.to_string()).unwrap();
+    let mut first = reply("first");
+    first["usage"]["input_tokens"] = json!(2200);
+    let (out, _) = run(home.path(), &["-p", &"x".repeat(8000)], vec![first]).await;
+    assert!(out.status.success());
+    let partial = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n";
+    let (out, requests) = run(home.path(), &["-c", "-p", "again"], vec![partial.into()]).await;
+    assert_eq!(requests[0]["tools"], json!([]));
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("max_cost_usd"));
+    let path = transcript_path(home.path());
+    assert!(read(&path.with_file_name("session.json"))["cost_usd"].is_null());
+    assert!(read(&path).to_string().contains("first"));
+}
+
+#[tokio::test]
 async fn split_summary_updates_previous_checkpoint_and_keeps_native_parallel_calls() {
     let previous = "The conversation history before this point was compacted into the following summary:\n\n<summary>\nprior checkpoint\n</summary>";
     let mut items = vec![

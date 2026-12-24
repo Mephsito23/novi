@@ -60,6 +60,34 @@ async fn stream_orders_items_and_executes_a_replayed_tool_only_once() {
 }
 
 #[tokio::test]
+async fn final_output_survives_partial_item_events() {
+    let home = tempdir().unwrap();
+    let reasoning = json!({"type":"reasoning","encrypted_content":"mock"});
+    let body = [
+        done(0, reasoning.clone()),
+        event(json!({"type":"response.output_text.delta","delta":"first"})),
+        event(json!({"type":"response.completed","response":complete(vec![reasoning,text("first answer")])})),
+    ].concat();
+    let (out, _) = common::run_with(home.path(), &["-p", "test"], vec![body.into()], |cmd| {
+        cmd.env("NOVI_MAX_TURNS", "1");
+    })
+    .await;
+    assert_eq!(out.stdout, b"first answer\n", "{out:?}");
+    assert!(out.status.success());
+}
+
+#[tokio::test]
+async fn final_message_supersedes_an_earlier_streamed_tool() {
+    let home = tempdir().unwrap();
+    let body = done(0, call("old", "touch forbidden"))
+        + &event(json!({"type":"response.completed","response":complete(vec![text("final")])}));
+    let (out, _) = run(home.path(), &["--yes", "test"], vec![body.into()]).await;
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"final\n");
+    assert!(!home.path().join("forbidden").exists());
+}
+
+#[tokio::test]
 async fn incomplete_stream_keeps_text_but_discards_commands() {
     let dir = tempdir().unwrap();
     let partial = format!(

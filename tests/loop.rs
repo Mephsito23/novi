@@ -254,6 +254,52 @@ async fn runtime_parity_budget_stops_next_request() {
 }
 
 #[tokio::test]
+async fn first_budget_rejection_leaves_a_resumable_empty_session() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    fs::create_dir(dir.join(".novi")).unwrap();
+    let config = dir.join(".novi/config.json");
+    fs::write(&config, r#"{"max_cost_usd":0}"#).unwrap();
+    let (out, _) = run(dir, &["-p", "blocked-task"], vec![]).await;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("max_cost_usd"));
+    let path = transcript_path(dir);
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["items"], json!([]));
+    fs::write(config, "{}").unwrap();
+    let (out, req) = run(dir, &["-p", "-c", "next"], vec![complete(vec![text("ok")])]).await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(common::first_task(&req[0]), "next");
+    assert!(
+        !fs::read_to_string(path.with_file_name("history.jsonl"))
+            .unwrap()
+            .contains("blocked-task")
+    );
+}
+
+#[tokio::test]
+async fn budget_rejection_never_enters_history_or_later_requests() {
+    let home = tempfile::tempdir().unwrap();
+    let d = home.path();
+    let (out, _) = run(d, &["first"], vec![complete(vec![text("ok")])]).await;
+    assert!(out.status.success());
+    let path = transcript_path(d);
+    let config = d.join(".novi/config.json");
+    fs::write(&config, r#"{"max_cost_usd":0.01}"#).unwrap();
+    let (out, _) = run(d, &["-c", "blocked-task"], vec![]).await;
+    assert!(!out.status.success());
+    fs::write(config, "{}").unwrap();
+    let (out, req) = run(d, &["-c", "continue"], vec![complete(vec![text("ok")])]).await;
+    assert!(out.status.success());
+    assert!(!req[0].to_string().contains("blocked-task"));
+    assert!(
+        !fs::read_to_string(path.with_file_name("history.jsonl"))
+            .unwrap()
+            .contains("blocked-task")
+    );
+}
+
+#[tokio::test]
 async fn short_output_limit_preserves_status_and_locates_redacted_capture() {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path();

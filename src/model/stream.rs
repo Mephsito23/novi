@@ -243,6 +243,13 @@ impl Model {
                 if let Some(cut) = err.downcast_mut::<Interrupted>() {
                     cut.retryable &= retryable;
                     cut.retry_after = after;
+                } else if !err.is::<ApiError>() {
+                    // A clean HTTP close can still split a UTF-8 character or JSON event.
+                    // There is no confirmed usage and replaying malformed input is unsafe.
+                    return Err(err.context(Interrupted {
+                        retryable: false,
+                        ..Interrupted::sse("invalid Responses stream event")
+                    }));
                 }
                 Err(err)
             }
@@ -284,9 +291,16 @@ impl Model {
                 let incomplete = kind == "response.incomplete";
                 let mut final_response = value["response"].take();
                 ensure!(final_response.is_object(), "missing final stream response");
-                if !items.is_empty() {
-                    final_response["output"] =
-                        Value::Array(std::mem::take(items).into_values().collect());
+                // Some gateways emit only a subset of item.done events. Never
+                // replace a final answer (or revive a superseded tool call).
+                let collected = std::mem::take(items);
+                if !collected.is_empty()
+                    && (final_response["output"].is_null()
+                        || final_response["output"]
+                            .as_array()
+                            .is_some_and(Vec::is_empty))
+                {
+                    final_response["output"] = Value::Array(collected.into_values().collect());
                 }
                 let mut result = self.decode_response(final_response, None)?;
                 if incomplete {

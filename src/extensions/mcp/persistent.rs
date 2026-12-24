@@ -119,7 +119,7 @@ async fn connect(path: &Path, start: Option<&str>) -> Result<Option<UnixStream>>
     }
     Ok(Some(UnixStream::connect(path).await?))
 }
-async fn exchange(mut socket: UnixStream, req: Value) -> Result<Value> {
+pub(super) async fn exchange(mut socket: UnixStream, req: Value) -> Result<Value> {
     let data = serde_json::to_vec(&req)?;
     ensure!(data.len() <= LIMIT, "MCP request too large");
     socket.write_all(&data).await?;

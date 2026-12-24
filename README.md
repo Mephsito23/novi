@@ -100,7 +100,7 @@ If you use Magpie, run [`./scripts/magpie-install.sh`](scripts/magpie-install.sh
 
 ```sh
 novi                        # Start a new conversation
-novi -c                     # Resume the latest interactive session in this directory
+novi -c                     # Resume an interactive session here, preferring this tab's last session
 novi --resume               # Choose a session from a list
 novi --ask --trust-project  # Load project instructions and command templates and approve each tool call
 ```
@@ -188,7 +188,9 @@ The breakdown starts with new calls after upgrading. The local session's `usage.
 
 ### Saving and resuming sessions
 
-`novi -c` and `novi --resume` restore saved history without rerunning commands. Scroll back or press Ctrl+F to search immediately. Tool groups start collapsed. Shared `!` results return in scrollable panes; private `!!` results do not return.
+`novi -c` and `novi --resume` restore saved history without rerunning commands. If the process stops while saving tool results, recovery checks the journal and appends only the missing records. Scroll back or press Ctrl+F to search immediately. Tool groups start collapsed. Shared `!` results return in scrollable panes; private `!!` results do not return.
+
+Interactive `novi -c` prefers the last session used in this terminal tab and directory. If the tab is unknown, has no saved session, or its session is busy, novi opens the most recent available interactive session here, or starts a new one if none are free. For sessions saved before upgrading, use `novi --resume ID` once in each tab. With an explicit ID, a task, `--fork`, or non-interactive input, a busy session still reports an error instead of switching contexts.
 
 Use `novi sessions` to find an ID or unique prefix. Replace `ID` below with that value:
 
@@ -261,6 +263,7 @@ In GDScript searches, `$X` in `print($X)` is a pattern variable. `$Sprite2D` and
 ### File access and write safeguards
 
 - Native tools use project-relative paths and reject `..`, symbolic links, `.env`, and common credential files. Text files are limited to 4 MB.
+- The session `read` tool also accepts the exact absolute path of a listed `SKILL.md`. If you explicitly invoke a manual skill by reference, that file is readable for the current task. This includes skills over 40,000 bytes that switch to reference mode automatically. These reads grant no edit access or access to neighboring files. `novi tool read` and `nread` still require project-relative paths.
 - Directory searches respect `.gitignore` and skip hidden files and common build directories by default.
 - Use `read` before modifying an existing file. Before writing, novi checks the file's content fingerprint and refuses to overwrite a file that has changed since the last read. If the check passes, novi replaces the file using a temporary file in the same directory. Read the file again after restarting novi.
 
@@ -278,9 +281,21 @@ novi mcp add --help  # Show connection options for stdio and HTTP servers
 novi mcp tools demo  # Replace demo with a configured server name to list its tools
 ```
 
-Remote URLs require HTTPS. Loopback addresses also support HTTP. Environment variables and headers in the configuration support `${NAME}` and `${env:NAME}` substitutions, such as `Bearer ${MCP_TOKEN}`.
+Remote URLs require HTTPS. Loopback addresses also support HTTP. Environment variables and headers in the configuration support `${NAME}` and `${env:NAME}` substitutions, such as `Bearer ${MCP_TOKEN}`. On macOS and Linux, when the agent uses Bash to invoke a configured MCP server, Novi resolves these references in the parent process without exporting the referenced variables to Bash. Reopen the session to pick up changes to these settings.
+
+## Editor connections over ACP
+
+Configure your model and credentials in the terminal first. In an Agent Client Protocol v1 client, set the command to `novi`, the arguments to `["acp"]` and the working directory to the project root. The process exchanges newline-delimited JSON-RPC 2.0 messages over stdio. Each input message can be up to 16 MiB.
+
+- After `initialize`, use `session/new` or restore history with `session/load` and a full `sessionId`. Use the absolute launch directory for `cwd`. One connection supports up to 64 open sessions with concurrent prompts across sessions. Start a separate process for each project.
+- `session/prompt` accepts text, images, embedded resources and resource links. Each prompt can include up to eight PNG, JPEG, GIF or WebP images. Links are passed as text. `session/update` streams replies, visible reasoning summaries and tool status. `session/cancel` interrupts the current prompt in the specified session. Cancellation during a model request can leave the cost unknown. With `max_cost_usd` set, Novi then blocks further model requests in that session.
+- Tools are disabled by default. Use `novi acp --yes` only with trusted clients and projects. This grants access to file writes, unsandboxed Bash and client-supplied MCP servers. On macOS and Linux, pass `mcpServers` on session creation or load for stdio and Streamable HTTP. The URL restrictions above apply. Environment values and headers are passed literally. Novi redacts header values and credentials from results. Ordinary environment values such as `LOG_LEVEL=info` leave tool names and schema identifiers intact. Only server names are saved in session settings. Supply connection details again on load. Omitting the list or passing `[]` removes previous client servers on successful load. A failed load keeps the open session and its connections.
 
 ## Scripting
+
+Automatic title requests count toward the budget even if the title is unusable. Before generation, compaction, title requests and cache refreshes, Novi saves an unknown cost on disk. If the process stops during the request or a JSON response or SSE event is cut short, the cost stays unknown on resume. With `max_cost_usd` set, an unknown or exhausted budget blocks further model requests. Rejected messages stay out of the history. If the first message is rejected, you can still resume the empty session.
+
+`usage.tool_calls` and `novi stats --tools` count tools that entered execution after approval and pre-tool hooks. Denied and blocked calls are excluded.
 
 ```sh
 novi -p 'Explain the Result type in Rust'
@@ -295,6 +310,8 @@ With `-p` or piped input, novi disables all tools by default, including read-onl
 
 Run `novi --help` for more options. See [AGENTS.md](AGENTS.md) for development and testing instructions and [Offline benchmarks](benchmarks/README.md) for a comparison with FreeHand using a local mock server. Both guides are in Chinese.
 
+Branch pushes and pull requests trigger [Linux CI](.github/workflows/ci.yml), which runs formatting checks, Clippy and the full test suite on Ubuntu x86_64.
+
 ## Publishing a release (maintainers)
 
 Commit and push the release code and [workflow](.github/workflows/release.yml) to `master` first. Enable GitHub Actions and make sure repository rules allow the built-in `GITHUB_TOKEN` to create releases and push `Formula/novi.rb` directly to the default branch. No separate personal token is needed.
@@ -306,7 +323,7 @@ git tag -a v0.1.0 -m "novi 0.1.0"
 git push origin v0.1.0
 ```
 
-Only newly pushed `vX.Y.Z` tags trigger the workflow. It runs tests on macOS, waits for all builds and version checks, publishes the archives and checksums, then [updates the Homebrew formula](scripts/publish-release.sh). If publication succeeds but the formula push fails, resolve any branch restrictions or conflicts and rerun the failed job in Actions. It reuses the published files.
+Only newly pushed `vX.Y.Z` tags trigger the workflow. It runs tests on macOS and Linux x86_64, waits for all builds and version checks, publishes the archives and checksums, then [updates the Homebrew formula](scripts/publish-release.sh). If publication succeeds but the formula push fails, resolve any branch restrictions or conflicts and rerun the failed job in Actions. It reuses the published files.
 
 For the next release, run `git pull --ff-only` to pick up the formula update, bump `Cargo.toml`, and run `cargo check` to refresh `Cargo.lock`. Commit and push before tagging. Never move a published tag.
 

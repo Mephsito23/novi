@@ -100,6 +100,22 @@ pub struct Agent {
     start: Instant,
     seen: HashSet<String>,
     versions: tools::Versions,
+    skill_paths: std::sync::Arc<[std::path::PathBuf]>,
+    turn_skills: Vec<std::path::PathBuf>,
+}
+
+// The outer SIGINT handler drops the entire driver, including all ACP turns.
+// Save under the session lock even when async finish_turn cannot run.
+impl Drop for Agent {
+    fn drop(&mut self) {
+        if self.turn_started.is_some() {
+            self.session.info.status = Some("interrupted".into());
+            events::usage(&self.session.info);
+            if let Err(err) = self.session.save_info() {
+                crate::tui::line!("novi: could not save interrupted session: {err}");
+            }
+        }
+    }
 }
 
 impl Agent {
@@ -127,9 +143,16 @@ impl Agent {
                 .context("session path isn't UTF-8")?,
             session.info.interactive == Some(true),
         )?;
-        let initial_context = (session.info.turns == 0 && transcript.items().is_empty())
-            .then(|| project.context_block())
-            .transpose()?;
+        let initial_context = if session.info.turns == 0 && transcript.items().is_empty() {
+            Some(project.context_block()?)
+        } else if !session.info.acp_mcp_names.is_empty() {
+            Some(format!(
+                "<context>\nMCP connections refreshed. This replaces the earlier list.\n{}\n</context>\n\n",
+                project.mcp_note()
+            ))
+        } else {
+            None
+        };
         if ui.live && !crate::tui::active() {
             ui.notice(&format!(
                 "{} · session {}",
@@ -145,8 +168,9 @@ impl Agent {
         if session.info.model != model.config.model {
             session.info.last_context_tokens = None;
         }
-        events::session(&session, &model, !session.reserved())?;
-        session.keep();
+        let resumed = !session.reserved();
+        session.initialize()?;
+        events::session(&session, &model, resumed)?;
         let mut agent = Self {
             model,
             initial_context,
@@ -163,6 +187,8 @@ impl Agent {
             start: Instant::now(),
             seen,
             versions: tools::Versions::new(),
+            skill_paths: project.skill_paths(),
+            turn_skills: Vec::new(),
         };
         crate::tui::session_status(&agent.session.info, &agent.model.config);
         agent.estimate_context(false, false)?;
@@ -184,21 +210,37 @@ impl Agent {
         let Some((asked, said)) = self.pending_title.take() else {
             return;
         };
+        let request = self.model.title(&asked, &said);
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(15),
-            self.model.title(&asked, &said),
+            self.session
+                .info
+                .during_request(&self.session.transcript.dir, request),
         )
         .await;
-        if let Ok(Ok((name, usage))) = result {
-            self.account(&usage);
-            if let Err(err) = self.session.rename(&name) {
-                self.ui.notice(&format!("Title not saved: {err}"));
-            } else {
-                self.ui
-                    .notice(&format!("Session title: {}", self.session.info.title));
+        if let Ok(Ok(response)) = result {
+            self.account(&response.usage);
+            if let Ok(turn) = response.digest(&mut HashSet::new())
+                && turn.calls.is_empty()
+                && !turn.incomplete
+                && !turn.reply.trim().is_empty()
+            {
+                let name = self.model.redact(turn.reply);
+                match self.session.rename(&name) {
+                    Ok(()) => {
+                        self.ui
+                            .notice(&format!("Session title: {}", self.session.info.title));
+                        crate::tui::usage(self.footer());
+                        return;
+                    }
+                    Err(err) => self.ui.notice(&format!("Title not saved: {err}")),
+                }
             }
-            crate::tui::usage(self.footer());
         }
+        if let Err(err) = self.session.save_info() {
+            self.ui.notice(&format!("Title usage not saved: {err}"));
+        }
+        crate::tui::usage(self.footer());
     }
     pub fn switch_model(&mut self, mut cfg: Config) {
         cfg.progress_updates = self.model.config.progress_updates;
@@ -368,7 +410,89 @@ impl Agent {
         crate::extensions::notify(&self.model.config.hooks.post_turn, payload).await;
         Ok(())
     }
+    async fn request_step(
+        &mut self,
+        compacted: Option<&[Value]>,
+        ongoing: &mut std::collections::BTreeMap<String, Value>,
+        remaining: &mut usize,
+    ) -> Result<(crate::model::Response, Preview, events::Deltas)> {
+        self.model.config.authorize().await?;
+        self.session.info.turns = self.session.info.turns.saturating_add(1);
+        crate::tui::session_status(&self.session.info, &self.model.config);
+        *remaining -= 1;
+        events::emit(json!({"type":"model_call","turn":self.session.info.turns}))?;
+        let input = compacted.unwrap_or_else(|| self.session.transcript.items());
+        let mut retries = crate::model::Retries::default();
+        loop {
+            let mut preview = Preview::new(self.ui, self.model.config.stream);
+            let mut published = false;
+            let activity = self.ui.activity("Thinking");
+            let mut deltas = events::Deltas::default();
+            let before_send = *remaining;
+            let request = self.model.call(input, ongoing, remaining, |model, delta| {
+                if matches!(delta, crate::model::Delta::Text(_)) {
+                    activity.stop();
+                }
+                if events::active() {
+                    deltas.push(model, delta)?;
+                } else {
+                    match delta {
+                        crate::model::Delta::Reasoning(s) => crate::tui::summary(s, false),
+                        crate::model::Delta::Text(text) => {
+                            published |= !text.is_empty() && !crate::tui::active() && self.ui.tty;
+                            preview.show(text)?;
+                        }
+                    }
+                }
+                Ok(())
+            });
+            let result = activity
+                .wait(
+                    self.session
+                        .info
+                        .during_request(&self.session.transcript.dir, request),
+                )
+                .await;
+            self.session.info.turns = self
+                .session
+                .info
+                .turns
+                .saturating_add((before_send - *remaining) as u64);
+            let err = match result {
+                Ok(response) => return Ok((response, preview, deltas)),
+                Err(err) => err,
+            };
+            if err.is::<crate::model::stream::Interrupted>() {
+                crate::tui::session_status(&self.session.info, &self.model.config);
+                crate::tui::usage(self.footer());
+                if self.model.config.max_cost_usd.is_some() {
+                    preview.close_line();
+                    return Err(err.context(
+                        "Stream interrupted · cost unknown, cannot enforce max_cost_usd",
+                    ));
+                }
+                if published || deltas.published() {
+                    preview.close_line();
+                    return Err(
+                        err.context("Stream interrupted after text was emitted · not replayed")
+                    );
+                }
+            }
+            if compacted.is_some()
+                || *remaining == 0
+                || !retries.backoff(&err, &self.model, self.ui).await?
+            {
+                preview.close_line();
+                return Err(err);
+            }
+            *remaining -= 1;
+            self.session.info.turns = self.session.info.turns.saturating_add(1);
+        }
+    }
+
     async fn turn(&mut self, task: &str, draft: &crate::tui::Draft) -> Result<()> {
+        self.check_budget()?;
+        self.turn_skills.clone_from(&draft.skill_refs);
         self.session.start(
             &self.model.redact(task.to_owned()),
             &self.model,
@@ -398,6 +522,7 @@ impl Agent {
                     self.ui.user(item.display());
                     let mut line = item.draft;
                     line.queued = true;
+                    self.turn_skills.extend_from_slice(&line.skill_refs);
                     for label in line.labels() {
                         self.ui.notice(&label);
                     }
@@ -435,101 +560,16 @@ impl Agent {
                     self.session.append(vec![item])?;
                 }
             }
-            self.model.config.authorize().await?;
-            self.session.info.turns = self.session.info.turns.saturating_add(1);
-            crate::tui::session_status(&self.session.info, &self.model.config);
-            remaining -= 1;
-            let input = compacted
-                .as_deref()
-                .unwrap_or_else(|| self.session.transcript.items());
-            events::emit(json!({"type":"model_call","turn":self.session.info.turns}))?;
-            let mut retries = crate::model::Retries::default();
-            let (result, mut preview, streamed) = loop {
-                let mut preview = Preview::new(self.ui, self.model.config.stream);
-                let mut published = false;
-                let activity = self.ui.activity("Thinking");
-                let mut deltas = events::Deltas::default();
-                let before_send = remaining;
-                let request =
-                    self.model
-                        .call(input, &mut ongoing, &mut remaining, |model, delta| {
-                            if matches!(delta, crate::model::Delta::Text(_)) {
-                                activity.stop();
-                            }
-                            if events::active() {
-                                deltas.push(model, delta)?;
-                            } else {
-                                match delta {
-                                    crate::model::Delta::Reasoning(s) => {
-                                        crate::tui::summary(s, false)
-                                    }
-                                    crate::model::Delta::Text(text) => {
-                                        if !crate::acp::active() {
-                                            published |= !text.is_empty()
-                                                && !crate::tui::active()
-                                                && self.ui.tty;
-                                            preview.show(text)?;
-                                        }
-                                    }
-                                }
-                            }
-                            Ok(())
-                        });
-                let result = activity.wait(request).await;
-                self.session.info.turns = self
-                    .session
-                    .info
-                    .turns
-                    .saturating_add((before_send - remaining) as u64);
-                published |= deltas.published();
-                if let Ok(response) = &result
-                    && events::active()
-                {
-                    deltas.finish(&self.model, response)?;
-                }
-                if let Err(e) = &result
-                    && e.is::<crate::model::stream::Interrupted>()
-                {
-                    // No final usage. Do not undercount an interrupted, possibly billed request.
-                    self.session.info.cost_usd = None;
-                    events::usage(&self.session.info);
-                    self.session.save_info()?;
-                    crate::tui::session_status(&self.session.info, &self.model.config);
-                    crate::tui::usage(self.footer());
-                    if self.model.config.max_cost_usd.is_some() {
-                        break (
-                            result.context(
-                                "Stream interrupted · cost unknown, cannot enforce max_cost_usd",
-                            ),
-                            preview,
-                            deltas.has_text(),
-                        );
-                    }
-                    if published {
-                        break (
-                            result.context(
-                                "Stream interrupted after text was emitted · not replayed",
-                            ),
-                            preview,
-                            deltas.has_text(),
-                        );
-                    }
-                }
-                if let Err(e) = &result
-                    && compacted.is_none()
-                    && remaining > 0
-                    && retries.backoff(e, &self.model, self.ui).await?
-                {
-                    remaining -= 1;
-                    self.session.info.turns = self.session.info.turns.saturating_add(1);
-                    continue;
-                }
-                break (result, preview, deltas.has_text());
-            };
-            let mut response = match result {
-                Ok(response) => response,
+            // Keep the transport and tool futures off the CLI's nested async stack.
+            let (mut response, mut preview, mut deltas) = match Box::pin(self.request_step(
+                compacted.as_deref(),
+                &mut ongoing,
+                &mut remaining,
+            ))
+            .await
+            {
+                Ok(step) => step,
                 Err(e) => {
-                    preview.close_line();
                     if compacted.is_some() {
                         self.session.event(
                             "compaction_failed",
@@ -574,11 +614,6 @@ impl Agent {
                 }
             };
             crate::tui::committed();
-            for part in crate::tui::take_summaries() {
-                let safe = crate::style::clean(&self.model.redact(bash::redact_output(&part)));
-                self.session.event("summary", &safe);
-            }
-
             let used = input_tokens(&response.usage);
             let generated = response.usage["output_tokens"].as_u64();
             let high = self
@@ -595,7 +630,9 @@ impl Agent {
                 compaction::Usage::new(
                     &self.model.config.model,
                     &self.model.instructions,
-                    input,
+                    compacted
+                        .as_deref()
+                        .unwrap_or_else(|| self.session.transcript.items()),
                     used,
                 )
             });
@@ -609,16 +646,31 @@ impl Agent {
             crate::tui::session_status(&self.session.info, &self.model.config);
             crate::tui::usage(self.footer());
             self.session.save_info()?;
-            let mut cache = response.cache.take();
+            if events::active() {
+                deltas.finish(&self.model, &response)?;
+            }
+            for part in crate::tui::take_summaries()
+                .into_iter()
+                .chain(crate::acp::take_summary())
+            {
+                let safe = crate::style::clean(&self.model.redact(bash::redact_output(&part)));
+                self.session.event("summary", &safe);
+            }
+            let cache = response.cache.take();
             let mut turn = match response.digest(&mut self.seen) {
                 Ok(turn) => turn,
                 Err(err) if events::active() => {
                     events::step_usage(used, generated)?;
+                    if err.is::<crate::model::Refusal>() {
+                        return Err(err);
+                    }
                     bail!(self.model.redact(bash::redact_output(&err.to_string())));
                 }
                 Err(err) => return Err(err),
             };
-            if events::schema_v1() && !streamed && !turn.reply.is_empty() {
+            if crate::acp::active() {
+                crate::acp::complete_text(&self.model.redact(bash::redact_output(&turn.reply)))?;
+            } else if events::schema_v1() && !deltas.has_text() && !turn.reply.is_empty() {
                 events::emit(
                     json!({"type":"text","delta":self.model.redact(bash::redact_output(&turn.reply))}),
                 )?;
@@ -659,7 +711,7 @@ impl Agent {
             if done && turn.reply.trim().is_empty() {
                 if !steered.is_empty() {
                     self.session.append(turn.items)?;
-                    crate::tui::consume_steered(&steered);
+                    crate::tui::consume_steered(&steered, &mut self.turn_skills);
                 }
                 empty += 1;
                 ensure!(empty < 3, "model returned 3 empty responses");
@@ -681,49 +733,13 @@ impl Agent {
             if let Some(p) = &mut progress {
                 p.observe(&turn.reply);
             }
-            if !done && !events::active() && !crate::acp::active() {
+            if !done && !events::active() {
                 preview.finish(&turn.reply, false)?;
             }
             let tools = !turn.calls.is_empty();
             if tools {
-                self.session.checkpoint(&turn.items)?;
-                crate::tui::consume_steered(&steered);
+                Box::pin(self.run_tools(&mut turn, cache, &steered)).await?;
             }
-            let mut images = Vec::new();
-            for index in turn.calls {
-                let call = &turn.items[index];
-                events::tool_start(call, &self.model)?;
-                self.session.info.tool_calls = self.session.info.tool_calls.saturating_add(1);
-                crate::tui::session_status(&self.session.info, &self.model.config);
-                events::usage(&self.session.info);
-                let display = tools::ToolDisplay::new(call, self.model.config.key.as_deref());
-                let output = self.invoke(call, &display, &mut cache, &mut images).await?;
-                let output = self.model.redact(output);
-                if crate::tui::active() {
-                    crate::tui::tool(display, &output);
-                } else {
-                    self.ui.result(&output, Some(&display));
-                }
-                let file = bash::archive(&self.session.transcript.dir, &output);
-                let output = bash::truncate_middle(
-                    output,
-                    self.model.config.tool_output_max_chars,
-                    file.as_deref(),
-                );
-                events::tool_end(&output)?;
-                let mut result = json!({
-                    "type": "function_call_output",
-                    "call_id": call["call_id"],
-                    "output": output
-                });
-                if let Some(name) = file {
-                    result["output_file"] = name.into();
-                }
-                turn.items.push(result);
-                self.session.checkpoint(&turn.items)?;
-            }
-            // Keep all tool results adjacent, including for Chat and Anthropic.
-            turn.items.extend(images);
             if turn.incomplete {
                 turn.items.push(message(
                     "developer",
@@ -733,7 +749,7 @@ impl Agent {
             turn.items.push(message("developer", &status));
             self.session.append(turn.items)?;
             if !tools {
-                crate::tui::consume_steered(&steered);
+                crate::tui::consume_steered(&steered, &mut self.turn_skills);
             }
             self.estimate_context(true, true)?;
             if tools {
@@ -742,10 +758,6 @@ impl Agent {
             if done {
                 if events::active() {
                     events::answer(self.model.redact(bash::redact_output(&turn.reply)));
-                } else if crate::acp::active() {
-                    crate::acp::event(
-                        &json!({"type":"result","status":"ok","summary":self.model.redact(turn.reply.clone())}),
-                    )?;
                 } else {
                     preview.finish(&turn.reply, true)?;
                 }
@@ -845,6 +857,7 @@ impl Agent {
             self.model.config.authorize().await?;
             let extra = (*remaining).saturating_sub(prompts.len() + 1);
             let mut retries_left = extra;
+            let request = self.model.summarize(prompt.input, cap, &mut retries_left);
             let result = self
                 .ui
                 .activity(if interactive {
@@ -852,7 +865,11 @@ impl Agent {
                 } else {
                     "Compacting context"
                 })
-                .wait(self.model.summarize(prompt.input, cap, &mut retries_left))
+                .wait(
+                    self.session
+                        .info
+                        .during_request(&self.session.transcript.dir, request),
+                )
                 .await;
             *remaining -= extra - retries_left;
             if let Ok(response) = &result {
@@ -968,6 +985,41 @@ fn input_tokens(usage: &Value) -> u64 {
 }
 
 impl crate::session::Info {
+    // Persist the unknown total before the first poll. A hard stop skips Drop.
+    pub(crate) async fn during_request<T>(
+        &mut self,
+        dir: &std::path::Path,
+        request: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let before = self.cost_usd.take();
+        if before.is_some()
+            && let Err(err) = self.save(dir)
+        {
+            self.cost_usd = before;
+            return Err(err.context("could not save pending request cost"));
+        }
+        let result = request.await;
+        if result.as_ref().is_err_and(|e| {
+            e.is::<crate::model::stream::Interrupted>()
+                || e.downcast_ref::<reqwest::Error>().is_some_and(|err| {
+                    !err.is_connect()
+                        && (err.is_body()
+                            || err.is_decode()
+                            || err.is_timeout()
+                            || err.is_request())
+                })
+        }) {
+            events::usage(self);
+        } else {
+            self.cost_usd = before;
+            // The caller accounts for successful responses before saving.
+            if result.is_err() && before.is_some() {
+                self.save(dir)?;
+            }
+        }
+        result
+    }
+
     pub(crate) fn account(&mut self, usage: &Value, cfg: &Config) {
         let context = input_tokens(usage);
         if let Err(e) = self.record_usage(

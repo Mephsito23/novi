@@ -1,4 +1,6 @@
-//! User-configured MCP services. Only an explicit call can invoke a tool.
+//! Configured and session-scoped MCP services. Only an explicit call can invoke a tool.
+#[cfg(unix)]
+pub mod acp;
 #[cfg(unix)]
 mod persistent;
 mod transport;
@@ -19,6 +21,9 @@ pub type Servers = BTreeMap<String, Server>;
 #[derive(Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Server {
+    #[cfg(unix)]
+    #[serde(skip)]
+    Session(std::path::PathBuf),
     Stdio {
         command: String,
         #[serde(default)]
@@ -39,6 +44,8 @@ pub enum Server {
 impl Server {
     pub fn description(&self) -> Result<String> {
         Ok(match self {
+            #[cfg(unix)]
+            Self::Session(_) => "ACP session server".to_owned(),
             Self::Stdio {
                 command,
                 persistent,
@@ -53,8 +60,10 @@ impl Server {
             }
         })
     }
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, literal: bool) -> Result<()> {
         match self {
+            #[cfg(unix)]
+            Self::Session(_) => {}
             Self::Stdio {
                 command, args, env, ..
             } => {
@@ -69,14 +78,19 @@ impl Server {
                         identifier(name) && !value.contains('\0'),
                         "invalid MCP environment entry"
                     );
-                    expand(value, None)?;
+                    if !literal {
+                        expand(value, None)?;
+                    }
                 }
             }
             Self::Http { url, headers } => {
                 address(url)?;
                 for (k, v) in headers {
                     transport::header_name(k)?;
-                    reqwest::header::HeaderValue::from_str(&expand(v, None)?)?;
+                    reqwest::header::HeaderValue::from_str(v)?;
+                    if !literal {
+                        expand(v, None)?;
+                    }
                 }
             }
         }
@@ -96,6 +110,14 @@ fn address(raw: &str) -> Result<reqwest::Url> {
         "MCP requires HTTPS or loopback HTTP without credentials, query or fragment"
     );
     Ok(url)
+}
+fn valid_name(name: &str) -> bool {
+    name.as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 fn identifier(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
@@ -203,8 +225,18 @@ fn duration(seconds: f64) -> Result<Duration> {
     );
     Ok(d)
 }
+fn visible_servers() -> Result<Servers> {
+    #[cfg(unix)]
+    {
+        acp::visible_servers()
+    }
+    #[cfg(windows)]
+    {
+        crate::config::servers()
+    }
+}
 pub fn list() -> Result<Value> {
-    Ok(json!(crate::config::servers()?.keys().collect::<Vec<_>>()))
+    Ok(json!(visible_servers()?.keys().collect::<Vec<_>>()))
 }
 impl Mcp {
     pub async fn run(self) -> Result<()> {
@@ -218,16 +250,7 @@ impl Mcp {
                 command,
                 persistent,
             } => {
-                ensure!(
-                    server
-                        .as_bytes()
-                        .first()
-                        .is_some_and(u8::is_ascii_alphanumeric)
-                        && server
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)),
-                    "invalid MCP server name"
-                );
+                ensure!(valid_name(&server), "invalid MCP server name");
                 let spec = match (url, command.split_first()) {
                     (Some(url), None) if env.is_empty() && !persistent => Server::Http {
                         url,
@@ -244,7 +267,7 @@ impl Mcp {
                         "use --url URL [--header NAME=VALUE] or [--env NAME=VALUE] [--persistent] -- COMMAND [ARGS...]"
                     ),
                 };
-                spec.validate()?;
+                spec.validate(false)?;
                 crate::config::edit_settings(|cfg| {
                     ensure!(
                         cfg["mcpServers"].get(&server).is_none(),
@@ -305,7 +328,7 @@ impl Mcp {
             }
             Action::Check { server, timeout } => {
                 let wait = duration(timeout)?;
-                let servers = crate::config::servers()?;
+                let servers = visible_servers()?;
                 let names = server
                     .map(|name| vec![name])
                     .unwrap_or_else(|| servers.keys().cloned().collect());
@@ -473,7 +496,7 @@ pub async fn tools(name: &str, tool: Option<&str>, wait: Duration) -> Result<Val
     Ok(data)
 }
 async fn request(name: &str, call: Option<(&str, Value)>, wait: Duration) -> Result<Value> {
-    let servers = crate::config::servers()?;
+    let servers = visible_servers()?;
     let server = servers.get(name).context("unknown MCP server")?;
     run_server(name, server, call, wait).await
 }
@@ -483,8 +506,12 @@ async fn run_server(
     call: Option<(&str, Value)>,
     wait: Duration,
 ) -> Result<Value> {
-    server.validate()?;
+    server.validate(false)?;
     tokio::time::timeout(wait, async {
+        #[cfg(unix)]
+        if let Server::Session(path) = server {
+            return acp::request(path, _name, call, wait).await;
+        }
         #[cfg(unix)]
         if matches!(
             server,

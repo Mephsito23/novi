@@ -94,7 +94,7 @@ impl Cache {
             cache.since = Instant::now();
             let refreshed = tokio::select! {biased;
                 result=&mut command=>{*slot=None;return result},
-                usage=cache.refresh(model)=>usage
+                usage=session.info.during_request(&session.transcript.dir, cache.refresh(model))=>usage
             };
             let Ok(usage) = refreshed else {
                 *slot = None;

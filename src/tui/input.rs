@@ -4,7 +4,7 @@ use base64::prelude::*;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use std::{
     io::{Cursor, Read},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -22,6 +22,7 @@ pub struct Draft {
     pub text: String,
     pub queued: bool,
     pub shared_shell: bool,
+    pub skill_refs: Vec<PathBuf>,
     pub(super) pos: usize,
     blocks: Vec<Block>,
     next: [usize; 2],
@@ -76,6 +77,7 @@ impl Draft {
         }
         self.insert(&other.text);
         self.blocks.extend(other.blocks);
+        self.skill_refs.extend(other.skill_refs);
         for i in 0..2 {
             self.next[i] = self.next[i].max(other.next[i]);
         }
@@ -100,6 +102,15 @@ impl Draft {
             text.replace_range(b.start..b.end, &b.data);
         }
         text
+    }
+    pub fn attach_image(&mut self, data: Vec<u8>, mime: &str, limit: usize) -> Result<()> {
+        ensure!(self.images().count() < 8, "8 images per message");
+        ensure!(
+            image::guess_format(&data)?.to_mime_type() == mime,
+            "image MIME mismatch"
+        );
+        self.block(prepare(data, limit)?, true, 0);
+        Ok(())
     }
     pub fn images(&self) -> impl Iterator<Item = &str> {
         self.blocks

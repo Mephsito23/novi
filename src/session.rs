@@ -7,10 +7,10 @@ use serde_json::{Value, json};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashSet, VecDeque},
     env,
     fs::{self, File},
-    io::{BufRead, BufReader, ErrorKind, Write},
+    io::{BufRead, BufReader, ErrorKind, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -19,6 +19,9 @@ use tempfile::NamedTempFile;
 pub struct Info {
     pub id: String,
     pub cwd: Option<PathBuf>,
+    // Retired client names must never silently resolve to a global MCP service.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub acp_mcp_names: std::collections::BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interactive: Option<bool>,
     pub title: String,
@@ -152,6 +155,7 @@ impl Info {
         Ok(Self {
             id,
             cwd: Some(env::current_dir()?),
+            acp_mcp_names: Default::default(),
             interactive: None,
             title: String::new(),
             model: String::new(),
@@ -206,6 +210,10 @@ impl Info {
         meta.model_calls = Some(meta.turns);
         meta.cost_usd = None;
         Ok(meta)
+    }
+
+    pub(crate) fn save(&self, dir: &Path) -> Result<()> {
+        write(&dir.join("session.json"), &serde_json::to_vec_pretty(self)?)
     }
 
     pub fn calls(&self) -> u64 {
@@ -480,6 +488,13 @@ fn find(id: &str, trash: bool) -> Result<PathBuf> {
 }
 
 fn lock(dir: &Path) -> Result<File> {
+    try_lock(dir)?.with_context(|| format!(
+        "session in use: {}. Wait for the other process to finish or type /exit in the original terminal, then retry.",
+        dir.display()
+    ))
+}
+
+fn try_lock(dir: &Path) -> Result<Option<File>> {
     #[cfg(windows)]
     let file = crate::platform::private_file()
         .create(true)
@@ -493,11 +508,8 @@ fn lock(dir: &Path) -> Result<File> {
         .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
         .open(dir)?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(fs::TryLockError::WouldBlock) => anyhow::bail!(
-            "session in use: {}. Wait for the other process to finish or type /exit in the original terminal, then retry.",
-            dir.display()
-        ),
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
         Err(fs::TryLockError::Error(err)) => {
             Err(err).with_context(|| format!("cannot lock session: {}", dir.display()))
         }
@@ -572,7 +584,7 @@ impl Session {
         self.reservation.is_some()
     }
 
-    pub fn keep(&mut self) {
+    fn keep(&mut self) {
         if let Some(dir) = self.reservation.take() {
             let _ = dir.keep();
         }
@@ -590,14 +602,58 @@ impl Session {
     pub fn open(id: &str) -> Result<Self> {
         let dir = find(id, false)?;
         let guard = lock(&dir)?;
-        let info = Info::load(&dir)?;
-        let transcript = Transcript::open(&dir)?;
+        Self::load_locked(&dir, guard, false)
+    }
+
+    pub fn latest(
+        interactive: bool,
+        preferred: Option<&str>,
+        skip_busy: bool,
+    ) -> Result<(Option<Self>, bool)> {
+        let mut rows = list(false, false)?;
+        if interactive {
+            rows.retain(|row| row.interactive != Some(false));
+        }
+        if let Some(id) = preferred {
+            rows.sort_by_key(|row| row.id != id);
+        }
+        let mut skipped = false;
+        let root = root(false)?;
+        for row in rows {
+            let dir = root.join(row.id);
+            // Keep the winning lock through load; never probe and then reopen by ID.
+            let guard = if skip_busy {
+                let Some(guard) = try_lock(&dir)? else {
+                    skipped = true;
+                    continue;
+                };
+                guard
+            } else {
+                lock(&dir)?
+            };
+            return Ok((Some(Self::load_locked(&dir, guard, false)?), skipped));
+        }
+        Ok((None, skipped))
+    }
+
+    // Build a replacement under the same lease. A failed reload leaves the owner intact.
+    pub fn reopen(&self) -> Result<Self> {
+        Self::load_locked(
+            &self.transcript.dir,
+            self._lock.try_clone()?,
+            self.start_notified,
+        )
+    }
+
+    fn load_locked(dir: &Path, guard: File, start_notified: bool) -> Result<Self> {
+        let info = Info::load(dir)?;
+        let transcript = Transcript::open(dir)?;
         Ok(Self {
             info,
             transcript,
             _lock: guard,
             reservation: None,
-            start_notified: false,
+            start_notified,
         })
     }
 
@@ -621,10 +677,7 @@ impl Session {
     }
 
     pub fn save_info(&self) -> Result<()> {
-        write(
-            &self.transcript.dir.join("session.json"),
-            &serde_json::to_vec_pretty(&self.info)?,
-        )
+        self.info.save(&self.transcript.dir)
     }
 
     pub fn rename(&mut self, name: &str) -> Result<()> {
@@ -678,10 +731,21 @@ impl Session {
         Ok(branch)
     }
 
-    pub fn checkpoint(&self, items: &[Value]) -> Result<()> {
+    pub fn checkpoint(&self, items: &[Value], running: Option<&str>) -> Result<()> {
+        #[derive(Serialize)]
+        struct Pending<'a> {
+            items: &'a [Value],
+            running: Option<&'a str>,
+            journal_start: u64,
+        }
+        let journal_start = self.journal()?.metadata()?.len();
         write(
             &self.transcript.dir.join("pending.json"),
-            &serde_json::to_vec(items)?,
+            &serde_json::to_vec(&Pending {
+                items,
+                running,
+                journal_start,
+            })?,
         )
     }
 
@@ -696,7 +760,31 @@ impl Session {
         let Some(bytes) = read(&self.transcript.dir.join("pending.json"))? else {
             return Ok(());
         };
-        let mut items: Vec<Value> = serde_json::from_slice(&bytes)?;
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Pending {
+            // Older checkpoints did not distinguish queued calls from started ones.
+            Legacy(Vec<Value>),
+            Batch {
+                items: Vec<Value>,
+                running: Value,
+                journal_start: Option<u64>,
+            },
+        }
+        let (mut items, running, journal_start) = match serde_json::from_slice(&bytes)? {
+            Pending::Legacy(items) => (items, None, None),
+            Pending::Batch {
+                items,
+                running,
+                journal_start,
+            } => {
+                ensure!(
+                    running.is_null() || running.is_string(),
+                    "invalid pending call"
+                );
+                (items, Some(running), journal_start)
+            }
+        };
         let calls: Vec<_> = items
             .iter()
             .filter(|item| item["type"] == "function_call")
@@ -713,13 +801,57 @@ impl Session {
                     .iter()
                     .any(|item| item["type"] == "function_call_output" && item["call_id"] == id)
                 {
-                    items.push(crate::transcript::unknown_result(&id));
+                    items.push(if running.as_ref().is_some_and(|active| active != &id) {
+                        json!({"type":"function_call_output","call_id":id,"output":"[not run; stopped before execution.]"})
+                    } else {
+                        crate::transcript::unknown_result(&id)
+                    });
                 }
             }
-            self.append(items)?;
+            let logged = self.logged_prefix(&items, journal_start)?;
+            self.append_record(items, None, logged)?;
             crate::tui::line!("novi: recovered interrupted tools without running them again");
         }
         self.finish_tools()
+    }
+
+    // The journal is written before the transcript. Only skip a matching prefix
+    // of this batch, never discard earlier messages that happen to be identical.
+    fn logged_prefix(&self, items: &[Value], start: Option<u64>) -> Result<usize> {
+        let path = self.transcript.dir.join("history.jsonl");
+        let mut journal = match crate::platform::private_file().read(true).open(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound && start.is_none() => return Ok(0),
+            result => result?,
+        };
+        ensure!(journal.metadata()?.is_file(), "invalid journal");
+        if let Some(offset) = start {
+            ensure!(
+                journal.metadata()?.len() >= offset,
+                "history shortened during tool batch"
+            );
+            journal.seek(SeekFrom::Start(offset))?;
+        }
+        let expected: Vec<_> = items.iter().filter_map(journal_entry).collect();
+        let mut tail = VecDeque::new();
+        for line in BufReader::new(journal).lines() {
+            let mut row: Value = serde_json::from_str(&line?).context("invalid history.jsonl")?;
+            if row["type"] == "view_image" {
+                continue;
+            }
+            if let Some(obj) = row.as_object_mut() {
+                obj.remove("recorded_at");
+            }
+            tail.push_back(row);
+            // Checkpoints saved before journal_start only have the journal tail.
+            if start.is_none() && tail.len() > expected.len() {
+                tail.pop_front();
+            }
+        }
+        while !tail.is_empty() && !expected.starts_with(tail.make_contiguous()) {
+            ensure!(start.is_none(), "history changed during tool batch");
+            tail.pop_front();
+        }
+        Ok(tail.len())
     }
 
     pub fn start(
@@ -779,13 +911,18 @@ impl Session {
         if let Some(context) = context {
             item["content"][0]["text"] = service.redact(format!("{context}{task}")).into();
         }
-        self.append_record(vec![item], entry)
+        self.append_record(vec![item], entry, 0)
     }
 
     pub fn append(&mut self, items: Vec<Value>) -> Result<()> {
-        self.append_record(items, None)
+        self.append_record(items, None, 0)
     }
-    fn append_record(&mut self, mut items: Vec<Value>, entry: Option<Value>) -> Result<()> {
+    fn append_record(
+        &mut self,
+        mut items: Vec<Value>,
+        entry: Option<Value>,
+        mut logged: usize,
+    ) -> Result<()> {
         let mut journal = self.journal()?;
         for item in &mut items {
             if item["source"] == "view_image" {
@@ -800,6 +937,8 @@ impl Session {
                     &json!({"type":"view_image","note":format!("Viewed image · {label}"),
                     "content":[{"type":"input_image","snapshot":name,"label":label}]}),
                 )?;
+            } else if logged > 0 && journal_entry(item).is_some() {
+                logged -= 1;
             } else {
                 record(&mut journal, entry.as_ref().unwrap_or(item))?;
             }
@@ -906,24 +1045,34 @@ pub fn replies(info: &Info) -> Result<Vec<String>> {
     Ok(replies)
 }
 
-fn record(file: &mut File, item: &Value) -> Result<()> {
-    if item["type"] != "reasoning" && item["role"] != "developer" {
-        let mut entry = item.clone();
-        if let Some(map) = entry.as_object_mut() {
-            for k in [
-                "reasoning_content",
-                "reasoning_details",
-                "encrypted_content",
-                "signature",
-            ] {
-                map.remove(k);
-            }
+fn journal_entry(item: &Value) -> Option<Value> {
+    if item["type"] == "reasoning" || item["role"] == "developer" {
+        return None;
+    }
+    let mut entry = item.clone();
+    if let Some(map) = entry.as_object_mut() {
+        for k in [
+            "reasoning_content",
+            "reasoning_details",
+            "encrypted_content",
+            "signature",
+            "recorded_at",
+        ] {
+            map.remove(k);
         }
+    }
+    Some(entry)
+}
+
+fn record(file: &mut File, item: &Value) -> Result<()> {
+    if let Some(mut entry) = journal_entry(item) {
         if entry.is_object() {
             entry["recorded_at"] =
                 json!(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
         }
-        writeln!(file, "{entry}")?;
+        let mut line = serde_json::to_vec(&entry)?;
+        line.push(b'\n');
+        file.write_all(&line)?;
     }
     Ok(())
 }
@@ -971,6 +1120,37 @@ pub(crate) fn render(out: &mut String, item: &Value) {
     } else if let Some(output) = item["output"].as_str() {
         out.push_str(&format!("````text\n{output}\n````\n\n"));
     }
+}
+
+// Keep tab affinity local, separate from the session metadata and forked history.
+pub fn terminal_history() -> Result<Option<(PathBuf, Option<String>)>> {
+    use sha2::{Digest, Sha256};
+    let tab = [
+        "TMUX_PANE",
+        "WEZTERM_PANE",
+        "ITERM_SESSION_ID",
+        "TERM_SESSION_ID",
+        "WT_SESSION",
+    ]
+    .into_iter()
+    .find_map(|key| {
+        let id = env::var(key).ok()?;
+        (!id.is_empty()).then(|| format!("{key}:{id}"))
+    });
+    #[cfg(unix)]
+    let tab = tab.or_else(|| {
+        let tty = nix::unistd::ttyname(std::io::stdin()).ok()?;
+        Some(format!("{}:{}", tty.display(), nix::unistd::getppid()))
+    });
+    let Some(tab) = tab else { return Ok(None) };
+    let key = Sha256::new()
+        .chain_update(env::current_dir()?.as_os_str().as_encoded_bytes())
+        .chain_update([0])
+        .chain_update(tab)
+        .finalize();
+    let path = directory(home()?.join("terminals"))?.join(format!("{key:x}"));
+    let last = read(&path)?.and_then(|bytes| String::from_utf8(bytes).ok());
+    Ok(Some((path, last)))
 }
 
 // Keep local commands separate from the API journal. A bounded file per cwd

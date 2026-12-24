@@ -113,26 +113,41 @@ impl Model {
         let request = json!({"operation":"call","model":body["model"],"tools":body["tools"],"prompt":body["instructions"],"items":messages,"effort":body["reasoning"]["effort"]});
         self.trace(&request);
         let result = invoke(self.config.key.as_deref(), request, on_text).await?;
-        ensure!(
-            result["refusal"].is_null()
-                && matches!(result["status"].as_str(), Some("completed" | "incomplete")),
-            "Copilot refused or did not complete"
-        );
-        let msg = &result["output"];
-        let finish = if result["status"] == "incomplete" {
-            "length"
-        } else if msg["tool_calls"].is_array() {
-            "tool_calls"
-        } else {
-            "stop"
-        };
-        let mut response = protocol::Parts::decode(
-            Provider::Chat,
-            &json!({"choices":[{"finish_reason":finish,"message":msg}]}),
-        )?;
-        response.usage = result["usage"].clone();
-        Ok(response)
+        decode_result(result)
     }
+}
+fn decode_result(result: Value) -> Result<Response> {
+    ensure!(
+        matches!(result["status"].as_str(), Some("completed" | "incomplete")),
+        "Copilot did not complete"
+    );
+    let msg = &result["output"];
+    let finish = if !result["refusal"].is_null() {
+        "content_filter"
+    } else if result["status"] == "incomplete" {
+        "length"
+    } else if msg["tool_calls"].is_array() {
+        "tool_calls"
+    } else {
+        "stop"
+    };
+    let mut response = protocol::Parts::decode(
+        Provider::Chat,
+        &json!({"choices":[{"finish_reason":finish,"message":msg}]}),
+    )?;
+    response.usage = result["usage"].clone();
+    Ok(response)
+}
+
+#[test]
+fn sdk_content_filter_is_a_refusal() {
+    let response=decode_result(json!({"output":{},"usage":{"cost_usd":0.01},"status":"completed","refusal":{"type":"content_filter"}})).unwrap();
+    assert_eq!(response.usage["cost_usd"], 0.01);
+    assert!(
+        response
+            .digest(&mut HashSet::new())
+            .is_err_and(|err| err.is::<Refusal>())
+    );
 }
 
 pub async fn account(login: bool) -> Result<()> {

@@ -252,6 +252,7 @@ pub(super) struct Parts {
     blocks: BTreeMap<u64, Value>,
     calls: BTreeMap<u64, Tool>,
     stop: Option<String>,
+    refused: bool,
     usage: Value,
 }
 impl Parts {
@@ -282,7 +283,11 @@ impl Parts {
         };
         ensure!(self.stop.is_none(), "unexpected chat delta after finish");
         let msg = &choice[if stream { "delta" } else { "message" }];
-        ensure!(msg["refusal"].is_null(), "model refused");
+        self.refused |= !msg["refusal"].is_null();
+        if self.refused {
+            self.stop = choice["finish_reason"].as_str().map(str::to_owned);
+            return Ok(());
+        }
         if let Some(details) = msg["reasoning_details"].as_array() {
             for (i, part) in details.iter().enumerate() {
                 let index = part["index"].as_u64().unwrap_or(i as u64);
@@ -494,7 +499,17 @@ impl Parts {
             )
     }
     pub(super) fn finish(&mut self, provider: Provider) -> Result<Response> {
-        let stop = self.stop.as_deref().context("missing finish reason")?;
+        let stop = if self.refused {
+            "refusal"
+        } else {
+            self.stop.as_deref().context("missing finish reason")?
+        };
+        let refused = matches!(stop, "refusal" | "content_filter");
+        if refused {
+            self.calls.clear();
+            self.summary.clear();
+            self.text.clear();
+        }
         let incomplete = matches!(
             stop,
             "length" | "max_tokens" | "model_context_window_exceeded"
@@ -502,6 +517,7 @@ impl Parts {
         let tool_stop = matches!(stop, "tool_calls" | "tool_use");
         ensure!(
             incomplete
+                || refused
                 || (tool_stop && !self.calls.is_empty())
                 || (matches!(stop, "end_turn" | "stop" | "stop_sequence") && self.calls.is_empty()),
             "unexpected finish reason: {stop}"
@@ -566,7 +582,7 @@ impl Parts {
             output,
             usage,
             refusal: Value::Null,
-            stop_reason: None,
+            stop_reason: refused.then(|| "refusal".to_owned()),
         })
     }
 }
@@ -708,6 +724,28 @@ pub(super) fn anthropic_usage(u: &Value) -> Value {
 #[cfg(test)]
 mod effort_tests {
     use super::*;
+    #[test]
+    fn provider_refusals_are_typed_and_cannot_execute_tools() {
+        for (provider, data) in [
+            (
+                Provider::Chat,
+                json!({"choices":[{"message":{"refusal":"declined"},"finish_reason":"stop"}]}),
+            ),
+            (
+                Provider::Chat,
+                json!({"choices":[{"message":{},"finish_reason":"content_filter"}]}),
+            ),
+            (
+                Provider::Anthropic,
+                json!({"stop_reason":"refusal","content":[{"type":"tool_use","name":"bash","id":"a","input":{}}]}),
+            ),
+        ] {
+            let response = Parts::decode(provider, &data).unwrap();
+            let mut seen = HashSet::new();
+            assert!(response.digest(&mut seen).is_err_and(|e| e.is::<Refusal>()));
+            assert!(seen.is_empty());
+        }
+    }
     #[test]
     fn streamed_summaries_are_separate_from_text_and_tool_input() {
         for provider in [Provider::Chat, Provider::Anthropic] {

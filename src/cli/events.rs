@@ -33,6 +33,9 @@ pub fn reasoning() -> bool {
     OUTPUT.try_with(|o| o.borrow().reasoning).unwrap_or(false)
 }
 fn write(event: &Value) -> io::Result<()> {
+    if crate::acp::active() {
+        return crate::acp::event(event);
+    }
     let mut out = io::stdout().lock();
     writeln!(out, "{event}")?;
     out.flush()
@@ -79,6 +82,14 @@ impl Output {
         self.result["type"] = json!("result");
         write(&self.result)
     }
+}
+
+pub async fn acp<T>(task: impl Future<Output = T>) -> Result<T> {
+    let output = Output {
+        reasoning: crate::config::thinking()? != "off",
+        ..Output::default()
+    };
+    Ok(OUTPUT.scope(RefCell::new(output), task).await)
 }
 
 pub async fn run(task: impl Future<Output = Result<()>>, legacy: bool) -> Result<()> {
@@ -154,11 +165,19 @@ pub fn tool_start(call: &Value, model: &Model) -> Result<()> {
         OUTPUT.with(|o| o.borrow_mut().tool = Some(json!({"type":"tool_result","call_id":id})));
         return Ok(());
     }
+    let args = tool_args(call, &name, model.config.key.as_deref());
+    emit(json!({"type":"tool_start","call_id":id,"name":name,"args":args}))?;
+    OUTPUT
+        .with(|o| o.borrow_mut().tool = Some(json!({"type":"tool_end","call_id":id,"name":name})));
+    Ok(())
+}
+
+pub fn tool_args(call: &Value, name: &str, key: Option<&str>) -> Value {
     let mut args = serde_json::from_str::<Value>(call["arguments"].as_str().unwrap_or_default())
         .unwrap_or_default();
     // Never forward malformed argument blobs or arbitrary extra fields.
     if let Some(obj) = args.as_object_mut() {
-        let spec = crate::agent::tools::definition(&name);
+        let spec = crate::agent::tools::definition(name);
         obj.retain(|k, v| {
             let Some(field) = spec.and_then(|tool| tool["parameters"]["properties"].get(k)) else {
                 return false;
@@ -174,14 +193,11 @@ pub fn tool_start(call: &Value, model: &Model) -> Result<()> {
                 _ => false,
             }
         });
-        crate::trace::sanitize(&mut args, model.config.key.as_deref());
+        crate::trace::sanitize(&mut args, key);
+        args
     } else {
-        args = Value::Null;
+        Value::Null
     }
-    emit(json!({"type":"tool_start","call_id":id,"name":name,"args":args}))?;
-    OUTPUT
-        .with(|o| o.borrow_mut().tool = Some(json!({"type":"tool_end","call_id":id,"name":name})));
-    Ok(())
 }
 pub fn tool_end(output: &str) -> io::Result<()> {
     if !active() {

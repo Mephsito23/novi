@@ -140,6 +140,21 @@ async fn denied_tool_ends_before_failure_without_execution() {
     assert_eq!(end["status"], "error");
     assert_eq!(end["summary"], end["error"]);
     assert_eq!(end["usage"]["input_tokens"], 30);
+    assert_eq!(end["usage"]["tool_calls"], 0);
+    let (out, req) = run(
+        home.path(),
+        &["-p", "-c", "next"],
+        vec![complete(vec![text("ok")])],
+    )
+    .await;
+    assert!(out.status.success());
+    let result = &req[0]["input"][2];
+    assert_eq!(result["call_id"], "deny");
+    assert!(
+        result["output"].as_str().unwrap().contains("not run"),
+        "{result}"
+    );
+    assert!(!home.path().join("forbidden").exists());
 }
 #[tokio::test]
 async fn retries_and_context_edit_are_structured() {
@@ -229,6 +244,86 @@ fn local_child(dir: &std::path::Path, listener: &tokio::net::TcpListener) -> tok
 }
 
 #[tokio::test]
+async fn truncated_sse_leaves_cost_unknown_without_replaying() {
+    for tail in [
+        "data: {\"type\":\"response.completed\",\"response\":",
+        "data: {\n\n",
+    ] {
+        let home = tempdir().unwrap();
+        let dir = home.path();
+        fs::create_dir(dir.join(".novi")).unwrap();
+        fs::write(dir.join(".novi/config.json"), r#"{"max_cost_usd":1}"#).unwrap();
+        let body = format!(
+            "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"part\"}}\n\n{tail}"
+        );
+        let (out, _) = run(dir, ARGS, vec![body.into()]).await;
+        assert!(!out.status.success());
+        let events = rows(&out);
+        assert!(events.iter().all(|e| e["type"] != "retry"));
+        assert!(one(&events, "result")["usage"]["cost_usd"].is_null());
+        let (out, _) = run(dir, &["-p", "-c", "continue"], vec![]).await;
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("max_cost_usd"));
+    }
+}
+
+#[tokio::test]
+async fn hard_stop_during_generation_blocks_resume() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    fs::create_dir(dir.join(".novi")).unwrap();
+    fs::write(dir.join(".novi/config.json"), r#"{"max_cost_usd":1}"#).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut child = local_child(dir, &listener);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut socket = listener.accept().await.unwrap().0;
+        common::read_request(&mut socket, None).await;
+        child.kill().await.unwrap();
+    })
+    .await
+    .unwrap();
+    let meta: Value = serde_json::from_slice(
+        &fs::read(transcript_path(dir).with_file_name("session.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(meta["cost_usd"].is_null(), "{meta}");
+    assert_resume_blocked(dir, &listener).await;
+}
+
+#[tokio::test]
+async fn truncated_json_leaves_cost_unknown() {
+    use tokio::io::AsyncWriteExt;
+    let home = tempdir().unwrap();
+    let d = home.path();
+    fs::create_dir(d.join(".novi")).unwrap();
+    fs::write(
+        d.join(".novi/config.json"),
+        r#"{"stream":false,"max_cost_usd":1}"#,
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let child = local_child(d, &listener);
+    let (mut sock, _) = listener.accept().await.unwrap();
+    assert_eq!(common::read_request(&mut sock, None).await["stream"], false);
+    sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 120\r\n\r\n{\"status\":\"completed\"").await.unwrap();
+    drop(sock);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!out.status.success());
+    let events = rows(&out);
+    assert!(one(&events, "result")["usage"]["cost_usd"].is_null());
+    assert!(events.iter().all(|e| e["type"] != "retry"));
+    let meta: Value = serde_json::from_slice(
+        &fs::read(transcript_path(d).with_file_name("session.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(meta["cost_usd"].is_null());
+    assert_resume_blocked(d, &listener).await;
+}
+
+#[tokio::test]
 async fn explicit_websocket_upgrade_failure_announces_http_fallback_once() {
     use tokio::{
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -271,6 +366,12 @@ async fn ctrl_c_while_waiting_flushes_one_interrupted_result() {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let home = tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    fs::create_dir(home.path().join(".novi")).unwrap();
+    fs::write(
+        home.path().join(".novi/config.json"),
+        r#"{"max_cost_usd":1}"#,
+    )
+    .unwrap();
     let mut child = local_child(home.path(), &listener);
     let out = tokio::time::timeout(std::time::Duration::from_secs(8), async {
         let mut socket = listener.accept().await.unwrap().0;
@@ -294,7 +395,40 @@ async fn ctrl_c_while_waiting_flushes_one_interrupted_result() {
     .await
     .unwrap();
     assert_eq!(out.status.code(), Some(130));
-    assert_eq!(one(&rows(&out), "result")["status"], "interrupted");
+    let result = one(&rows(&out), "result").clone();
+    assert_eq!(result["status"], "interrupted");
+    let meta: Value = serde_json::from_slice(
+        &fs::read(transcript_path(home.path()).with_file_name("session.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(meta["status"], "interrupted");
+    assert!(meta["cost_usd"].is_null());
+    assert!(result["usage"]["cost_usd"].is_null());
+    assert_resume_blocked(home.path(), &listener).await;
+}
+
+async fn assert_resume_blocked(dir: &std::path::Path, listener: &tokio::net::TcpListener) {
+    let resumed = tokio::process::Command::new(env!("CARGO_BIN_EXE_novi"))
+        .env_clear()
+        .env("HOME", dir)
+        .current_dir(dir)
+        .env(
+            "OPENAI_BASE_URL",
+            format!("http://{}/v1", listener.local_addr().unwrap()),
+        )
+        .env("NOVI_MODEL", "test-model")
+        .args(["-p", "-c", "continue"])
+        .kill_on_drop(true)
+        .output();
+    tokio::select! {
+        _ = listener.accept() => panic!("resumed with unknown cost"),
+        out = resumed => {
+            let out = out.unwrap();
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("max_cost_usd"));
+        },
+        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("resume stalled"),
+    }
 }
 
 #[tokio::test]

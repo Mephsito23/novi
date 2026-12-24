@@ -640,7 +640,11 @@ async fn stopping_a_running_command_keeps_the_editor_and_does_not_replay_it() {
     if let Ok(log) = fs::read_to_string(home.path().join("marker")) {
         assert_eq!(log, "once\n");
     }
-    assert!(req[1]["input"].to_string().contains("result unknown"));
+    let results = req[1]["input"].as_array().unwrap();
+    for (id, status) in [("a", "result unknown"), ("b", "not run")] {
+        assert!(results.iter().any(|item| item["call_id"] == id
+            && item["output"].as_str().is_some_and(|s| s.contains(status))));
+    }
     assert!(
         !transcript_path(home.path())
             .with_file_name("pending.json")
@@ -2228,7 +2232,8 @@ async fn local_image_snapshot_is_confirmed_once_and_survives_source_removal() {
         p.master,
         &[
             ("Ask novi anything", "inspect\r"),
-            ("send it to the model? [y/N]", "y\r"),
+            // The absolute temp path changes where the question wraps on Linux.
+            ("[y/N]", "y\r"),
             ("Done in", "\x04"),
         ],
     );
@@ -2245,6 +2250,12 @@ async fn local_image_snapshot_is_confirmed_once_and_survives_source_removal() {
     .await;
     let log = reader.join().unwrap();
     assert!(out.status.success(), "{log}");
+    let before_answer = log.split_once("[y/N]").unwrap().0;
+    let prompt = last_screen(&format!("{before_answer}\x1b[K")).replace('\n', "");
+    assert!(
+        prompt.contains("shot.png") && prompt.contains("send it to the model?"),
+        "{prompt}"
+    );
     let image = &req[0]["input"][0]["content"][0];
     assert!(
         image["image_url"]
@@ -3349,6 +3360,102 @@ async fn missing_key_keeps_the_unsent_message_out_of_the_journal() {
         0
     );
     assert!(!dir.path().join(".novi/config.json").exists());
+}
+
+#[tokio::test]
+async fn cancelling_an_inflight_title_leaves_cost_unknown_on_exit() {
+    use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    fs::create_dir(dir.join(".novi")).unwrap();
+    fs::write(
+        dir.join(".novi/config.json"),
+        r#"{"session_titles":"auto","max_cost_usd":1,"catalog_prefetch":false}"#,
+    )
+    .unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p = pty();
+    let mut keys = fs::File::from(p.master.try_clone().unwrap());
+    let reader = interact(p.master, &[("Ask novi anything", "first\r")]);
+    let child = Command::new(env!("CARGO_BIN_EXE_novi"))
+        .env_clear()
+        .env("HOME", dir)
+        .env("TERM", "xterm")
+        .env(
+            "OPENAI_BASE_URL",
+            format!("http://{}/v1", server.local_addr().unwrap()),
+        )
+        .current_dir(dir)
+        .stdin(p.slave.try_clone().unwrap())
+        .stderr(p.slave)
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(8), async {
+        let mut socket = server.accept().await.unwrap().0;
+        common::read_request(&mut socket, None).await;
+        let reply=complete(vec![text("answer")]);
+        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{reply}").as_bytes()).await.unwrap();
+        drop(socket);
+        let mut title = server.accept().await.unwrap().0;
+        let request=common::read_request(&mut title, None).await;
+        assert_eq!(request["tools"],serde_json::json!([]));
+        keys.write_all(b"\x04").unwrap();
+        child.wait_with_output().await.unwrap()
+    }).await.unwrap();
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    let meta: serde_json::Value = serde_json::from_slice(
+        &fs::read(transcript_path(dir).with_file_name("session.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(meta["cost_usd"].is_null(), "{meta}");
+    assert_eq!(meta["title"], "first");
+}
+
+#[tokio::test]
+async fn empty_title_still_counts_toward_budget() {
+    let dir = tempdir().unwrap();
+    let p = pty();
+    fs::create_dir(dir.path().join(".novi")).unwrap();
+    fs::write(
+        dir.path().join(".novi/config.json"),
+        r#"{"session_titles":"auto","max_cost_usd":0.02}"#,
+    )
+    .unwrap();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "first prompt\r"),
+            ("$0.020", "next prompt\r"),
+            ("max_cost_usd", "\x04"),
+        ],
+    );
+    let (out, req) = run_with(
+        dir.path(),
+        &[],
+        vec![
+            complete(vec![text("first answer")]),
+            complete(vec![text("")]),
+        ],
+        |cmd| {
+            cmd.env("TERM", "xterm")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    assert_eq!(req[1]["tools"], serde_json::json!([]));
+    let meta: serde_json::Value = serde_json::from_slice(
+        &fs::read(transcript_path(dir.path()).with_file_name("session.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(meta["cost_usd"], 0.02);
+    assert_eq!(meta["model_calls"], 2);
+    assert_eq!(meta["title"], "first prompt");
 }
 
 #[tokio::test]
@@ -5074,10 +5181,16 @@ async fn changed_session_connection_requires_explicit_consent_before_fork() {
 async fn startup_picker_cancel_starts_fresh_and_continue_prefers_interactive_history() {
     let home = tempdir().unwrap();
     let dir = home.path();
-    for (args, marker, keys) in [
-        (vec![], "Ask novi anything", "old message\r"),
-        (vec!["--resume"], "Ask novi anything", "new message\r"),
-        (vec!["-c"], "Resumed · 1 model calls", "more\r"),
+    // A recycled PTY number can otherwise select the first tab's saved session.
+    for (tab, args, marker, keys) in [
+        ("old", vec![], "Ask novi anything", "old message\r"),
+        (
+            "picker",
+            vec!["--resume"],
+            "Ask novi anything",
+            "new message\r",
+        ),
+        ("fresh", vec!["-c"], "Resumed · 1 model calls", "more\r"),
     ] {
         if args == ["-c"] {
             let (out, _) =
@@ -5093,6 +5206,7 @@ async fn startup_picker_cancel_starts_fresh_and_continue_prefers_interactive_his
         let reader = interact(p.master, &script);
         let (out, req) = run_with(dir, &args, vec![complete(vec![text("done")])], |cmd| {
             cmd.env("TERM", "xterm")
+                .env("TERM_SESSION_ID", tab)
                 .stdin(p.slave.try_clone().unwrap())
                 .stderr(p.slave);
         })

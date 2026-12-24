@@ -72,6 +72,7 @@ pub(super) fn line(out: &mut String, prefix: &str, body: &str) {
 
 pub(super) fn read(
     root: &Path,
+    skills: &[PathBuf],
     path: Option<String>,
     files: Option<Vec<String>>,
     offset: usize,
@@ -88,12 +89,26 @@ pub(super) fn read(
     );
     let mut output = Output::default();
     let out = &mut output.text;
+    let mut any_read = false;
     for name in names {
         if out.len() >= MAX_OUTPUT {
             out.push_str("[batch truncated]\n");
             break;
         }
-        let result = target(root, &name).and_then(|path| Ok((text(&path)?, path)));
+        // Skill references grant read access to that exact file, not its
+        // directory. Reject a redirected parent and never grant edit credit.
+        let skill = skills.iter().find(|p| p.as_os_str() == name.as_str());
+        let result = if let Some(path) = skill {
+            path.canonicalize()
+                .map_err(anyhow::Error::from)
+                .and_then(|actual| {
+                    ensure!(actual == *path, "skill path changed");
+                    Ok(actual)
+                })
+        } else {
+            target(root, &name)
+        }
+        .and_then(|path| Ok((text(&path)?, path)));
         let (data, path) = match result {
             Ok(pair) => pair,
             Err(err) => {
@@ -101,7 +116,10 @@ pub(super) fn read(
                 continue;
             }
         };
-        output.versions.insert(path, Sha256::digest(&data).into());
+        any_read = true;
+        if skill.is_none() {
+            output.versions.insert(path, Sha256::digest(&data).into());
+        }
         let total = data.lines().count();
         out.push_str(&format!("{name} ({total} lines)\n"));
         for (i, body) in data.lines().enumerate().skip(offset - 1) {
@@ -112,7 +130,7 @@ pub(super) fn read(
             line(out, &format!("{} | ", i + 1), body);
         }
     }
-    ensure!(!output.versions.is_empty(), "{}", out.trim_end());
+    ensure!(any_read, "{}", out.trim_end());
     Ok(output)
 }
 

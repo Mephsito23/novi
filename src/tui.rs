@@ -479,7 +479,7 @@ pub fn steer() -> Option<(usize, String)> {
     })
     .flatten()
 }
-pub fn consume_steered(indices: &[usize]) {
+pub fn consume_steered(indices: &[usize], skills: &mut Vec<std::path::PathBuf>) {
     with(|v| {
         for &index in indices {
             if let Some(item) = v.queue.get(index).filter(|item| item.custom) {
@@ -489,7 +489,7 @@ pub fn consume_steered(indices: &[usize]) {
         // Locked positions cannot be withdrawn. A rejected entry may precede an accepted one.
         for &index in indices.iter().rev() {
             if index < v.queue.len() {
-                v.queue.remove(index);
+                skills.extend(v.queue.remove(index).draft.skill_refs);
             }
         }
         v.steering = 0;
@@ -1349,7 +1349,7 @@ impl View {
                 return;
             }
             if !task.is_empty() {
-                match self.project.message(&self.editor.draft) {
+                match self.project.message(&mut self.editor.draft) {
                     Ok(Some(message)) => self.queue.push(Queued {
                         custom: self.project.custom_command(&self.editor.draft),
                         draft: self.editor.take(),

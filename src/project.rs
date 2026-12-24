@@ -43,7 +43,7 @@ pub struct Project {
     command_dirs: Vec<PathBuf>,
     instructions: Vec<(PathBuf, &'static str)>,
     skill_mode: SkillMode,
-    servers: Vec<String>,
+    pub(crate) servers: Vec<String>,
 }
 fn read(path: &Path, limit: u64) -> Result<Option<String>> {
     let meta = match path.symlink_metadata() {
@@ -157,6 +157,14 @@ impl Project {
         Ok(())
     }
 
+    pub fn skill_paths(&self) -> std::sync::Arc<[PathBuf]> {
+        self.commands
+            .values()
+            .filter(|c| c.skill && !c.manual)
+            .map(|c| c.path.clone())
+            .collect()
+    }
+
     // Like FreeHand, freeze the project background into the first user message.
     pub fn context_block(&self) -> Result<String> {
         let cwd = env::current_dir()?.canonicalize()?;
@@ -195,20 +203,26 @@ impl Project {
             .filter(|(_, c)| c.skill && !c.manual)
             .peekable();
         if skills.peek().is_some() {
-            context += "\n<skills>\nRead a skill file when the task matches its description.";
+            context += "\n<skills>\nWhen the task matches a skill, use the direct read tool with its exact SKILL.md path.";
             for (name, c) in skills {
                 context += &format!("\n- {name}: {} ({})", c.about, c.path.display());
             }
             context += "\n</skills>";
         }
         if !self.servers.is_empty() {
-            context += &format!(
-                "\n<mcp_servers>\n{:?}. Use novi mcp tools SERVER [TOOL] or novi mcp call SERVER TOOL '{{}}' via Bash.\n</mcp_servers>",
-                self.servers
-            );
+            context += &self.mcp_note();
         }
         context += "\n</context>\n\n";
         Ok(context)
+    }
+    pub fn mcp_note(&self) -> String {
+        if self.servers.is_empty() {
+            return "No MCP servers.".into();
+        }
+        format!(
+            "\n<mcp_servers>\n{:?}. Use \"$NOVI_BIN\" mcp tools SERVER [TOOL] or \"$NOVI_BIN\" mcp call SERVER TOOL '{{}}' via Bash.\n</mcp_servers>",
+            self.servers
+        )
     }
     pub fn skill_list(&self) -> String {
         let mut lines = String::new();
@@ -235,7 +249,8 @@ impl Project {
             .and_then(|name| self.commands.get(&name.to_ascii_lowercase()))
             .is_some_and(|command| !command.skill)
     }
-    pub fn message(&self, draft: &crate::tui::Draft) -> Result<Option<String>> {
+    pub fn message(&self, draft: &mut crate::tui::Draft) -> Result<Option<String>> {
+        draft.skill_refs.clear();
         let expanded = draft.expanded();
         let task = expanded.trim();
         if draft.text.starts_with('!') {
@@ -244,7 +259,7 @@ impl Project {
         if task.starts_with('/') && !draft.text.starts_with('/') {
             return Ok(Some(task.to_owned()));
         }
-        if let Some(text) = self.expand(task)? {
+        if let Some(text) = self.expand(task, &mut draft.skill_refs)? {
             return Ok(Some(text));
         }
         if draft.command().is_some() {
@@ -334,7 +349,7 @@ impl Project {
         }
         Ok(())
     }
-    pub fn expand(&self, text: &str) -> Result<Option<String>> {
+    pub fn expand(&self, text: &str, refs: &mut Vec<PathBuf>) -> Result<Option<String>> {
         let (name, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         let args = args.trim();
         let template = match name {
@@ -378,6 +393,7 @@ impl Project {
                     "skill unavailable"
                 );
                 if matches!(self.skill_mode, SkillMode::Reference) || meta.len() > 40000 {
+                    refs.push(c.path.clone());
                     notes.push(format!(
                         "Use the `{}` skill: read {:?} first and follow it.",
                         &name[1..],

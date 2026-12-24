@@ -47,7 +47,7 @@ struct Cli {
     model: Option<String>,
     #[command(flatten)]
     overrides: Overrides,
-    /// Continue the latest session here (interactive sessions in the TUI); start fresh if none
+    /// Continue here (interactive: prefer this tab's session, skip busy ones without a task or --fork)
     #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
     cont: bool,
     /// Resume a unique ID or prefix, or pick from this directory
@@ -78,8 +78,9 @@ enum Command {
     Status,
     /// List or manage saved sessions locally, without calling a model
     Sessions(Sessions),
-    /// Serve one ACP v1 text session over stdio in this directory
+    /// Serve ACP v1 sessions over stdio in this directory
     Acp {
+        /// Allow native tools, unsandboxed Bash and client-supplied MCP servers
         #[arg(long)]
         yes: bool,
     },
@@ -378,6 +379,8 @@ struct Console {
     terminal: bool,
     max_turns: usize,
     active: Option<Agent>,
+    #[cfg(unix)]
+    broker: crate::extensions::mcp::acp::Broker,
     pending: Option<Session>,
     project: crate::project::Project,
     initial_model: Option<String>,
@@ -460,6 +463,8 @@ impl Console {
     }
     fn switch(&mut self, session: Session, mut config: Config) -> Result<()> {
         config.progress_updates.get_or_insert(self.interactive);
+        #[cfg(unix)]
+        let broker = crate::extensions::mcp::acp::Broker::default().with_globals(&session.info)?;
         self.active = Some(Agent::new(
             session,
             config,
@@ -469,6 +474,10 @@ impl Console {
             self.ui,
             &self.project,
         )?);
+        #[cfg(unix)]
+        {
+            self.broker = broker;
+        }
         self.pending = None;
         Ok(())
     }
@@ -530,17 +539,7 @@ impl Console {
         }
     }
 
-    async fn resume(&mut self, id: &str, fork: bool) -> Result<()> {
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|a| a.session.info.id == id)
-            || self.pending.as_ref().is_some_and(|s| s.info.id == id)
-        {
-            self.ui.notice("Already in this session");
-            return Ok(());
-        }
-        let session = Session::open(id)?;
+    async fn resume(&mut self, session: Session, fork: bool) -> Result<()> {
         let source = session.info.id.clone();
         if self.interactive
             && session.info.interactive == Some(true)
@@ -716,7 +715,11 @@ impl Console {
                     Some(arg.to_owned())
                 };
                 if let Some(id) = id {
-                    self.resume(&id, false).await?;
+                    if current.is_some_and(|s| s.info.id == id) {
+                        self.ui.notice("Already in this session");
+                    } else {
+                        self.resume(Session::open(&id)?, false).await?;
+                    }
                 }
             }
             "/fork" | "/branch" => {
@@ -843,7 +846,11 @@ impl Console {
             tui::shell_output(output);
             return Ok(());
         }
-        self.agent()?.shell(cmd).await
+        self.agent()?;
+        let task = self.active.as_mut().context("missing agent")?.shell(cmd);
+        #[cfg(unix)]
+        let task = Box::pin(self.broker.during(task));
+        task.await
     }
     fn agent(&mut self) -> Result<&mut Agent> {
         if self.active.is_none() {
@@ -862,7 +869,10 @@ impl Console {
         let agent = self.active.as_mut().context("missing agent")?;
         let mut task = task.to_owned();
         loop {
-            agent.submit(&task, &draft).await?;
+            let turn = agent.submit(&task, &draft);
+            #[cfg(unix)]
+            let turn = Box::pin(self.broker.during(turn));
+            turn.await?;
             let queued = tui::queued();
             if queued.is_empty() {
                 return Ok(());
@@ -1115,6 +1125,8 @@ async fn conversation(
     let project = crate::project::Project::load(args.trust_project)?;
     tui::project(&project);
     let mut console = Console {
+        #[cfg(unix)]
+        broker: Default::default(),
         interactive: tui::active() || terminal && args.task.is_empty(),
         project,
         initial_model: args.model.clone(),
@@ -1131,29 +1143,43 @@ async fn conversation(
     if let Some(model) = &console.model {
         tui::reset_image_budget(Some(model))?;
     }
-    let selected = if let Some(id) = args.resume {
-        match id {
+    let mut tab = None;
+    if console.interactive {
+        match session::terminal_history() {
+            Ok(history) => tab = history,
+            Err(e) => ui.notice(&format!("Tab history unavailable: {e}")),
+        }
+    }
+    if let Some(id) = args.resume {
+        let id = match id {
             Some(id) => Some(id),
             None => {
                 ensure!(terminal, "--resume requires an ID without a terminal");
                 pick(ui, None).await?
             }
+        };
+        if let Some(id) = id {
+            console.resume(Session::open(&id)?, args.fork).await?;
         }
     } else if args.cont {
-        let latest = session::list(false, false)?
-            .into_iter()
-            .find(|i| !console.interactive || i.interactive != Some(false));
-        if latest.is_none() {
+        let preferred = tab.as_ref().and_then(|(_, last)| last.as_deref());
+        let skip_busy = console.interactive && args.task.is_empty() && !args.fork;
+        let (latest, skipped) = Session::latest(console.interactive, preferred, skip_busy)?;
+        if let Some(session) = latest {
+            console.resume(session, args.fork).await?;
+            if skipped {
+                ui.notice("Skipped busy sessions; resumed the most recent available session.");
+            }
+        } else {
             ensure!(!args.fork, "no previous session in this directory to fork");
-            ui.notice("No earlier session in this directory; starting a new one.");
+            ui.notice(if skipped {
+                "All sessions here are in use; starting a new one."
+            } else {
+                "No earlier session in this directory; starting a new one."
+            });
         }
-        latest.map(|s| s.id)
-    } else {
-        None
-    };
-    if let Some(id) = selected {
-        console.resume(&id, args.fork).await?;
-    } else if console.interactive {
+    }
+    if console.interactive && console.active.is_none() && console.pending.is_none() {
         console.pending = Some(Session::reserve(true)?);
     }
     if !tui::active() && (!args.task.is_empty() || !terminal) {
@@ -1165,19 +1191,31 @@ async fn conversation(
             args.task.join(" ")
         };
         ensure!(!task.trim().is_empty(), "no task given; see novi --help");
-        let task = console.project.expand(&task)?.unwrap_or(task);
-        return console.send(&task, tui::Draft::default()).await;
+        let mut draft = tui::Draft::default();
+        let task = console
+            .project
+            .expand(&task, &mut draft.skill_refs)?
+            .unwrap_or(task);
+        return console.send(&task, draft).await;
     }
     let mut warmed = std::collections::HashSet::new();
     let mut first = (!args.task.is_empty()).then(|| args.task.join(" "));
     loop {
-        if let Some(agent) = &mut console.active {
-            agent
-                .session
-                .notify_start(Some(&agent.model.config.hooks))
-                .await?;
-        } else if let Some(session) = &mut console.pending {
-            session.notify_start(None).await?;
+        let current = match &mut console.active {
+            Some(agent) => Some((&mut agent.session, Some(&agent.model.config.hooks))),
+            None => console.pending.as_mut().map(|s| (s, None)),
+        };
+        if let Some((session, hooks)) = current {
+            if let Some((path, last)) = &mut tab
+                && !session.reserved()
+                && last.as_ref() != Some(&session.info.id)
+            {
+                if let Err(e) = session::write(path, session.info.id.as_bytes()) {
+                    ui.notice(&format!("Remembering session for this tab: {e}"));
+                }
+                *last = Some(session.info.id.clone());
+            }
+            session.notify_start(hooks).await?;
         }
         if let Some(ui) = tui::take_theme() {
             console.ui = ui;
@@ -1192,7 +1230,7 @@ async fn conversation(
             tui::project(&console.project);
         }
         let ui = console.ui;
-        let draft = if let Some(input) = first.take() {
+        let mut draft = if let Some(input) = first.take() {
             match tui::first_message(input) {
                 Ok(line) => {
                     if let Err(e) = session::remember_input(&line.history_text()) {
@@ -1279,7 +1317,7 @@ async fn conversation(
             }
             tui::project(&console.project);
         }
-        let expanded = match console.project.message(&draft) {
+        let expanded = match console.project.message(&mut draft) {
             Ok(x) => x,
             Err(e) => {
                 tui::line!("{}", clean(&format!("{e:#}")));

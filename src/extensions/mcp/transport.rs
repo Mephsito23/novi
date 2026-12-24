@@ -43,6 +43,8 @@ enum Transport {
 pub(super) struct Client {
     transport: Transport,
     id: u64,
+    // Literal ACP settings can overlap protocol identifiers (e.g. LOG_LEVEL=info).
+    settings: Vec<String>,
     secrets: Vec<String>,
 }
 
@@ -75,10 +77,50 @@ fn scrub(data: &mut Value, secrets: &[String]) {
         _ => {}
     }
 }
+fn scrub_annotations(data: &mut Value, settings: &[String]) {
+    match data {
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|v| scrub_annotations(v, settings)),
+        Value::Object(map) => {
+            for (key, value) in map {
+                match key.as_str() {
+                    "description" | "title" | "default" | "examples" | "_meta" => {
+                        scrub(value, settings)
+                    }
+                    // Property names can themselves be schema keywords such as `title`.
+                    "properties" | "patternProperties" | "dependentSchemas" | "$defs"
+                    | "definitions" => {
+                        if let Some(fields) = value.as_object_mut() {
+                            for field in fields.values_mut() {
+                                scrub_annotations(field, settings);
+                            }
+                        }
+                    }
+                    _ => scrub_annotations(value, settings),
+                }
+            }
+        }
+        _ => {}
+    }
+}
 impl Client {
     pub(super) async fn open(server: &Server) -> Result<Self> {
+        Self::connect(server, false).await
+    }
+    pub(super) async fn connect(server: &Server, literal: bool) -> Result<Self> {
+        let resolve = |raw: &str, secrets: &mut Vec<String>| {
+            if literal {
+                Ok(raw.to_owned())
+            } else {
+                expand(raw, Some(secrets))
+            }
+        };
         let mut secrets = vec![];
+        let mut settings = Vec::new();
         let transport = match server {
+            #[cfg(unix)]
+            Server::Session(_) => bail!("expected a direct MCP server"),
             Server::Stdio {
                 command,
                 args,
@@ -92,14 +134,31 @@ impl Client {
                     cmd.current_dir(dir);
                 }
                 for (name, raw) in env {
-                    let value = expand(raw, Some(&mut secrets))?;
+                    let value = resolve(raw, &mut secrets)?;
                     let key = name.to_ascii_uppercase();
-                    if !value.is_empty()
-                        && ["KEY", "SECRET", "TOKEN", "PASSWORD", "AUTH", "CREDENTIAL"]
-                            .iter()
-                            .any(|s| key.contains(s))
-                    {
-                        secrets.push(value.clone());
+                    if !value.is_empty() {
+                        if [
+                            "KEY",
+                            "SECRET",
+                            "TOKEN",
+                            "AUTH",
+                            "CREDENTIAL",
+                            "COOKIE",
+                            "PASS",
+                            "PRIVATE",
+                        ]
+                        .iter()
+                        .any(|s| key.contains(s))
+                        {
+                            secrets.push(value.clone());
+                        } else if literal
+                            && !matches!(
+                                value.to_ascii_lowercase().as_str(),
+                                "0" | "1" | "true" | "false" | "on" | "off" | "yes" | "no"
+                            )
+                        {
+                            settings.push(value.clone());
+                        }
                     }
                     cmd.env(name, value);
                 }
@@ -123,7 +182,7 @@ impl Client {
                     .build()?;
                 let mut headers = HeaderMap::new();
                 for (key, raw) in configured {
-                    let expanded = expand(raw, Some(&mut secrets))?;
+                    let expanded = resolve(raw, &mut secrets)?;
                     let mut value = HeaderValue::from_str(&expanded)?;
                     if let Some((_, token)) = expanded.split_once(' ')
                         && key.eq_ignore_ascii_case("authorization")
@@ -149,9 +208,12 @@ impl Client {
         };
         secrets.sort_unstable_by_key(|s| std::cmp::Reverse(s.len()));
         secrets.dedup();
+        settings.sort_unstable_by_key(|s| std::cmp::Reverse(s.len()));
+        settings.dedup();
         let mut client = Self {
             transport,
             id: 0,
+            settings,
             secrets,
         };
         let initialize = json!({
@@ -205,12 +267,14 @@ impl Client {
         };
         if !reply["error"].is_null() {
             scrub(&mut reply["error"], &self.secrets);
+            scrub(&mut reply["error"], &self.settings);
             bail!("MCP {method} failed: {}", detail(&reply["error"]));
         }
         ensure!(reply["result"].is_object(), "missing MCP {method} result");
         Ok(reply["result"].take())
     }
     pub(super) async fn run(&mut self, call: Option<(&str, Value)>) -> Result<Value> {
+        let is_call = call.is_some();
         let mut data = if let Some((name, args)) = call {
             self.rpc("tools/call", json!({"name":name,"arguments":args}))
                 .await?
@@ -245,6 +309,14 @@ impl Client {
             json!({"tools":tools})
         };
         scrub(&mut data, &self.secrets);
+        if !self.settings.is_empty() {
+            if is_call {
+                scrub(&mut data, &self.settings);
+            } else {
+                // Preserve tool names, property keys, required lists and schema types.
+                scrub_annotations(&mut data, &self.settings);
+            }
+        }
         Ok(data)
     }
 }

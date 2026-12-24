@@ -468,6 +468,11 @@ async fn hook_blocks_execution_even_with_yes() {
     assert!(out.status.success());
     assert!(!dir.join("forbidden").exists());
     assert!(req[1]["input"].to_string().contains("pre_bash rejected"));
+    let meta: Value = serde_json::from_slice(
+        &fs::read(transcript_path(dir).with_file_name("session.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(meta["tool_calls"], 0);
     assert!(
         fs::read_to_string(dir.join("receipt"))
             .unwrap()
@@ -955,6 +960,175 @@ async fn magpie_skill_links_are_scoped_to_user_skills_and_the_library() {
     );
     assert!(task.contains("shared body"), "{task}");
     assert!(!task.contains("outside body") && !task.contains("projectlink body"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn first_shared_shell_has_session_mcp_binding() {
+    let home = tempdir().unwrap();
+    write_config(
+        home.path(),
+        json!({"mcp_servers":{"demo":{"command":"/bin/true","env":{"OPT":"${DEMO_VALUE}"}}}}),
+    );
+    let pty = nix::pty::openpty(None, None).unwrap();
+    let mut master = fs::File::from(pty.master);
+    writeln!(master, "!\"$NOVI_BIN\" mcp list\n/exit").unwrap();
+    let (out, _) = run_with(home.path(), &[], vec![], |cmd| {
+        cmd.stdin(pty.slave.try_clone().unwrap()).stderr(pty.slave);
+    })
+    .await;
+    assert!(out.status.success(), "{out:?}");
+    let saved: Value =
+        serde_json::from_slice(&fs::read(transcript_path(home.path())).unwrap()).unwrap();
+    let output = saved["items"][0]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        output.contains("demo") && output.contains("[exit 0,"),
+        "{output}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn global_mcp_resolves_variables_outside_bash() {
+    let home = tempdir().unwrap();
+    let script = r#"test "$OPT" = local-fixture || exit 1
+read init
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}'
+read ready; read tools
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ping","description":"local-fixture"}]}}'"#;
+    write_config(
+        home.path(),
+        json!({"mcp_servers":{"demo":{"command":"/bin/sh","args":["-c",script],"env":{"OPT":"${DEMO_VALUE}"}}}}),
+    );
+    let cmd = r#"test -z "${DEMO_VALUE+x}" && "$NOVI_BIN" mcp tools demo"#;
+    let (out, req) = run_with(
+        home.path(),
+        &["--yes", "inspect"],
+        vec![
+            complete(vec![call("tools", cmd)]),
+            complete(vec![text("done")]),
+        ],
+        |cmd| {
+            cmd.env("DEMO_VALUE", "local-fixture");
+        },
+    )
+    .await;
+    assert!(out.status.success());
+    let output = req[1]["input"][2]["output"].as_str().unwrap();
+    assert!(
+        output.contains("ping") && output.contains("[redacted]"),
+        "{output}"
+    );
+    assert!(!req[1].to_string().contains("local-fixture"));
+}
+
+#[tokio::test]
+async fn manual_reference_is_readable_only_on_explicit_invocation() {
+    let home = tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    fs::create_dir(&repo).unwrap();
+    write_config(&root, json!({"skill_mode":"reference"}));
+    let file = root.join(".novi/skills/demo/SKILL.md");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(
+        &file,
+        "---\ndisable-model-invocation: true\n---\nmanual body",
+    )
+    .unwrap();
+    for (id, args, allowed) in [
+        ("a", vec!["--yes", "/demo check"], true),
+        ("b", vec!["--yes", "-c", "again"], false),
+        ("c", vec!["--yes", "-c", "use /demo now"], true),
+    ] {
+        if id == "c" {
+            fs::write(root.join(".novi/config.json"), "{}").unwrap();
+            fs::write(
+                &file,
+                format!(
+                    "---\ndisable-model-invocation: true\n---\nmanual body\n{}",
+                    "x".repeat(40000)
+                ),
+            )
+            .unwrap();
+        }
+        let read = json!({"type":"function_call","call_id":id,"name":"read","arguments":json!({"path":file}).to_string()});
+        let (out, req) = run_with(
+            &root,
+            &args,
+            vec![complete(vec![read]), complete(vec![text("ok")])],
+            |cmd| {
+                cmd.current_dir(&repo);
+            },
+        )
+        .await;
+        assert!(out.status.success());
+        let result = req[1]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["type"] == "function_call_output" && i["call_id"] == id)
+            .unwrap();
+        assert_eq!(
+            result["output"].as_str().unwrap().contains("manual body"),
+            allowed,
+            "{result}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn session_read_accepts_only_discovered_skill_paths_outside_project() {
+    let home = tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    let skill = root.join(".novi/skills/demo/SKILL.md");
+    let other = root.join("other/SKILL.md");
+    let hidden = root.join(".novi/skills/hidden/SKILL.md");
+    fs::create_dir(&repo).unwrap();
+    for (path, body) in [
+        (&skill, "approved body"),
+        (&other, "unlisted body"),
+        (
+            &hidden,
+            "---\ndisable-model-invocation: true\n---\nmanual body",
+        ),
+    ] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+    let read = json!({"type":"function_call", "call_id":"skill", "name":"read",
+        "arguments":json!({"files":[skill,other,hidden]}).to_string()});
+    let (out, req) = run_with(
+        &root,
+        &["--yes", "inspect"],
+        vec![complete(vec![read]), complete(vec![text("ok")])],
+        |cmd| {
+            cmd.current_dir(&repo);
+        },
+    )
+    .await;
+    assert!(out.status.success());
+    assert!(
+        req[0]["input"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(skill.to_str().unwrap())
+    );
+    let result = req[1]["input"][2]["output"].as_str().unwrap();
+    assert!(result.contains("approved body"), "{result}");
+    assert!(!result.contains("unlisted body") && !result.contains("manual body"));
+    assert!(result.contains("project-relative"));
+    let (out, _) = run_with(
+        &root,
+        &["tool", "read", skill.to_str().unwrap()],
+        vec![],
+        |cmd| {
+            cmd.current_dir(&repo);
+        },
+    )
+    .await;
+    assert!(!out.status.success() && out.stdout.is_empty());
 }
 
 #[tokio::test]

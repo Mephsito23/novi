@@ -5,7 +5,11 @@ mod search;
 mod symbols;
 
 use super::Agent;
-use crate::{bash, model::cache::Cache};
+use crate::{
+    bash,
+    cli::events,
+    model::{Turn, cache::Cache},
+};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -298,7 +302,12 @@ struct Output {
 }
 
 impl Request {
-    fn prepare(self, image_limit: usize, stopped: impl Fn() -> bool) -> Result<Output> {
+    fn prepare(
+        self,
+        image_limit: usize,
+        skills: &[PathBuf],
+        stopped: impl Fn() -> bool,
+    ) -> Result<Output> {
         let root = env::current_dir()?.canonicalize()?;
         match self {
             Self::Symbols {
@@ -324,6 +333,7 @@ impl Request {
                 limit,
             } => files::read(
                 &root,
+                skills,
                 path,
                 files,
                 offset.unwrap_or(1),
@@ -409,7 +419,7 @@ impl Tool {
     pub(crate) fn run(self) -> Result<()> {
         use std::io::{self, IsTerminal, Write};
         // Only read-only variants are exposed by clap. Never commit or export session state.
-        let output = self.request.prepare(0, || false)?;
+        let output = self.request.prepare(0, &[], || false)?;
         eprint!("{}", output.notes);
         let mut text = bash::redact_output(&output.text);
         let mut stdout = io::stdout().lock();
@@ -425,11 +435,16 @@ impl Tool {
     }
 }
 
-async fn native(request: Request, image_limit: usize, versions: &mut Versions) -> Result<Output> {
+async fn native(
+    request: Request,
+    image_limit: usize,
+    skills: std::sync::Arc<[PathBuf]>,
+    versions: &mut Versions,
+) -> Result<Output> {
     // Dropping the receiver stops long walks. Only this task can commit a staged change.
     let (send, recv) = tokio::sync::oneshot::channel();
     tokio::task::spawn_blocking(move || {
-        let result = request.prepare(image_limit, || send.is_closed());
+        let result = request.prepare(image_limit, &skills, || send.is_closed());
         let _ = send.send(result);
     });
     let result = tokio::time::timeout(Duration::from_secs(120), recv)
@@ -445,12 +460,58 @@ async fn native(request: Request, image_limit: usize, versions: &mut Versions) -
 }
 
 impl Agent {
-    pub(super) async fn invoke(
+    pub(super) async fn run_tools(
+        &mut self,
+        turn: &mut Turn,
+        mut cache: Option<Cache>,
+        steered: &[usize],
+    ) -> Result<()> {
+        self.session.checkpoint(&turn.items, None)?;
+        crate::tui::consume_steered(steered, &mut self.turn_skills);
+        let mut images = Vec::new();
+        for &index in &turn.calls {
+            let call = &turn.items[index];
+            events::tool_start(call, &self.model)?;
+            let display = ToolDisplay::new(call, self.model.config.key.as_deref());
+            let output = self
+                .invoke(call, &display, &mut cache, &mut images, &turn.items)
+                .await?;
+            let output = self.model.redact(output);
+            if crate::tui::active() {
+                crate::tui::tool(display, &output);
+            } else {
+                self.ui.result(&output, Some(&display));
+            }
+            let file = bash::archive(&self.session.transcript.dir, &output);
+            let output = bash::truncate_middle(
+                output,
+                self.model.config.tool_output_max_chars,
+                file.as_deref(),
+            );
+            events::tool_end(&output)?;
+            let mut result = json!({
+                "type": "function_call_output",
+                "call_id": call["call_id"],
+                "output": output
+            });
+            if let Some(name) = file {
+                result["output_file"] = name.into();
+            }
+            turn.items.push(result);
+            self.session.checkpoint(&turn.items, None)?;
+        }
+        // Keep all tool results adjacent, including for Chat and Anthropic.
+        turn.items.extend(images);
+        Ok(())
+    }
+
+    async fn invoke(
         &mut self,
         call: &Value,
         display: &ToolDisplay,
         cache: &mut Option<Cache>,
         images: &mut Vec<Value>,
+        batch: &[Value],
     ) -> Result<String> {
         let name = call["name"].as_str().unwrap_or_default();
         if definition(name).is_none() {
@@ -521,11 +582,16 @@ impl Agent {
                 ));
             }
         }
+        // Only this call can have side effects if the batch is interrupted.
+        self.session.checkpoint(batch, call["call_id"].as_str())?;
         let commands = if name == "bash" {
             bash::command_names(&command, cfg.key.as_deref())
         } else {
             Vec::new()
         };
+        self.session.info.tool_calls = self.session.info.tool_calls.saturating_add(1);
+        crate::tui::session_status(&self.session.info, cfg);
+        crate::cli::events::usage(&self.session.info);
         if let Err(e) = self.session.info.record_tool(&cfg.model, name, commands) {
             crate::tui::line!("novi: could not save tool usage: {e}");
         }
@@ -545,7 +611,20 @@ impl Agent {
                     )
                 })
         } else {
-            let run = native(request, cfg.image_limit, &mut self.versions);
+            let run = native(
+                request,
+                cfg.image_limit,
+                if name == "read" && !self.turn_skills.is_empty() {
+                    self.skill_paths
+                        .iter()
+                        .chain(&self.turn_skills)
+                        .cloned()
+                        .collect()
+                } else {
+                    self.skill_paths.clone()
+                },
+                &mut self.versions,
+            );
             let result = self
                 .ui
                 .activity(display.activity())

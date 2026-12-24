@@ -6,7 +6,7 @@ Use `bash` first when one command feeds another: pipelines, loops and conditiona
 
 For standalone project operations, call native tools directly. They run in-process with bounded output. Group independent calls in one response rather than scripting them just to batch work. Wait for results before making dependent calls.
 
-Use project-relative paths for both direct calls and Bash helpers. Choose by task:
+Use project-relative paths for both direct calls and Bash helpers. Only the direct `read` tool also accepts exact SKILL.md paths listed in the skill context or referenced by a user-invoked skill; these reads do not authorize edits. Choose by task:
 
 - Find paths: `glob` or `nglob PATTERN [PATH]` instead of `find`, `ls` or `rg --files`.
 - Find text or regex matches: `search` or `nsearch PATTERN [PATH]` instead of `rg` or `grep` on files. Request context when it saves a read.

@@ -121,6 +121,49 @@ async fn same_home_separates_project_directories_and_continue_uses_latest() {
 }
 
 #[tokio::test]
+async fn interactive_continue_prefers_this_tab_and_skips_busy_sessions() {
+    async fn tab(dir: &Path, name: &str, args: &[&str], input: &str) -> Output {
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let mut master = fs::File::from(pty.master);
+        writeln!(master, "{input}\n/exit").unwrap();
+        run_with(dir, args, vec![], |cmd| {
+            cmd.env("TERM_SESSION_ID", name)
+                .stdin(pty.slave.try_clone().unwrap())
+                .stderr(pty.slave);
+        })
+        .await
+        .0
+    }
+
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    ok(tab(dir, "one", &[], "/rename A").await);
+    ok(tab(dir, "two", &[], "/rename B").await);
+    let rows = list(dir);
+    assert_eq!(rows[0]["title"], "B");
+    ok(tab(dir, "one", &["-c"], "/rename A1").await);
+    assert_eq!(list(dir)[1]["title"], "A1");
+
+    let lock = |row: &Value| {
+        let id = row["id"].as_str().unwrap();
+        let file = fs::File::open(dir.join(".novi/sessions").join(id)).unwrap();
+        file.try_lock().unwrap();
+        file
+    };
+    let _busy = lock(&rows[0]);
+    ok(tab(dir, "new", &["--continue"], "/rename A2").await);
+    assert_eq!(list(dir)[1]["title"], "A2");
+    let fork = tab(dir, "two", &["-c", "--fork"], "").await;
+    assert!(!fork.status.success());
+    fails(local(dir, &["-p", "-c", "task"]), "session in use");
+
+    let _other = lock(&rows[1]);
+    ok(tab(dir, "two", &["-c"], "/rename C").await);
+    assert_eq!(list(dir).len(), 3);
+    assert_eq!(list(dir)[0]["title"], "C");
+}
+
+#[tokio::test]
 async fn fork_rename_export_trash_and_restore_preserve_source() {
     let home = tempdir().unwrap();
     let dir = home.path();
@@ -281,6 +324,90 @@ async fn interrupted_batch_preserves_completed_calls_and_never_runs_missing_ones
     assert_eq!(outputs[1]["call_id"], "two");
     assert!(outputs[1]["output"].as_str().unwrap().contains("unknown"));
     assert!(!path.exists() && !dir.join("marker").exists());
+}
+
+#[tokio::test]
+async fn recovery_only_appends_missing_journal_records() {
+    for (written, legacy) in (0..=3).flat_map(|n| [(n, false), (n, true)]) {
+        let home = tempdir().unwrap();
+        let dir = home.path();
+        ok(run(dir, &["first"], vec![complete(vec![text("saved")])])
+            .await
+            .0);
+        let path = transcript_path(dir);
+        let items = [
+            text("batch note"),
+            call("save-1", "touch marker"),
+            json!({"type":"function_call_output","call_id":"save-1","output":"fixture-output"}),
+        ];
+        let mut journal = fs::OpenOptions::new()
+            .append(true)
+            .open(path.with_file_name("history.jsonl"))
+            .unwrap();
+        let mut pending = json!({"items":items,"running":null});
+        if !legacy {
+            pending["journal_start"] = journal.metadata().unwrap().len().into();
+        }
+        fs::write(path.with_file_name("pending.json"), pending.to_string()).unwrap();
+        for mut item in items.into_iter().take(written) {
+            item["recorded_at"] = json!("2026-12-24T00:00:00Z");
+            writeln!(journal, "{item}").unwrap();
+        }
+        drop(journal);
+        let (out, req) = run(
+            dir,
+            &["-p", "-c", "--yes", "next"],
+            vec![complete(vec![text("ok")])],
+        )
+        .await;
+        ok(out);
+        assert!(!dir.join("marker").exists());
+        assert!(!path.with_file_name("pending.json").exists());
+        let id = path
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let export = ok(local(dir, &["sessions", "export", id]));
+        let history = fs::read_to_string(path.with_file_name("history.jsonl")).unwrap();
+        for content in [req[0]["input"].to_string(), history, export] {
+            for part in ["saved", "batch note", "touch marker", "fixture-output"] {
+                assert_eq!(content.matches(part).count(), 1, "{written}: {content}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn recovery_preserves_a_conflicting_journal_and_checkpoint() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    ok(run(dir, &["first"], vec![complete(vec![text("saved")])])
+        .await
+        .0);
+    let path = transcript_path(dir);
+    let journal = path.with_file_name("history.jsonl");
+    let pending = path.with_file_name("pending.json");
+    let history = fs::read(&journal).unwrap();
+    let checkpoint = json!({
+        "items":[call("pending", "touch marker")], "running":"pending",
+        "journal_start":history.len()
+    })
+    .to_string();
+    fs::write(&pending, &checkpoint).unwrap();
+    for changed in [
+        Vec::new(),
+        [history.as_slice(), b"{\"note\":\"other\"}\n"].concat(),
+    ] {
+        fs::write(&journal, &changed).unwrap();
+        let (out, _) = run(dir, &["-c", "next"], vec![]).await;
+        fails(out, "during tool batch");
+        assert_eq!(fs::read(&journal).unwrap(), changed);
+        assert_eq!(fs::read_to_string(&pending).unwrap(), checkpoint);
+        assert!(!dir.join("marker").exists());
+    }
 }
 
 #[tokio::test]
