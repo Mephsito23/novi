@@ -51,6 +51,27 @@ impl ProcessGroup {
                     Ok(())
                 });
             }
+            // macOS can write malloc diagnostics to inherited fd 2 inside fork,
+            // before std installs the child's pipes. Cover only synchronous spawn,
+            // including background TUI tasks that don't inherit the VIEW task-local.
+            #[cfg(target_os = "macos")]
+            if crossterm::terminal::is_raw_mode_enabled()? {
+                use rustix::stdio::dup2_stderr;
+                use std::os::fd::{AsFd, OwnedFd};
+
+                struct Restore(OwnedFd);
+                impl Drop for Restore {
+                    fn drop(&mut self) {
+                        let _ = rustix::io::retry_on_intr(|| dup2_stderr(&self.0));
+                    }
+                }
+
+                let stderr = std::io::stderr().lock();
+                let saved = stderr.as_fd().try_clone_to_owned()?;
+                dup2_stderr(std::fs::File::create("/dev/null")?)?;
+                let _restore = Restore(saved);
+                return Ok(Self(cmd.spawn()?));
+            }
             Ok(Self(cmd.spawn()?))
         }
         #[cfg(windows)]
@@ -462,6 +483,57 @@ EOF
             command_names(script, Some("unit-secret")),
             ["cat", "grep", "head", "echo", "pwd", "cat", "build.sh"]
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn tui_keeps_fork_diagnostics_off_screen_but_captures_command_errors() {
+        // Isolate the process-wide atfork handler and raw mode from the test runner.
+        if env::var_os("NOVI_TEST_FORK_CHILD").is_none() {
+            let pty = nix::pty::openpty(None, None).unwrap();
+            let result = std::process::Command::new(env::current_exe().unwrap())
+                .args(["--exact", "bash::tests::tui_keeps_fork_diagnostics_off_screen_but_captures_command_errors", "--nocapture"])
+                .env_clear()
+                .env("NOVI_TEST_FORK_CHILD", "1")
+                .stdin(pty.slave)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            assert_eq!(String::from_utf8_lossy(&result.stderr), "restored\n");
+            return;
+        }
+
+        extern "C" fn diagnostic() {
+            // SAFETY: write is async-signal-safe and the buffer is static.
+            let msg = b"fork warning\n";
+            unsafe { nix::libc::write(2, msg.as_ptr().cast(), msg.len()) };
+        }
+        crossterm::terminal::enable_raw_mode().unwrap();
+        // SAFETY: the callback lives for this process and only calls write(2).
+        assert_eq!(
+            unsafe { nix::libc::pthread_atfork(None, None, Some(diagnostic)) },
+            0
+        );
+        let mut group = ProcessGroup::spawn(
+            Command::new("/bin/bash")
+                .args(["-c", "echo error >&2"])
+                .stderr(Stdio::piped()),
+        )
+        .unwrap();
+        let mut text = String::new();
+        group
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut text)
+            .await
+            .unwrap();
+        assert!(group.0.wait().await.unwrap().success());
+        assert_eq!(text, "error\n");
+        assert!(ProcessGroup::spawn(&mut Command::new("/nonexistent/novi")).is_err());
+        // The disposable PTY closes with this subprocess.
+        eprintln!("restored");
     }
 
     #[tokio::test]

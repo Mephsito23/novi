@@ -180,9 +180,9 @@ pub fn active() -> bool {
 }
 pub(crate) const PROMPT_GUIDE: &str = " │ ";
 
-pub fn prompt(rendered: String) {
+pub fn prompt(rendered: String, user: bool) {
     if active() {
-        with(|v| v.screen.prompt(rendered));
+        with(|v| v.screen.prompt(rendered, user));
     } else {
         line!("{rendered}");
     }
@@ -488,7 +488,7 @@ pub fn consume_steered(indices: &[usize], skills: &mut Vec<std::path::PathBuf>) 
     with(|v| {
         for &index in indices {
             if let Some(item) = v.queue.get(index).filter(|item| item.custom) {
-                v.screen.prompt(v.ui.user_text(item.display()));
+                v.screen.prompt(v.ui.user_text(item.display()), true);
             }
         }
         // Locked positions cannot be withdrawn. A rejected entry may precede an accepted one.
@@ -1531,6 +1531,7 @@ impl View {
         if let Some(query) = &mut self.screen.find {
             match key.code {
                 Key::Esc => self.screen.find_text(None),
+                Key::Tab => self.screen.toggle_find_scope(),
                 Key::Char('c') if ctrl => self.screen.find_text(None),
                 Key::Char('f') if ctrl => {
                     self.screen.find_step(true);
@@ -2086,7 +2087,12 @@ impl View {
             return p.draw(ui, &mut self.screen, width, height);
         }
         if let Some(query) = &self.screen.find {
-            let search = fit(&format!(" ⌕ Search: {query}"), width - 1);
+            let scope = if self.screen.user_only {
+                "Your messages"
+            } else {
+                "Search"
+            };
+            let search = fit(&format!(" ⌕ {scope}: {query}"), width - 1);
             let x = search.width();
             return self.screen.draw(
                 vec![
@@ -2094,7 +2100,13 @@ impl View {
                     search,
                     rule,
                     self.footer
-                        .layout(ui, width, busy, Some("Type to find · Esc close"), false)
+                        .layout(
+                            ui,
+                            width,
+                            busy,
+                            Some("Tab your messages · Type to find · Esc close"),
+                            false,
+                        )
                         .0,
                 ],
                 1,

@@ -475,7 +475,8 @@ async fn new_session_restores_welcome_and_separates_first_message() {
     assert_eq!(out.stdout, b"ok\n");
     assert!(log.matches("novi  v").count() >= 3);
     let screen = last_screen(&log);
-    let (welcome, _) = screen.split_once(" › hello").unwrap();
+    let (welcome, _) = screen.split_once(" ╭─ You ─").unwrap();
+    assert!(screen.contains(" │ hello "));
     assert!(welcome.contains("⢀⢆    ⢀⠖⢲") && welcome.contains("⠳⠤⠃   ⠘⠎"));
     assert!(welcome.contains("Tools · ask before running") && welcome.contains("test-model"));
     assert_eq!(welcome.lines().last(), Some(""), "{welcome}");
@@ -1373,8 +1374,8 @@ async fn streamed_reply_leaves_open_tool_rows_and_reading_position_intact() {
     use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
     let home = tempdir().unwrap();
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    // Leave room for the open tool and ten reply rows before the page scrolls.
-    let p = pty_rows(38);
+    // Leave room for the framed prompt, open tool and ten reply rows before scrolling.
+    let p = pty_rows(40);
     let child = Command::new(env!("CARGO_BIN_EXE_novi"))
         .env_clear()
         .env("TERM", "xterm-256color")
@@ -1397,9 +1398,9 @@ async fn streamed_reply_leaves_open_tool_rows_and_reading_position_intact() {
         &[
             ("Ask novi anything", "go\r"),
             ("Ran ", "\x0f"),
-            ("▸ Expand", "\x1b[<0;21;10M\x1b[<0;21;10m"),
+            ("▸ Expand", "\x1b[<0;21;12M\x1b[<0;21;12m"),
             ("1–8/13", ""),
-            ("answer-09", "\x1b[<65;10;12M"),
+            ("answer-09", "\x1b[<65;10;14M"),
             ("4–11/13", ""),
             ("newer lines", ""),
             ("Ask novi anything", "\x1b[F"),
@@ -1519,7 +1520,7 @@ async fn drag_at_tool_window_edge_scrolls_and_copies_only_source_text() {
         &[
             ("Ask novi anything", "go\r"),
             ("Done in", "\x0f"),
-            ("▸ Expand", "\x1b[<0;19;10M\x1b[<0;19;10m"),
+            ("▸ Expand", "\x1b[<0;19;12M\x1b[<0;19;12m"),
             ("row-06", "\x1b[<0;1;10M\x1b[<32;60;15M"),
             ("row-16", "\x1b[<0;60;15m"),
             ("\x1b]52;c;", "\x04"),
@@ -1599,7 +1600,7 @@ async fn click_opens_a_bounded_tool_window_and_wheel_scrolls_only_its_contents()
         &[
             ("Ask novi anything", "go\r"),
             ("Done in", "\x0f"),
-            ("▸ Expand", "\x1b[<0;21;10M\x1b[<0;21;10m"),
+            ("▸ Expand", "\x1b[<0;21;12M\x1b[<0;21;12m"),
             ("detail-07", "\x1b[<65;10;10M"),
             ("detail-10", "\x1b[<64;10;10M"),
             ("detail-01", "\x1b[<64;10;2M"),
@@ -2014,7 +2015,7 @@ async fn websocket_steer_waits_for_continuation_and_records_once() {
     assert!(out.status.success(), "{log}");
     assert_eq!(out.stdout, b"firstsecond\n");
     let screen = last_screen(&log);
-    assert!(screen.contains(" › more detail"), "{screen}");
+    assert!(screen.contains(" │ more detail"), "{screen}");
     let saved: Value = serde_json::from_slice(&fs::read(transcript_path(dir)).unwrap()).unwrap();
     assert_eq!(saved["items"][2]["role"], "user");
     assert_eq!(saved["items"][2]["content"][0]["text"], "follow me");
@@ -3606,7 +3607,10 @@ async fn continue_shows_long_turns_with_grouped_tools_without_expanding() {
     let reader = interact(
         p.master,
         &[
-            ("Ask novi anything", "\x06first-reply"),
+            ("Ask novi anything", "\x06\t"),
+            ("2 of 2 messages", "\x1b[A"),
+            ("1 of 2 messages", "first-reply"),
+            ("0 of 0 matches", "\t"),
             ("1 of 1 matches", "\x1b"),
             ("Ask novi anything", "\x04"),
         ],
@@ -3771,7 +3775,11 @@ async fn terminal_task_continues_and_print_is_one_shot() {
         } else {
             interact(
                 p.master,
-                &[("Done in", "follow up\r"), ("Done in", "/exit\r")],
+                &[
+                    ("Done in", "follow up\r"),
+                    ("second reply", ""),
+                    ("Done in", "/exit\r"),
+                ],
             )
         };
         let args: &[&str] = if print { &["-p", "task"] } else { &["task"] };
@@ -4020,7 +4028,7 @@ async fn custom_command_echoes_the_composed_message_and_recalls_the_original() {
     assert!(out.status.success(), "{log}");
     let history = last_screen(&log);
     assert!(
-        history.contains(" › 同步分支")
+        history.contains(" │ 同步分支")
             && history.contains(" │ 默认使用 main")
             && history.contains(" │ feature"),
         "{history}"
@@ -4090,8 +4098,8 @@ async fn queued_templates_and_skills_are_expanded_once() {
     }
     assert_eq!(input.matches("unique-skill-body").count(), 2);
     let history = last_screen(&log);
-    assert!(history.contains(" › /init\n │\n › /review"), "{history}");
-    assert!(history.contains(" › template=hello"), "{history}");
+    assert!(history.contains(" │ /init               │\n ╰─────────────────────╯\n │\n ╭─ You ───────────────╮\n │ /review"), "{history}");
+    assert!(history.contains(" │ template=hello"), "{history}");
     assert!(!history.contains("/custom hello") && !history.contains("unique-skill-body"));
 
     // Replay excludes the private local shell, leaving the tool and queued input adjacent.
@@ -4107,7 +4115,8 @@ async fn queued_templates_and_skills_are_expanded_once() {
     assert!(out.status.success());
     let history = last_screen(&log);
     assert!(
-        history.contains(" ├─ Ran 1 command  ▸ Expand\n │\n › Queued · "),
+        history.contains(" ├─ Ran 1 command  ▸ Expand\n │\n ╭─ You ")
+            && history.contains(" │ Queued · "),
         "{history}"
     );
 }
@@ -4323,7 +4332,7 @@ echo 'fresh-skill' > "$HOME/.novi/skills/newskill/SKILL.md"
     let log = reader.join().unwrap();
     assert!(out.status.success(), "{log}");
     let history = last_screen(&log);
-    assert!(history.contains(" › fresh-template task"), "{history}");
+    assert!(history.contains(" │ fresh-template task"), "{history}");
     assert!(!history.contains("/newcmd task") && !history.contains("fresh-skill"));
     assert_eq!(common::first_task(&req[0]), "fresh-template task");
     assert!(req[1]["input"].to_string().contains("fresh-skill"));
@@ -4689,7 +4698,8 @@ async fn websocket_refusal_falls_back_before_create_and_stays_on_http() {
         &[
             ("Ask novi anything", "one\r"),
             ("Done in", "two\r"),
-            ("Done in", "\x04"),
+            ("Write to the model", ""),
+            ("Ask novi anything", "\x04"),
         ],
     );
     let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_novi"))
@@ -4792,6 +4802,52 @@ async fn screen_drag_copies_offscreen_rows_without_editor_or_scroll_hint() {
             && !copy.contains("newer lines")
             && !copy.contains("draft-only"),
         "{copy}"
+    );
+}
+
+#[tokio::test]
+async fn ctrl_f_can_limit_matches_to_framed_user_messages() {
+    let home = tempdir().unwrap();
+    let p = pty();
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "定位问题\r"),
+            ("Done in", "\x06定位"),
+            ("2 of 2 matches", "\t问题"),
+            ("定位问题", "\x1b"),
+            ("Ask novi anything", "\x04"),
+        ],
+    );
+    let (out, _) = run_with(
+        home.path(),
+        &[],
+        vec![complete(vec![text("回复也包含定位问题")])],
+        |cmd| {
+            cmd.env("TERM", "xterm-256color")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim(),
+        "回复也包含定位问题"
+    );
+    assert!(log.contains("1 of 1 matches"));
+    let screen = last_screen(&log);
+    assert!(
+        screen.contains(
+            " ╭─ You ───────────────╮\n │ 定位问题            │\n ╰─────────────────────╯"
+        ),
+        "{screen}"
+    );
+    assert!(
+        log.split("\x1b[K")
+            .filter(|row| row.contains("定位问题"))
+            .all(|row| !row.contains(";48;"))
     );
 }
 
@@ -5286,7 +5342,16 @@ async fn startup_picker_cancel_starts_fresh_and_continue_prefers_interactive_his
             let history = last_screen(&log);
             let mut resumed = history.split_once(marker).unwrap().1.lines().skip(1);
             assert_eq!(resumed.next(), Some(""), "{history}");
-            assert_eq!(resumed.next(), Some(" › more"), "{history}");
+            assert_eq!(
+                resumed.next(),
+                Some(" ╭─ You ───────────────╮"),
+                "{history}"
+            );
+            assert_eq!(
+                resumed.next(),
+                Some(" │ more                │"),
+                "{history}"
+            );
         } else {
             assert_eq!(history.len(), 1);
         }
@@ -5413,6 +5478,7 @@ async fn account_switch_keeps_the_active_connection_and_resumes_it_by_id() {
             ("Done in", "/login gateway home\r"),
             ("[y/N]", "y\r"),
             ("Current conversation keeps", "same service\r"),
+            ("second", ""),
             ("Done in", "/new\r"),
             ("novi  v", "/model\r"),
             ("home-two", "\x1b[B\r"),

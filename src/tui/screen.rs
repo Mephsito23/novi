@@ -108,29 +108,52 @@ fn wrap_with_indent(line: &str, width: usize, indent: &str, pad: usize) -> Vec<S
 // Keep soft wraps out of the log so copying and searching see the original text.
 enum Message {
     Prompt,
+    User(std::ops::Range<usize>),
     Reply(String),
 }
 #[derive(Clone, Copy)]
 enum LineKind {
     Plain,
     Prompt(Ui),
+    User(Ui),
     Reply(Ui),
     Tool(Ui),
 }
 impl LineKind {
     fn entry(ui: Ui, tool: bool, message: Option<&Message>) -> Self {
         match message {
+            Some(Message::User(_)) if tool => Self::Prompt(ui),
             Some(Message::Prompt) => Self::Prompt(ui),
+            Some(Message::User(_)) => Self::User(ui),
             Some(Message::Reply(_)) => Self::Reply(ui),
             None if tool => Self::Tool(ui),
             None => Self::Plain,
+        }
+    }
+    fn append_rows(
+        self,
+        text: &str,
+        width: usize,
+        rows: &mut VecDeque<String>,
+        message: Option<&mut Message>,
+    ) {
+        let start = rows.len();
+        for line in self.lines(text) {
+            rows.extend(line.layout(width).0);
+        }
+        if let Some(Message::User(range)) = message {
+            *range = start..rows.len();
         }
     }
     fn line(self, text: &str) -> LogLine<'_> {
         LogLine { text, kind: self }
     }
     fn lines(self, entry: &str) -> impl DoubleEndedIterator<Item = LogLine<'_>> {
-        entry.split('\n').map(move |text| self.line(text))
+        // Reserve the same non-copying separators as the rest of the conversation.
+        let edge = matches!(self, Self::User(_)).then(|| Self::Plain.line(" │"));
+        edge.into_iter()
+            .chain(entry.split('\n').map(move |text| self.line(text)))
+            .chain(edge)
     }
 }
 #[derive(Clone, Copy)]
@@ -142,7 +165,7 @@ impl LogLine<'_> {
     fn layout(self, width: usize) -> (Vec<String>, &'static str) {
         let (ui, guide) = match self.kind {
             LineKind::Plain => return (wrap(self.text, width), ""),
-            LineKind::Prompt(ui) => (ui, super::PROMPT_GUIDE),
+            LineKind::Prompt(ui) | LineKind::User(ui) => (ui, super::PROMPT_GUIDE),
             LineKind::Reply(ui) if width < 6 => (ui, " │ "),
             LineKind::Tool(ui) if width < 8 => (ui, " │ "),
             LineKind::Tool(ui)
@@ -159,7 +182,12 @@ impl LogLine<'_> {
             }
             LineKind::Reply(ui) | LineKind::Tool(ui) => (ui, " │  "),
         };
-        let indent = ui.paint(Rule, guide);
+        let (tone, width) = if matches!(self.kind, LineKind::User(_)) {
+            (Accent, width.saturating_sub(2).max(5))
+        } else {
+            (Rule, width)
+        };
+        let indent = ui.paint(tone, guide);
         let expanded;
         let text = if width < 10 && self.text.contains('\t') {
             expanded = self.text.replace('\t', "    ");
@@ -518,6 +546,7 @@ pub(super) struct Screen {
     pub(super) expanded: bool,
     pub(super) dirty: bool,
     pub find: Option<String>,
+    pub user_only: bool,
     pub mouse: bool,
     pub suspended: bool,
     anchor_hit: Option<(usize, usize)>,
@@ -562,6 +591,7 @@ impl Screen {
             expanded: false,
             dirty: true,
             find: None,
+            user_only: false,
             mouse: true,
             suspended: true,
             anchor_hit: None,
@@ -610,6 +640,10 @@ impl Screen {
                 .take(self.visible)
                 .collect();
             rows.reverse();
+            if self.width == width {
+                let first = self.rows.len().saturating_sub(self.offset + rows.len());
+                self.frame_users(&mut rows, first, width);
+            }
             self.held = Some(rows);
         } else if !enabled && self.held.take().is_some() {
             self.dirty = true;
@@ -675,12 +709,10 @@ impl Screen {
         }
         self.trim_log();
     }
-    fn push(&mut self, text: String, message: Option<Message>) {
+    fn push(&mut self, text: String, mut message: Option<Message>) {
         if self.width > 0 {
             let kind = LineKind::entry(self.ui, false, message.as_ref());
-            for line in kind.lines(&text) {
-                self.rows.extend(line.layout(self.width).0);
-            }
+            kind.append_rows(&text, self.width, &mut self.rows, message.as_mut());
         }
         if let Some(message) = message {
             self.messages.insert(self.log.len(), message);
@@ -712,6 +744,12 @@ impl Screen {
         if dropped > 0 {
             self.rows.drain(..dropped);
             self.first = self.first.saturating_sub(dropped);
+            for message in self.messages.values_mut() {
+                if let Message::User(range) = message {
+                    range.start = range.start.saturating_sub(dropped);
+                    range.end = range.end.saturating_sub(dropped);
+                }
+            }
             for g in &mut self.groups {
                 g.end_row = g.end_row.saturating_sub(dropped);
             }
@@ -737,7 +775,7 @@ impl Screen {
             self.redraw();
         }
     }
-    pub fn prompt(&mut self, rendered: String) {
+    pub fn prompt(&mut self, rendered: String, user: bool) {
         if !self.partial.is_empty() {
             self.append("\n");
         }
@@ -747,7 +785,12 @@ impl Screen {
         {
             self.push(self.ui.paint(Rule, " │"), None);
         }
-        self.push(rendered, Some(Message::Prompt));
+        let message = if user {
+            Message::User(0..0)
+        } else {
+            Message::Prompt
+        };
+        self.push(rendered, Some(message));
         self.trim_log();
     }
     pub fn shell_result(&mut self, body: &str, time: &str, side: bool) {
@@ -762,7 +805,7 @@ impl Screen {
                     .len()
                     .checked_sub(1)
                     .and_then(|i| self.messages.get(&i)),
-                Some(Message::Prompt)
+                Some(Message::Prompt | Message::User(_))
             )
         {
             let command = if side {
@@ -1024,8 +1067,13 @@ impl Screen {
         self.navigating = false;
         self.dirty = true;
     }
+    pub fn toggle_find_scope(&mut self) {
+        self.user_only = !self.user_only;
+        self.anchor_hit = None;
+        self.query_changed();
+    }
     pub fn find_text(&mut self, query: Option<String>) {
-        self.navigating = false;
+        self.user_only = false;
         self.anchor_hit = None;
         self.find = query;
         self.query_changed();
@@ -1162,7 +1210,7 @@ impl Screen {
                     padding.insert(line, pad);
                 });
             }
-            let mut number = entry.split('\n').count();
+            let mut number = kind.lines(entry).count();
             for line in kind.lines(entry).rev() {
                 if end <= a.0 {
                     break;
@@ -1223,18 +1271,74 @@ impl Screen {
             (b.0 - a.0, b.1),
         ))
     }
+    fn user_messages(&self) -> impl DoubleEndedIterator<Item = (usize, &std::ops::Range<usize>)> {
+        self.messages
+            .iter()
+            .filter_map(|(&i, message)| match message {
+                Message::User(rows) if !rows.is_empty() => Some((i, rows)),
+                _ => None,
+            })
+    }
+    // Paint only the visible part. The frame and its padding aren't searchable or copied.
+    fn frame_users(&self, lines: &mut [String], first: usize, width: usize) {
+        let end = first + lines.len();
+        for (i, rows) in self.user_messages().rev() {
+            if rows.end <= first {
+                break;
+            }
+            if rows.start >= end || !matches!(self.kind(i), LineKind::User(_)) {
+                continue;
+            }
+            let mut size = 24.min(width);
+            for row in self.rows.range(rows.clone()) {
+                size = size.max(clean(row).width() + 2).min(width);
+                if size == width {
+                    break;
+                }
+            }
+            for y in rows.start.max(first)..rows.end.min(end) {
+                let line = &mut lines[y - first];
+                if y == rows.start && self.rows[y] == " │" {
+                    let label = if size >= 10 { "─ You " } else { "" };
+                    let rule = "─".repeat(size - 3 - label.width());
+                    *line = self.ui.paint(Accent, &format!(" ╭{label}{rule}╮"));
+                } else if y + 1 == rows.end {
+                    let rule = "─".repeat(size - 3);
+                    *line = self.ui.paint(Accent, &format!(" ╰{rule}╯"));
+                } else if let Some(pad) = size.checked_sub(clean(line).width() + 1) {
+                    *line += &" ".repeat(pad);
+                    *line += &self.ui.paint(Accent, "│");
+                }
+            }
+        }
+    }
+    fn search_user(&self, width: usize, query: &str) -> Vec<(usize, usize, usize, usize)> {
+        let mut hits = vec![];
+        for (i, rows) in self.user_messages().rev() {
+            if query.is_empty() {
+                let body = (rows.start + 1).min(rows.end - 1);
+                hits.push((body, 1, 1, super::PROMPT_GUIDE.width()));
+            } else {
+                hits.extend(search(
+                    self.kind(i).lines(&self.log[i]),
+                    rows.end,
+                    width,
+                    query,
+                ));
+            }
+        }
+        hits
+    }
     pub fn navigate(&mut self, older: bool) {
         self.reading_window = false;
-        let mut messages = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| clean(s).starts_with(" › ").then_some(i));
         let target = if older {
-            messages.rfind(|i| *i < self.first)
+            self.user_messages()
+                .rfind(|(_, rows)| rows.start < self.first)
         } else {
-            messages.into_iter().find(|i| *i > self.first)
-        };
+            self.user_messages()
+                .find(|(_, rows)| rows.start > self.first)
+        }
+        .map(|(_, rows)| rows.start);
         if let Some(i) = target {
             self.scroll_to(i);
         } else if !older {
@@ -1414,10 +1518,9 @@ impl Screen {
                     if group.is_some() && entry.ends_with(&spacer) {
                         entry.truncate(entry.len() - spacer.len());
                     }
-                    let kind = LineKind::entry(self.ui, group.is_some(), self.messages.get(&i));
-                    for line in kind.lines(entry) {
-                        self.rows.extend(line.layout(width).0);
-                    }
+                    let message = self.messages.get_mut(&i);
+                    let kind = LineKind::entry(self.ui, group.is_some(), message.as_deref());
+                    kind.append_rows(entry, width, &mut self.rows, message);
                     if let Some(g) = group {
                         // Reserve a row only if the last visual line can't fit even "  ▸".
                         if self.mouse
@@ -1523,9 +1626,17 @@ impl Screen {
                 self.offset = len.saturating_sub(first + available);
             }
             let mut found = Vec::new();
-            if let Some(query) = self.find.as_ref().filter(|q| !q.is_empty()) {
-                let mut matches = search(self.log_lines(), self.rows.len(), width, query);
-                if !extra.is_empty() || !preview.is_empty() {
+            if let Some(query) = self
+                .find
+                .as_ref()
+                .filter(|q| self.user_only || !q.is_empty())
+            {
+                let mut matches = if self.user_only {
+                    self.search_user(width, query)
+                } else {
+                    search(self.log_lines(), self.rows.len(), width, query)
+                };
+                if !self.user_only && (!extra.is_empty() || !preview.is_empty()) {
                     let separator = self.ui.paint(Rule, " │");
                     let active = self
                         .preview_lines(&separator)
@@ -1553,15 +1664,25 @@ impl Screen {
                     self.seek = false;
                     self.hit %= matches.len();
                     let at = matches[self.hit];
-                    self.anchor_hit = Some((at.0, at.1));
+                    self.anchor_hit = (!query.is_empty()).then_some((at.0, at.1));
                     self.offset = len.saturating_sub(at.0 + available / 2 + 1);
                     found = matches;
                 } else {
                     self.anchor_hit = None;
                 }
                 if let (Some(footer), Some(hint)) = (search_footer, editor.last_mut()) {
+                    let tab = if self.user_only {
+                        "all"
+                    } else {
+                        "your messages"
+                    };
+                    let unit = if query.is_empty() {
+                        "messages"
+                    } else {
+                        "matches"
+                    };
                     let notice = format!(
-                        "{} of {} matches · Enter/n older · N newer · Esc close",
+                        "{} of {} {unit} · Tab {tab} · ↑ older · ↓ newer · Esc close",
                         self.matches.saturating_sub(self.hit),
                         self.matches
                     );
@@ -1605,6 +1726,7 @@ impl Screen {
                 }
             }
             self.selection.highlight(&mut lines, first);
+            self.frame_users(&mut lines, first, width);
             // Overlay controls after selection so a multi-row drag never highlights them.
             self.buttons.clear();
             let mut headers = Vec::new();
@@ -1716,7 +1838,6 @@ impl Screen {
                     col += clean(&line[..bytes]).width();
                     text = &line[bytes..];
                 }
-                // Overwrite first, then clear only the stale tail in the spare column.
                 frame.push_str(&format!("\x1b[{};{col}H{text}\x1b[0m\x1b[K", i + 1));
             }
             self.last = lines;
@@ -2031,13 +2152,13 @@ mod tests {
         ui.live = true;
         let body = "中文abcdefghij👩‍💻";
         let text = ui.user_text(body);
-        let line = LineKind::Prompt(ui).line(&text);
+        let line = LineKind::User(ui).line(&text);
         for width in 5..32 {
             let (rows, guide) = line.layout(width);
-            for (i, row) in rows.iter().enumerate() {
+            for row in &rows {
+                assert!(row.starts_with(&ui.paint(Accent, guide)));
                 let row = clean(row);
                 assert!(row.width() <= width, "{row:?}");
-                assert!(row.starts_with(if i == 0 { " › " } else { " │ " }));
             }
             let mut joins = vec![Some(guide.width()); rows.len()];
             joins[0] = None;
@@ -2046,8 +2167,8 @@ mod tests {
                 body
             );
         }
-        assert_eq!(search([line].into_iter(), 2, 12, "efg"), [(0, 11, 13, 3)]);
-        assert_eq!(search([line].into_iter(), 2, 12, "ghi"), [(1, 4, 6, 3)]);
+        assert_eq!(search([line].into_iter(), 2, 14, "efg"), [(0, 11, 13, 3)]);
+        assert_eq!(search([line].into_iter(), 2, 14, "ghi"), [(1, 4, 6, 3)]);
     }
     #[test]
     fn reply_wraps_keep_copy_and_search_aligned_on_resize() {

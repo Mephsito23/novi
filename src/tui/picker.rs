@@ -333,7 +333,7 @@ impl Picker {
             }
             if selected {
                 row += &" ".repeat(w - row.width());
-                row = ui.paint(User, &ui.paint(Accent, &row));
+                row = ui.paint(Selected, &ui.paint(Accent, &row));
             }
             lines.push(row);
         }

@@ -16,7 +16,7 @@ impl Step {
     fn show(self, screen: &mut Screen, ui: Ui) {
         match self {
             Self::User(text, labels) => {
-                screen.prompt(ui.user_text(&text));
+                screen.prompt(ui.user_text(&text), true);
                 for label in labels {
                     screen.append(&format!(" ◇ {}\n", single(&label)));
                 }
@@ -24,7 +24,7 @@ impl Step {
             Self::Shell(text) => {
                 let (command, output) = tools::shared_shell(&text);
                 let (body, time) = tools::split_exit(output);
-                screen.prompt(ui.user_text(&format!("Shared shell · {command}")));
+                screen.prompt(ui.user_text(&format!("Shared shell · {command}")), true);
                 screen.shell_result(body, time, false);
             }
             Self::Summary(s) => show_summary(screen, ui, &s),

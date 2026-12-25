@@ -36,7 +36,7 @@ pub enum Tone {
     Shell,
     Code,
     Bold,
-    User,
+    Selected,
 }
 
 thread_local! {static BACKGROUND:std::cell::Cell<Option<bool>>=const{std::cell::Cell::new(None)};}
@@ -122,7 +122,7 @@ pub(crate) fn sgr(tone: Tone, is_light: bool) -> &'static str {
         Warn if *TRUE_COLOR => ("38;2;242;184;75", "38;2;143;95;0"),
         Shell if *TRUE_COLOR => ("38;2;255;77;141", "38;2;217;42;94"),
         Code if *TRUE_COLOR => ("38;2;143;182;255", "38;2;42;95;209"),
-        User if *TRUE_COLOR => ("1;48;2;38;38;43", "1;48;2;235;235;239"),
+        Selected if *TRUE_COLOR => ("1;48;2;38;38;43", "1;48;2;235;235;239"),
         Accent => ("1;38;5;141", "1;38;5;62"),
         Dim => ("38;5;247", "38;5;241"),
         DimBold => ("1;38;5;247", "1;38;5;241"),
@@ -133,7 +133,7 @@ pub(crate) fn sgr(tone: Tone, is_light: bool) -> &'static str {
         Shell => ("38;5;205", "38;5;162"),
         Code => ("38;5;111", "38;5;25"),
         Bold => ("1", "1"),
-        User => ("1;48;5;236", "1;48;5;254"),
+        Selected => ("1;48;5;236", "1;48;5;254"),
     };
     if is_light { light } else { dark }
 }
@@ -147,7 +147,7 @@ pub fn recolor(line: &mut String, light: bool) {
         return;
     }
     for t in [
-        Accent, Dim, DimBold, Rule, Success, Error, Warn, Shell, Code, User,
+        Accent, Dim, DimBold, Rule, Success, Error, Warn, Shell, Code, Selected,
     ] {
         let before = color(t, !light);
         if line.contains(&before) {

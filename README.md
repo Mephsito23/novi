@@ -117,7 +117,8 @@ novi --ask --trust-project  # Load project instructions and command templates an
 | Drag to select | Release to copy without the left-hand guides, preserving code indentation. Use `/mouse on` if your terminal handles selection instead of novi. |
 | Ctrl+C | Copy selected text or clear the draft. Only interrupts a running task when the input is empty. |
 | Ctrl+O / Alt+O | Toggle one scrollable preview / expand or fold all tool groups in full. |
-| Ctrl+F | Search the conversation. |
+| Alt+↑ / ↓ or Ctrl+↑ / ↓ | Jump to your previous or next message. Press End to return to the latest output. |
+| Ctrl+F | Search the conversation. Press Tab to search only your messages, or leave the query blank in that mode to browse them. Use ↑ / ↓ to move between results and Esc to close. |
 | `/copy` / `/copy code` | Copy the latest reply or a code block from it. Use `/copy 2` for the previous reply. |
 | `/review` / `/init` | Ask the model to review uncommitted changes or create or update `AGENTS.md`. |
 | `/model` / Alt+P | Type to filter models by name. Use ↑↓ to navigate, Enter to select, and Esc to cancel. Choose `Use “…”` to enter a model outside the list. |

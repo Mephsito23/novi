@@ -400,7 +400,7 @@ impl Ui {
     }
 
     pub fn resume(self, session: &crate::session::Session, footer: &Footer) {
-        crate::tui::prompt(self.notice_text(&session.info.label()));
+        crate::tui::prompt(self.notice_text(&session.info.label()), false);
         let context = footer
             .level()
             .map(|ratio| {
@@ -455,10 +455,10 @@ impl Ui {
             .lines()
             .map(|line| self.paint(Dim, line))
             .collect::<Vec<_>>();
-        crate::tui::prompt(format!("   {}", lines.join(&format!("\n{guide}"))));
+        crate::tui::prompt(format!("   {}", lines.join(&format!("\n{guide}"))), false);
     }
     pub fn user(self, text: &str) {
-        crate::tui::prompt(self.user_text(text));
+        crate::tui::prompt(self.user_text(text), true);
     }
     pub fn user_text(self, text: &str) -> String {
         let text = clean(text);
@@ -468,17 +468,10 @@ impl Ui {
             gap = format!("… {} more lines", lines.len() - 9);
             lines.splice(6..lines.len() - 3, [gap.as_str()]);
         }
+        let guide = self.paint(Accent, crate::tui::PROMPT_GUIDE);
         lines
             .into_iter()
-            .enumerate()
-            .map(|(i, line)| {
-                let mark = if i == 0 {
-                    self.paint(Accent, " › ")
-                } else {
-                    self.paint(Rule, crate::tui::PROMPT_GUIDE)
-                };
-                format!("{mark}{}", self.paint(crate::style::Tone::User, line))
-            })
+            .map(|line| guide.clone() + &self.paint(Bold, line))
             .collect::<Vec<_>>()
             .join("\n")
     }
