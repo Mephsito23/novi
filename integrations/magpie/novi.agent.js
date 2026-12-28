@@ -27,38 +27,29 @@ export function connect({ gateway, model }) {
   }
 }
 
-// Match src/ui.rs::logo on a dark background. Draw the Braille dots directly
-// so the icon doesn't depend on the fonts available in Magpie's webview.
+// Keep assets/novi.svg inline so the plugin works as a single file.
 function welcomeIcon() {
-  const rows = [
-    ["   ⢀⢆    ⢀⠖⢲", "   cd    uvx"],
-    ["   ⢸⠘⡄   ⡎⠔⠁", "   bef   tzy"],
-    ["   ⡎ ⢣  ⢸", "   9 h  r"],
-    ["   ⡇ ⠘⡄ ⡇", "   7 ij q"],
-    ["⣰⠋⢸   ⢣⢰⠁", "106   kop"],
-    ["⠳⠤⠃   ⠘⠎", "234   lm"],
-  ]
-  const stops = [
-    [255, 196, 46], [255, 138, 42], [255, 74, 74], [255, 77, 141],
-    [212, 61, 208], [122, 77, 255], [58, 120, 255], [34, 195, 243],
-  ]
-  const bits = [1, 8, 2, 16, 4, 32, 64, 128]
-  let dots = ""
-  for (const [y, [row, along]] of rows.entries()) {
-    for (let x = 0; x < row.length; x++) {
-      if (row[x] === " ") continue
-      const t = parseInt(along[x], 36) / 5
-      const i = Math.min(Math.floor(t), stops.length - 2)
-      const rgb = stops[i].map((a, j) => Math.round(a + (stops[i + 1][j] - a) * (t - i)))
-      const cell = row.charCodeAt(x) - 0x2800
-      for (const [k, bit] of bits.entries()) {
-        if (!(cell & bit)) continue
-        const cx = 2.5 + x * 2 + k % 2
-        const cy = 2.5 + y * 4 + Math.floor(k / 2)
-        dots += `<circle cx="${cx}" cy="${cy}" r=".65" fill="rgb(${rgb})"/>`
-      }
-    }
-  }
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 28"><rect width="28" height="28" rx="6" fill="#132138"/>${dots}</svg>`
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>novi</title>
+  <defs>
+    <linearGradient id="left" x2="0" y2="1">
+      <stop offset="0" stop-color="#087caa"/>
+      <stop offset="1" stop-color="#51f4da"/>
+    </linearGradient>
+    <linearGradient id="right" x2="0" y2="1">
+      <stop offset="0" stop-color="#be9bff"/>
+      <stop offset="1" stop-color="#513ace"/>
+    </linearGradient>
+    <linearGradient id="fold" x2="1" y2="1">
+      <stop offset="0" stop-color="#86ffec"/>
+      <stop offset=".5" stop-color="#61c2ff"/>
+      <stop offset="1" stop-color="#a58aff"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="#101529"/>
+  <path fill="url(#left)" d="M16 17 8 52h7q5 0 6-5l6-27Z"/>
+  <path fill="url(#right)" d="M48 47l8-35h-7q-5 0-6 5l-6 27Z"/>
+  <path fill="url(#fold)" d="M16 17c1.2-5.5 8.3-6.8 11.4-2L48 47c-1.2 5.5-8.3 6.8-11.4 2Z"/>
+</svg>`
   return "data:image/svg+xml;base64," + btoa(svg)
 }

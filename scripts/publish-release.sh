@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run from the default branch in the publish job, after all builds have passed.
+# Both jobs run from the default branch and recheck the tag before writing.
 set -euo pipefail
 
 tag=${GITHUB_REF_NAME:?}
@@ -20,24 +20,27 @@ fi
 
 mac="novi-$tag-macos-universal.tar.gz"
 assets=("$mac" "novi-$tag-linux-x86_64.tar.gz" "novi-$tag-linux-arm64.tar.gz")
-(
-  cd dist
-  # Retry after a failed formula push using the published bytes, never a rebuild.
-  if draft=$(gh release view "$tag" --json isDraft --jq '.isDraft'); then
-    if [[ "$draft" != false ]]; then
-      echo 'Release is still a draft. Check its assets before retrying.' >&2
-      exit 1
+case ${1:-} in
+  publish)
+    cd dist
+    if draft=$(gh release view "$tag" --json isDraft --jq '.isDraft'); then
+      [[ "$draft" == false ]] || { echo 'Release is still a draft' >&2; exit 1; }
+      echo "Release $tag already exists; leaving its assets unchanged."
+      exit 0
     fi
-    mkdir published
-    gh release download "$tag" --pattern SHA256SUMS --pattern 'novi-*.tar.gz' --dir published
-    cd published
-    sha256sum "${assets[@]}" | diff -u SHA256SUMS -
-    cp SHA256SUMS ..
-  else
     sha256sum "${assets[@]}" > SHA256SUMS
     gh release create "$tag" --verify-tag --generate-notes --title "novi $tag" "${assets[@]}" SHA256SUMS
-  fi
-)
+    exit 0
+    ;;
+  homebrew)
+    # Reruns must use the published bytes, not a new build or an expired artifact.
+    [[ $(gh release view "$tag" --json isDraft --jq '.isDraft') == false ]] || exit 1
+    mkdir dist
+    gh release download "$tag" --pattern SHA256SUMS --pattern 'novi-*.tar.gz' --dir dist
+    (cd dist && sha256sum "${assets[@]}" | diff -u SHA256SUMS -)
+    ;;
+  *) echo 'Expected publish or homebrew' >&2; exit 2 ;;
+esac
 sha=$(awk -v file="$mac" '$2 == file { print $1 }' dist/SHA256SUMS)
 [[ "$sha" =~ ^[a-f0-9]{64}$ ]]
 repo="https://github.com/${GITHUB_REPOSITORY:?}"

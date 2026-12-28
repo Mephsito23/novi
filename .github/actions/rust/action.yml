@@ -1,0 +1,40 @@
+name: Prepare Rust
+description: Install build dependencies and stable Rust, optionally running the Linux CI checks.
+inputs:
+  check:
+    description: Run formatting, Clippy and tests before packaging
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Install Linux build dependencies
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y pkg-config libssl-dev libdbus-1-dev
+        if ! command -v rustup >/dev/null; then
+          sudo apt-get install -y rustup
+        fi
+    - name: Set up stable Rust
+      shell: bash
+      run: |
+        rustup toolchain install stable --no-self-update --profile minimal --component rustfmt,clippy
+        rustup default stable
+    - name: Cache Cargo dependencies
+      if: env.ACT != 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-
+    - name: Check formatting, lints and tests
+      if: inputs.check == 'true'
+      shell: bash
+      run: |
+        cargo +stable fmt --all -- --check
+        cargo +stable clippy --locked --all-targets -- -D warnings
+        cargo +stable test --locked

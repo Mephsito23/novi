@@ -506,7 +506,7 @@ impl Agent {
                 let mode = if remote.portable {
                     " Portable mode: use read, edit, write, search (Python regex), glob, view_image and bash directly. Search and glob do not honor .gitignore. No ast_search, symbols or n-prefixed Bash helpers."
                 } else { "" };
-                format!("Remote SSH workspace: {:?}. All tools including Bash run there. Use project-relative paths, not ssh. The session transcript, local MCP services and local skills are not available in remote Bash.{mode}", remote.label())
+                format!("Remote SSH workspace: {:?}. Project tools and Bash run there. Use project-relative paths, not ssh. Read referenced local SKILL.md files by their exact absolute paths in separate read calls. The session transcript, local MCP services and local skills are not available in remote Bash.{mode}", remote.label())
             } else {
                 format!("SSH disconnected. All tools now run locally in {:?}.", self.session.info.cwd.as_deref().unwrap_or_else(|| std::path::Path::new(".")))
             };
@@ -1018,15 +1018,14 @@ impl crate::session::Info {
             return Err(err.context("could not save pending request cost"));
         }
         let result = request.await;
+        // Only a failure before generation can restore the old total. Late stream
+        // errors have no status, and a malformed success may already be billable.
         if result.as_ref().is_err_and(|e| {
-            e.is::<crate::model::stream::Interrupted>()
-                || e.downcast_ref::<reqwest::Error>().is_some_and(|err| {
-                    !err.is_connect()
-                        && (err.is_body()
-                            || err.is_decode()
-                            || err.is_timeout()
-                            || err.is_request())
-                })
+            if let Some(api) = e.downcast_ref::<ApiError>() {
+                return api.status.is_none();
+            }
+            !e.downcast_ref::<reqwest::Error>()
+                .is_some_and(|err| err.is_connect() || err.is_builder() || err.is_status())
         }) {
             events::usage(self);
         } else {

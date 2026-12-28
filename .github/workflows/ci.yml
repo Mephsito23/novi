@@ -1,12 +1,16 @@
 name: CI
+# PR runs check out the merge commit, not necessarily the PR head SHA.
+run-name: CI ${{ github.sha }}
 
 'on':
-  push:
-    branches: ['**']
   pull_request:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   linux:
@@ -15,12 +19,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Linux build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libssl-dev libdbus-1-dev
-      - name: Set up stable Rust
-        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
-      - run: cargo +stable fmt --all -- --check
-      - run: cargo +stable clippy --locked --all-targets -- -D warnings
-      - run: cargo +stable test --locked
+      - uses: ./.github/actions/rust
+        with:
+          check: 'true'

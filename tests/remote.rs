@@ -144,6 +144,123 @@ async fn ssh_routes_the_whole_batch_and_never_replays_on_disconnect() {
 }
 
 #[tokio::test]
+async fn failed_ssh_resume_does_not_create_a_fork() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    let path = ssh(dir);
+    let (out, _) = run_with(
+        dir,
+        &["-p", "--yes", "--remote", "user@server", "first"],
+        vec![complete(vec![text("done")])],
+        |cmd| {
+            cmd.env("PATH", &path);
+        },
+    )
+    .await;
+    assert!(out.status.success());
+    let session = transcript_path(dir).with_file_name("session.json");
+    let before = fs::read(&session).unwrap();
+    let id = session
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    for args in [
+        vec!["-p", "--yes", "-c", "--fork", "next"],
+        vec!["-p", "--yes", "--resume", id, "--fork", "next"],
+    ] {
+        let (out, _) = run(dir, &args, vec![]).await;
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("--remote HOST")
+        );
+        assert_eq!(fs::read_dir(dir.join(".novi/sessions")).unwrap().count(), 1);
+        assert_eq!(fs::read(&session).unwrap(), before);
+    }
+    fs::write(dir.join("remote/offline"), "").unwrap();
+    let (out, _) = run_with(
+        dir,
+        &[
+            "-p",
+            "--yes",
+            "-c",
+            "--fork",
+            "--remote",
+            "user@server",
+            "next",
+        ],
+        vec![],
+        |cmd| {
+            cmd.env("PATH", path);
+        },
+    )
+    .await;
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("SSH probe failed")
+    );
+    assert_eq!(fs::read_dir(dir.join(".novi/sessions")).unwrap().count(), 1);
+    assert_eq!(fs::read(&session).unwrap(), before);
+}
+
+#[tokio::test]
+async fn ssh_reads_referenced_skills_locally_but_not_project_files() {
+    let home = tempdir().unwrap();
+    let dir = home.path().canonicalize().unwrap();
+    let path = ssh(&dir);
+    let skill = dir.join(".novi/skills/demo/SKILL.md");
+    fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    fs::write(
+        &skill,
+        "---\nname: demo\ndisable-model-invocation: true\n---\nlocal skill body",
+    )
+    .unwrap();
+    fs::write(
+        dir.join(".novi/config.json"),
+        r#"{"skill_mode":"reference"}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("source"), "client only").unwrap();
+    fs::write(dir.join("remote/source"), "server only").unwrap();
+    let calls = vec![
+        tool("a", "read", json!({"path":skill})),
+        tool("b", "read", json!({"files":[skill]})),
+        tool("c", "read", json!({"files":[skill,"source"]})),
+        tool("d", "read", json!({"path":"source"})),
+    ];
+    let (out, req) = run_with(
+        &dir,
+        &["-p", "--yes", "--remote", "user@server", "/demo check"],
+        vec![complete(calls), complete(vec![text("done")])],
+        |cmd| {
+            cmd.env("PATH", path);
+        },
+    )
+    .await;
+    assert!(out.status.success(), "{out:?}");
+    let outputs: Vec<_> = req[1]["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["output"].as_str())
+        .collect();
+    assert!(
+        outputs[0].contains("local skill body") && outputs[1].contains("local skill body"),
+        "{outputs:?}"
+    );
+    assert!(outputs[2].contains("separate"));
+    assert!(outputs[3].contains("server only"));
+    assert!(!req[1].to_string().contains("client only"));
+    assert_eq!(
+        fs::read_to_string(dir.join("ssh.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn ssh_without_remote_novi_uses_python_without_installing_anything() {
     let home = tempdir().unwrap();
     let dir = home.path();

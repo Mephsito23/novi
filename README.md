@@ -153,9 +153,9 @@ novi --ask --remote dev --remote-dir /srv/app
 novi -p --yes --remote 'user@host -p 2202' --remote-dir /srv/app 'Investigate test failures'
 ```
 
-- Local session metadata records the SSH options, key path if specified, and remote directory, not the private key. `/new` and `/fork` inherit the active workspace. Interactive `/resume` and `-c` restore the selected session's workspace. Non-interactive SSH runs, including resumes, require explicit `--remote` and `--yes`. ACP cannot load SSH-enabled sessions.
+- Local session metadata records the SSH options, key path if specified, and remote directory, not the private key. `/new` and `/fork` inherit the active workspace. Interactive `/resume` and `-c` restore the selected session's workspace. Non-interactive SSH runs, including resumes, require explicit `--remote` and `--yes`. Missing SSH options or a failed connection check leave no new `--fork` session. ACP cannot load SSH-enabled sessions.
 - Each operation uses a separate SSH invocation and returns output on completion. A failure never replays the operation or falls back to local tools. Failed switches leave the previous workspace selected. Check `/remote status` before proceeding and inspect for partial changes after disconnects or cancellations.
-- `--ask`, version checks and timeouts still apply. Bash is unsandboxed. Model requests, sessions, attachments, `@` completion, skills, MCP configuration and hooks stay local. Remote Bash has no local `$NOVI_SESSION`. Switching does not clear existing conversation history; use `/new` when changing projects.
+- `--ask`, version checks and timeouts still apply. Bash is unsandboxed. Model requests, sessions, attachments, `@` completion, skills, MCP configuration and hooks stay local. `read` resolves registered `SKILL.md` references locally by exact absolute path. Read remote project files in a separate call. Remote Bash has no local `$NOVI_SESSION`. Switching does not clear existing conversation history; use `/new` when changing projects.
 
 ### Streaming Markdown
 
@@ -322,7 +322,7 @@ Configure your model and credentials in the terminal first. In an Agent Client P
 
 ## Scripting
 
-Automatic title requests count toward the budget even if the title is unusable. Before generation, compaction, title requests and cache refreshes, Novi saves an unknown cost on disk. If the process stops during the request or a JSON response or SSE event is cut short, the cost stays unknown on resume. With `max_cost_usd` set, an unknown or exhausted budget blocks further model requests. Rejected messages stay out of the history. If the first message is rejected, you can still resume the empty session.
+Automatic title requests count toward the budget even if the title is unusable. Before generation, compaction, title requests and cache refreshes, Novi saves an unknown cost on disk. If the process stops during the request, the response is truncated or malformed, or the stream fails after generation starts, the cost stays unknown on resume. With `max_cost_usd` set, an unknown or exhausted budget blocks further model requests. Rejected messages stay out of the history. If the first message is rejected, you can still resume the empty session.
 
 `usage.tool_calls` and `novi stats --tools` count tools that entered execution after approval and pre-tool hooks. Denied and blocked calls are excluded.
 
@@ -339,22 +339,29 @@ With `-p` or piped input, novi disables all tools by default, including read-onl
 
 Run `novi --help` for more options. See [AGENTS.md](AGENTS.md) for development and testing instructions and [Offline benchmarks](benchmarks/README.md) for a comparison with FreeHand using a local mock server. Both guides are in Chinese.
 
-Branch pushes and pull requests trigger [Linux CI](.github/workflows/ci.yml), which runs formatting checks, Clippy and the full test suite on Ubuntu x86_64.
+[Linux CI](.github/workflows/ci.yml) runs only when a pull request is opened, reopened, or updated with new commits. It checks formatting and runs Clippy and the full test suite on Ubuntu x86_64.
+
+With [act](https://github.com/nektos/act) installed and Docker running, run [`./scripts/ci-local.sh`](scripts/ci-local.sh) to execute only the `linux` job, not the release workflow. The script uses `DOCKER_HOST` or the active Docker context (including OrbStack) and runs Ubuntu 24.04 on the Docker server's architecture (ARM64 on Apple Silicon). Docker volumes cache Rust toolchains and Cargo dependencies, but network access is still required. Output is appended to `act.log` and the script exits nonzero on failure.
 
 ## Publishing a release (maintainers)
 
-Commit and push the release code and [workflow](.github/workflows/release.yml) to `master` first. Enable GitHub Actions and make sure repository rules allow the built-in `GITHUB_TOKEN` to create releases and push `Formula/novi.rb` directly to the default branch. No separate personal token is needed.
+Enable GitHub Actions and make sure repository rules allow the [release workflow](.github/workflows/release.yml) to use the built-in `GITHUB_TOKEN` to create releases and push `Formula/novi.rb` directly to the default branch. No separate personal token is needed.
 
-The tag must match the version in `Cargo.toml`. For example, for version `0.1.0`, run these commands on the pushed release commit:
+Choose an unused `vX.Y.Z` tag, set `Cargo.toml` to `X.Y.Z`, and run `cargo check` to update `Cargo.lock`. Before committing, run `./scripts/ci-local.sh v0.1.2` with your intended tag. The script uses local Cargo and `jq` to run the same tag check as Release before starting Linux CI. Omit the tag for Linux CI alone.
+
+Commit both version files with the code and push to `master`. From a clean checkout of that release commit, derive the tag from Cargo:
 
 ```sh
-git tag -a v0.1.0 -m "novi 0.1.0"
-git push origin v0.1.0
+version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[0].version') &&
+  git tag -a "v$version" -m "novi $version" &&
+  git push origin "refs/tags/v$version"
 ```
 
-Only newly pushed `vX.Y.Z` tags trigger the workflow. It runs tests on macOS and Linux x86_64, waits for all builds and version checks, publishes the archives and checksums, then [updates the Homebrew formula](scripts/publish-release.sh). If publication succeeds but the formula push fails, resolve any branch restrictions or conflicts and rerun the failed job in Actions. It reuses the published files.
+Only new `vX.Y.Z` tags start Release. Preflight checks the version and default branch history once. It reuses successful PR checks only for the exact tested merge commit. Otherwise it runs formatting, Clippy and Linux x86_64 tests before starting the three builds. The macOS build also runs tests. Each build verifies its binary version.
 
-For the next release, run `git pull --ff-only` to pick up the formula update, bump `Cargo.toml`, and run `cargo check` to refresh `Cargo.lock`. Commit and push before tagging. Never move a published tag.
+`publish` creates the GitHub Release with archives and checksums. The separate `homebrew` job verifies the published files and [updates the formula](scripts/publish-release.sh). If the formula push fails, resolve the branch restrictions or conflicts and rerun just `homebrew` in Actions. No rebuild or republishing is needed.
+
+Before the next release, run `git pull --ff-only` to pick up the formula update. Reruns use the original tagged commit. If that commit has the wrong version, correct the version and use a new tag. Leave existing tags in place.
 
 ## Credits and third-party licenses
 

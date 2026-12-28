@@ -153,9 +153,9 @@ novi --ask --remote dev --remote-dir /srv/app
 novi -p --yes --remote 'user@host -p 2202' --remote-dir /srv/app '检查测试失败原因'
 ```
 
-- 工作区随会话保存在本机，包含连接参数、密钥路径（如指定）和远端目录，不保存密钥内容。`/new`、`/fork` 继承当前远端，交互式 `/resume` 和 `-c` 恢复对应会话的工作区。非交互调用和恢复远端会话需显式传入 `--remote` 和 `--yes`。ACP 不加载已启用 SSH 的会话。
+- 工作区随会话保存在本机，包含连接参数、密钥路径（如指定）和远端目录，不保存密钥内容。`/new`、`/fork` 继承当前远端，交互式 `/resume` 和 `-c` 恢复对应会话的工作区。非交互调用和恢复远端会话需显式传入 `--remote` 和 `--yes`。缺少 SSH 参数或连接检查失败时，`--fork` 不会创建新会话。ACP 不加载已启用 SSH 的会话。
 - 每次操作单独调用 SSH，远端命令结束后返回输出。失败不自动重放，也不回退到本地。连接或切目录失败时保留原工作区，继续操作前请核对 `/remote status`。断线或取消后请先检查是否已产生改动。
-- `--ask`、文件版本检查和超时仍然生效。Bash 仍无沙箱。模型请求、会话、附件、`@` 补全、技能、MCP 配置和钩子在本机；远端 Bash 不提供本地 `$NOVI_SESSION`。切换不会清除已有对话，跨项目时建议用 `/new`。
+- `--ask`、文件版本检查和超时仍然生效。Bash 仍无沙箱。模型请求、会话、附件、`@` 补全、技能、MCP 配置和钩子在本机。`read` 会按完整绝对路径在本地读取已登记的 `SKILL.md` 引用，请与远端项目文件分开调用。远端 Bash 不提供本地 `$NOVI_SESSION`。切换不会清除已有对话，跨项目时建议用 `/new`。
 
 ### 流式 Markdown
 
@@ -329,7 +329,7 @@ printf '解释 Rust 的 Result 类型\n' | novi -p - --json
 
 `-p` 执行一次后退出，`-p -` 从标准输入读取任务。纯文本模式下，最终答案写入 stdout，进度和错误写入 stderr。
 
-自动标题请求即使返回了无效标题，也会按返回的用量计费。在模型生成、上下文压缩、自动标题或缓存续期请求发出前，Novi 会先在磁盘上将费用标为未知。请求期间进程被强制终止，或 JSON 响应、SSE 事件被截断时，恢复会话后费用仍为未知。设置了 `max_cost_usd` 时，若费用未知或预算已用尽，Novi 会阻止后续模型请求。被预算检查拒绝的消息不会进入历史，首条消息被拒绝后仍可恢复空会话。
+自动标题请求即使返回了无效标题，也会按返回的用量计费。在模型生成、上下文压缩、自动标题或缓存续期请求发出前，Novi 会先在磁盘上将费用标为未知。请求期间进程被强制终止、响应被截断或格式无效、开始生成后流式请求失败时，恢复会话后费用仍为未知。设置了 `max_cost_usd` 时，若费用未知或预算已用尽，Novi 会阻止后续模型请求。被预算检查拒绝的消息不会进入历史，首条消息被拒绝后仍可恢复空会话。
 
 `usage.tool_calls` 和 `novi stats --tools` 只统计通过授权和前置钩子后进入执行阶段的工具调用。被拒绝或拦截的调用不计入。
 
@@ -339,22 +339,29 @@ printf '解释 Rust 的 Result 类型\n' | novi -p - --json
 
 更多选项见 `novi --help`。开发与测试见 [AGENTS.md](AGENTS.md)。使用本地模拟服务对比 novi 与 FreeHand 的方法见[离线基准测试](benchmarks/README.md)。
 
-分支推送和拉取请求会触发 [Linux CI](.github/workflows/ci.yml)，在 Ubuntu x86_64 上运行格式检查、Clippy 和完整测试。
+仅在创建、重新打开 PR 或向已有 PR 推送新提交时触发 [Linux CI](.github/workflows/ci.yml)，在 Ubuntu x86_64 上运行格式检查、Clippy 和完整测试。
+
+安装 [act](https://github.com/nektos/act) 并启动 Docker 后，运行 [`./scripts/ci-local.sh`](scripts/ci-local.sh) 即可在本地执行同一工作流的 `linux` 任务，不运行发布流程。脚本优先使用 `DOCKER_HOST`，否则读取当前 Docker 上下文（支持 OrbStack），按 Docker 服务端架构运行 Ubuntu 24.04（Apple Silicon 上为 ARM64）。Rust 工具链和 Cargo 依赖缓存在 Docker 卷中，仍需联网。日志追加到 `act.log`，检查失败时脚本返回非零状态。
 
 ## 发布新版本（维护者）
 
-先将待发布的代码和[发布工作流](.github/workflows/release.yml)提交并推送到 `master`。启用 GitHub Actions，并确保仓库策略允许工作流使用内置 `GITHUB_TOKEN` 创建 Release 和直接向默认分支提交 `Formula/novi.rb`，无需另配个人令牌。
+启用 GitHub Actions，并确保仓库策略允许[发布工作流](.github/workflows/release.yml)使用内置 `GITHUB_TOKEN` 创建 Release 和直接向默认分支提交 `Formula/novi.rb`，无需另配个人令牌。
 
-标签必须与 `Cargo.toml` 的版本一致。例如当前版本为 `0.1.0`，在已推送的发布提交上执行：
+先选择未使用的 `vX.Y.Z` 标签，将 `Cargo.toml` 的版本改为对应的 `X.Y.Z`，运行 `cargo check` 更新 `Cargo.lock`。例如，在提交前执行 `./scripts/ci-local.sh v0.1.2`，脚本会先用本机的 Cargo 和 `jq` 执行与 Release 相同的标签校验，再运行 Linux CI。省略标签时只运行 Linux CI。
+
+将两个版本文件和代码一起提交并推送到 `master` 后，在工作区干净的发布提交上从 Cargo 读取版本并打标签：
 
 ```sh
-git tag -a v0.1.0 -m "novi 0.1.0"
-git push origin v0.1.0
+version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[0].version') &&
+  git tag -a "v$version" -m "novi $version" &&
+  git push origin "refs/tags/v$version"
 ```
 
-只有推送新的 `vX.Y.Z` 标签才会触发构建。发布工作流在 macOS 和 Linux x86_64 上运行测试，所有平台构建和版本检查通过后，创建带安装包和校验值的 Release，再[更新 Homebrew 配方](scripts/publish-release.sh)。如果 Release 已发布但配方推送失败，解决分支权限或冲突后，在 Actions 中重跑失败的任务。它会复用已发布的文件。
+只有推送新的 `vX.Y.Z` 标签才会触发 Release。`preflight` 统一核对版本和默认分支历史。仅当发布提交与 PR 实际测试的合并提交完全一致且检查成功时复用结果，否则先运行格式检查、Clippy 和 Linux x86_64 测试。通过后才并行构建三个平台的安装包。macOS 另跑测试，每个平台都核对二进制版本。
 
-下次发布前先 `git pull --ff-only` 同步配方，修改 `Cargo.toml` 的版本并运行 `cargo check` 更新 `Cargo.lock`，提交并推送后再打新标签。不要移动已发布的标签。
+`publish` 创建包含安装包和校验值的 GitHub Release。独立的 `homebrew` 任务下载并校验已发布文件，再[更新配方](scripts/publish-release.sh)。如果配方推送失败，解决分支权限或冲突后，在 Actions 中单独重跑 `homebrew` 即可，不需要重新构建或发布。
+
+下次发布前先 `git pull --ff-only` 同步配方。重跑工作流仍会使用原标签的提交。若该提交的版本有误，请修正版本并使用新标签，保留原标签。
 
 ## 来源与第三方许可
 

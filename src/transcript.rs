@@ -279,7 +279,13 @@ impl Transcript {
             }
         }
         if let Some(old) = &mut self.fallback {
-            old.items.extend_from_slice(&tail);
+            // A crash between the two writes in save() can leave the checkpoint
+            // already in last_good, followed by images or the turn status.
+            let already_saved = tail.iter().any(|v| v["type"] == "function_call_output")
+                && old.items.windows(tail.len()).any(|batch| batch == tail);
+            if !already_saved {
+                old.items.extend_from_slice(&tail);
+            }
         }
         // Keep the acknowledgement out of the fallback. Between turns it
         // precedes the new question. Mid-turn it follows all tool results.

@@ -83,6 +83,11 @@ pub struct Response {
     pub usage: Value,
 }
 
+// A gateway may report usage or partial output in the failure itself, without deltas.
+fn generated(value: &Value) -> bool {
+    value["usage"].is_object() || value["output"].as_array().is_some_and(|v| !v.is_empty())
+}
+
 impl Model {
     pub fn new(config: Config, transcript: &str, interactive: bool) -> Result<Self> {
         let mut instructions = include_str!("prompt.md")
@@ -359,6 +364,9 @@ impl Model {
             let after = retry::retry_after(response.headers());
             let failure = response.json::<Value>().await.unwrap_or_default();
             let reason = failure.get("error").unwrap_or(&failure);
+            if generated(&failure) {
+                bail!(self.api_error(&format!("HTTP {status}"), None, reason));
+            }
             let mut detail =
                 self.api_error(&format!("HTTP {status}"), Some(status.as_u16()), reason);
             // An explicit HTTP parameter rejection precedes generation. Never
@@ -412,6 +420,7 @@ impl Model {
 
     fn decode_response(&self, value: Value, status: Option<u16>) -> Result<Response> {
         if !value["error"].is_null() {
+            let status = status.filter(|_| !generated(&value));
             bail!(self.api_error("model error", status, &value["error"]));
         }
         if self.config.provider != Provider::Responses {

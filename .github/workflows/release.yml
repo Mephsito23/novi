@@ -12,8 +12,48 @@ defaults:
     shell: bash
 
 jobs:
-  build:
+  preflight:
     if: github.event.created && !github.event.deleted
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check release tag and default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          bash scripts/check-release-tag.sh "$GITHUB_REF_NAME"
+          git merge-base --is-ancestor HEAD "origin/$DEFAULT_BRANCH" || {
+            echo '::error::Release commit must be on the default branch'
+            exit 1
+          }
+      - name: Look for successful Linux CI on the exact commit
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # GitHub indexes PR runs by source SHA; CI checks out the merge SHA.
+          # A squash, rebase or direct push needs a fresh check.
+          if source_sha=$(git rev-parse --verify --quiet 'HEAD^2') &&
+            gh api "repos/{owner}/{repo}/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$source_sha" |
+              jq -e --arg sha "$(git rev-parse HEAD)" --arg source "$source_sha" '
+                [.workflow_runs[] | select(.head_sha == $source and .display_title == ("CI " + $sha))]
+                | .[0].conclusion == "success"' >/dev/null; then
+            echo 'passed=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Run Linux CI when no matching success is available
+        if: steps.ci.outputs.passed != 'true'
+        uses: ./.github/actions/rust
+        with:
+          check: 'true'
+
+  build:
+    needs: preflight
     strategy:
       fail-fast: false
       matrix:
@@ -31,24 +71,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Set up stable Rust
-        run: |
-          rustup update stable --no-self-update
-          rustup default stable
-      - name: Check tag against Cargo.toml
-        run: |
-          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')
-          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
-            echo "::error::Tag must match Cargo.toml (expected v$version)"
-            exit 1
-          fi
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libssl-dev libdbus-1-dev
-      - name: Run tests
-        if: matrix.platform == 'macos-universal' || matrix.platform == 'linux-x86_64'
+      - uses: ./.github/actions/rust
+      - name: Run macOS tests
+        if: runner.os == 'macOS'
         run: cargo test --locked
       - name: Build and package
         run: |
@@ -88,7 +113,23 @@ jobs:
           pattern: novi-*
           merge-multiple: true
           path: dist
-      - name: Publish release and update Homebrew
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash scripts/publish-release.sh
+        run: bash scripts/publish-release.sh publish
+
+  homebrew:
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: homebrew-novi
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+      - name: Update Homebrew from verified release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-release.sh homebrew

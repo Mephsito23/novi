@@ -164,6 +164,9 @@ impl Model {
             _ if !value["error"].is_null() => &value["error"],
             _ => return None,
         };
+        if super::generated(value) || super::generated(&value["response"]) {
+            return None;
+        }
         let mut error = self.api_error(kind, Some(200), reason);
         let advice = reason["retry_after_ms"]
             .as_f64()
