@@ -347,7 +347,7 @@ With [act](https://github.com/nektos/act) installed and Docker running, run [`./
 
 Enable GitHub Actions and make sure repository rules allow the [release workflow](.github/workflows/release.yml) to use the built-in `GITHUB_TOKEN` to create releases and push `Formula/novi.rb` directly to the default branch. No separate personal token is needed.
 
-Choose an unused `vX.Y.Z` tag, set `Cargo.toml` to `X.Y.Z`, and run `cargo check` to update `Cargo.lock`. Before committing, run `./scripts/ci-local.sh v0.1.2` with your intended tag. The script uses local Cargo and `jq` to run the same tag check as Release before starting Linux CI. Omit the tag for Linux CI alone.
+Choose an unused `vX.Y.Z` tag, set `Cargo.toml` to `X.Y.Z`, and run `cargo check` to update `Cargo.lock`. Before committing, run `./scripts/ci-local.sh v0.1.1` with your intended tag. The script uses local Cargo and `jq` to run the same tag check as Release before starting Linux CI. Omit the tag for Linux CI alone.
 
 Commit both version files with the code and push to `master`. From a clean checkout of that release commit, derive the tag from Cargo:
 

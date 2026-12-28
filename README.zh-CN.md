@@ -347,7 +347,7 @@ printf '解释 Rust 的 Result 类型\n' | novi -p - --json
 
 启用 GitHub Actions，并确保仓库策略允许[发布工作流](.github/workflows/release.yml)使用内置 `GITHUB_TOKEN` 创建 Release 和直接向默认分支提交 `Formula/novi.rb`，无需另配个人令牌。
 
-先选择未使用的 `vX.Y.Z` 标签，将 `Cargo.toml` 的版本改为对应的 `X.Y.Z`，运行 `cargo check` 更新 `Cargo.lock`。例如，在提交前执行 `./scripts/ci-local.sh v0.1.2`，脚本会先用本机的 Cargo 和 `jq` 执行与 Release 相同的标签校验，再运行 Linux CI。省略标签时只运行 Linux CI。
+先选择未使用的 `vX.Y.Z` 标签，将 `Cargo.toml` 的版本改为对应的 `X.Y.Z`，运行 `cargo check` 更新 `Cargo.lock`。例如，在提交前执行 `./scripts/ci-local.sh v0.1.1`，脚本会先用本机的 Cargo 和 `jq` 执行与 Release 相同的标签校验，再运行 Linux CI。省略标签时只运行 Linux CI。
 
 将两个版本文件和代码一起提交并推送到 `master` 后，在工作区干净的发布提交上从 Cargo 读取版本并打标签：
 
