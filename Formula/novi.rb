@@ -1,9 +1,9 @@
 class Novi < Formula
   desc "Terminal coding assistant written in Rust"
   homepage "https://github.com/Mephsito23/novi"
-  url "https://github.com/Mephsito23/novi/releases/download/v0.1.0/novi-v0.1.0-macos-universal.tar.gz"
-  version "0.1.0"
-  sha256 "73bd1109b63d24bd552ac6251d16c5270e529bb62c1b0fc2b83243c3cb181b40"
+  url "https://github.com/Mephsito23/novi/releases/download/v0.1.1/novi-v0.1.1-macos-universal.tar.gz"
+  version "0.1.1"
+  sha256 "9ea0f5a2492208d2f20abc020ff9ca9b8ba3e8596e921745db151efdc3440195"
 
   depends_on :macos
 
