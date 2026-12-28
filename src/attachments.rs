@@ -306,7 +306,8 @@ fn article(
             "<b>{label}</b><pre>{}</pre>",
             escape(&crate::session::content_text(&item["content"]))
         );
-    } else if let Some(note) = item["note"].as_str() {
+    } else {
+        let note = item["note"].as_str()?;
         body += &if item["type"] == "summary" {
             format!(
                 "<details><summary>Reasoning summary</summary>{}</details>",
@@ -315,8 +316,6 @@ fn article(
         } else {
             format!("<small>{}</small>", escape(note))
         };
-    } else {
-        return None;
     }
     Some(format!("<article><time>{stamp}</time>{body}"))
 }

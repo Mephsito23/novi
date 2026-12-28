@@ -477,7 +477,7 @@ async fn new_session_restores_welcome_and_separates_first_message() {
     let screen = last_screen(&log);
     let (welcome, _) = screen.split_once(" ╭─ You ─").unwrap();
     assert!(screen.contains(" │ hello "));
-    assert!(welcome.contains("⢀⢆    ⢀⠖⢲") && welcome.contains("⠳⠤⠃   ⠘⠎"));
+    assert!(welcome.contains("⣾⣿⣷⡀  ⢠⣾⣿⣿") && welcome.contains("⣾⣿⡿⠃  ⠈⢿⣿⡿"));
     assert!(welcome.contains("Tools · ask before running") && welcome.contains("test-model"));
     assert_eq!(welcome.lines().last(), Some(""), "{welcome}");
 }

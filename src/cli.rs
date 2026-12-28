@@ -1282,7 +1282,7 @@ async fn conversation(
             Err(e) => ui.notice(&format!("Tab history unavailable: {e}")),
         }
     }
-    if let Some(id) = args.resume {
+    let selected = if let Some(id) = args.resume {
         let id = match id {
             Some(id) => Some(id),
             None => {
@@ -1290,15 +1290,12 @@ async fn conversation(
                 pick(ui, None).await?
             }
         };
-        if let Some(id) = id {
-            console.resume(Session::open(&id)?, args.fork).await?;
-        }
+        id.as_deref().map(Session::open).transpose()?
     } else if args.cont {
         let preferred = tab.as_ref().and_then(|(_, last)| last.as_deref());
         let skip_busy = console.interactive && args.task.is_empty() && !args.fork;
         let (latest, skipped) = Session::latest(console.interactive, preferred, skip_busy)?;
-        if let Some(session) = latest {
-            console.resume(session, args.fork).await?;
+        if latest.is_some() {
             if skipped {
                 ui.notice("Skipped busy sessions; resumed the most recent available session.");
             }
@@ -1310,25 +1307,39 @@ async fn conversation(
                 "No earlier session in this directory; starting a new one."
             });
         }
-    }
-    if console.interactive && console.active.is_none() && console.pending.is_none() {
-        console.pending = Some(Session::reserve(true)?);
-    }
-    if let Some(host) = args.remote {
+        latest
+    } else {
+        None
+    };
+    // Validate the workspace before resume can recover a session or persist a fork.
+    let saved = selected.as_ref().and_then(|s| s.info.remote.as_ref());
+    let workspace = if let Some(host) = args.remote {
+        if let Some(session) = &selected {
+            session.check_cwd()?;
+        }
         let target = Target::parse_ssh(&host)?;
-        let saved = console.workspace().filter(|w| w.target == target);
+        let saved = saved.filter(|w| w.target == target);
         let cwd = args
             .remote_dir
             .as_deref()
             .or_else(|| saved.map(|w| w.cwd.as_str()))
             .unwrap_or("~");
-        let workspace = tui::work(true, target.connect(cwd)).await?;
-        console.set_workspace(workspace)?;
-    } else if console.workspace().is_some_and(|w| w.active) {
+        Some(tui::work(true, target.connect(cwd)).await?)
+    } else {
         ensure!(
-            terminal,
+            terminal || !saved.is_some_and(|w| w.active),
             "resuming an SSH workspace without a terminal requires --remote HOST --yes"
         );
+        None
+    };
+    if let Some(session) = selected {
+        console.resume(session, args.fork).await?;
+    } else if console.interactive {
+        console.pending = Some(Session::reserve(true)?);
+    }
+    if let Some(workspace) = workspace {
+        console.set_workspace(workspace)?;
+    } else if console.workspace().is_some_and(|w| w.active) {
         console.workspace_status();
     }
     if !tui::active() && (!args.task.is_empty() || !terminal) {

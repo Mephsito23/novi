@@ -153,9 +153,9 @@ novi --ask --remote dev --remote-dir /srv/app
 novi -p --yes --remote 'user@host -p 2202' --remote-dir /srv/app '检查测试失败原因'
 ```
 
-- 工作区随会话保存在本机，包含连接参数、密钥路径（如指定）和远端目录，不保存密钥内容。`/new`、`/fork` 继承当前远端，交互式 `/resume` 和 `-c` 恢复对应会话的工作区。非交互调用和恢复远端会话需显式传入 `--remote` 和 `--yes`。ACP 不加载已启用 SSH 的会话。
+- 工作区随会话保存在本机，包含连接参数、密钥路径（如指定）和远端目录，不保存密钥内容。`/new`、`/fork` 继承当前远端，交互式 `/resume` 和 `-c` 恢复对应会话的工作区。非交互调用和恢复远端会话需显式传入 `--remote` 和 `--yes`。缺少 SSH 参数或连接检查失败时，`--fork` 不会创建新会话。ACP 不加载已启用 SSH 的会话。
 - 每次操作单独调用 SSH，远端命令结束后返回输出。失败不自动重放，也不回退到本地。连接或切目录失败时保留原工作区，继续操作前请核对 `/remote status`。断线或取消后请先检查是否已产生改动。
-- `--ask`、文件版本检查和超时仍然生效。Bash 仍无沙箱。模型请求、会话、附件、`@` 补全、技能、MCP 配置和钩子在本机；远端 Bash 不提供本地 `$NOVI_SESSION`。切换不会清除已有对话，跨项目时建议用 `/new`。
+- `--ask`、文件版本检查和超时仍然生效。Bash 仍无沙箱。模型请求、会话、附件、`@` 补全、技能、MCP 配置和钩子在本机。`read` 会按完整绝对路径在本地读取已登记的 `SKILL.md` 引用，请与远端项目文件分开调用。远端 Bash 不提供本地 `$NOVI_SESSION`。切换不会清除已有对话，跨项目时建议用 `/new`。
 
 ### 流式 Markdown
 
@@ -329,7 +329,7 @@ printf '解释 Rust 的 Result 类型\n' | novi -p - --json
 
 `-p` 执行一次后退出，`-p -` 从标准输入读取任务。纯文本模式下，最终答案写入 stdout，进度和错误写入 stderr。
 
-自动标题请求即使返回了无效标题，也会按返回的用量计费。在模型生成、上下文压缩、自动标题或缓存续期请求发出前，Novi 会先在磁盘上将费用标为未知。请求期间进程被强制终止，或 JSON 响应、SSE 事件被截断时，恢复会话后费用仍为未知。设置了 `max_cost_usd` 时，若费用未知或预算已用尽，Novi 会阻止后续模型请求。被预算检查拒绝的消息不会进入历史，首条消息被拒绝后仍可恢复空会话。
+自动标题请求即使返回了无效标题，也会按返回的用量计费。在模型生成、上下文压缩、自动标题或缓存续期请求发出前，Novi 会先在磁盘上将费用标为未知。请求期间进程被强制终止、响应被截断或格式无效、开始生成后流式请求失败时，恢复会话后费用仍为未知。设置了 `max_cost_usd` 时，若费用未知或预算已用尽，Novi 会阻止后续模型请求。被预算检查拒绝的消息不会进入历史，首条消息被拒绝后仍可恢复空会话。
 
 `usage.tool_calls` 和 `novi stats --tools` 只统计通过授权和前置钩子后进入执行阶段的工具调用。被拒绝或拦截的调用不计入。
 
@@ -340,6 +340,8 @@ printf '解释 Rust 的 Result 类型\n' | novi -p - --json
 更多选项见 `novi --help`。开发与测试见 [AGENTS.md](AGENTS.md)。使用本地模拟服务对比 novi 与 FreeHand 的方法见[离线基准测试](benchmarks/README.md)。
 
 分支推送和拉取请求会触发 [Linux CI](.github/workflows/ci.yml)，在 Ubuntu x86_64 上运行格式检查、Clippy 和完整测试。
+
+安装 [act](https://github.com/nektos/act) 并启动 Docker 后，运行 [`./scripts/ci-local.sh`](scripts/ci-local.sh) 即可在本地执行同一工作流的 `linux` 任务，不运行发布流程。脚本优先使用 `DOCKER_HOST`，否则读取当前 Docker 上下文（支持 OrbStack），按 Docker 服务端架构运行 Ubuntu 24.04（Apple Silicon 上为 ARM64）。Rust 工具链和 Cargo 依赖缓存在 Docker 卷中，仍需联网。日志追加到 `act.log`，检查失败时脚本返回非零状态。
 
 ## 发布新版本（维护者）
 

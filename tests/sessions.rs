@@ -381,6 +381,59 @@ async fn recovery_only_appends_missing_journal_records() {
 }
 
 #[tokio::test]
+async fn recovery_after_last_good_write_does_not_duplicate_tools_on_rollback() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    ok(run(dir, &["first"], vec![complete(vec![text("saved")])])
+        .await
+        .0);
+    let path = transcript_path(dir);
+    let items = [
+        call("once", "touch marker"),
+        json!({"type":"function_call_output","call_id":"once","output":"known"}),
+    ];
+    let journal = path.with_file_name("history.jsonl");
+    let pending =
+        json!({"items":items,"running":null,"journal_start":journal.metadata().unwrap().len()});
+    fs::write(path.with_file_name("pending.json"), pending.to_string()).unwrap();
+    let mut file = fs::OpenOptions::new().append(true).open(journal).unwrap();
+    for item in &items {
+        writeln!(file, "{item}").unwrap();
+    }
+    // The process stopped between replacing last_good.json and transcript.json.
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let history = saved["items"].as_array_mut().unwrap();
+    history.extend(items.clone());
+    history.push(json!({"role":"developer","content":"turn status"}));
+    fs::write(path.with_file_name("last_good.json"), saved.to_string()).unwrap();
+    let (out, requests) = run(
+        dir,
+        &["-p", "-c", "--yes", "next"],
+        vec![
+            json!({"error":{"message":"rejected"}}),
+            complete(vec![text("ok")]),
+        ],
+    )
+    .await;
+    ok(out);
+    assert!(!dir.join("marker").exists());
+    let disk: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    for input in [&requests[0]["input"], &requests[1]["input"], &disk["items"]] {
+        for item in &items {
+            assert_eq!(
+                input
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|v| *v == item)
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn recovery_preserves_a_conflicting_journal_and_checkpoint() {
     let home = tempdir().unwrap();
     let dir = home.path();

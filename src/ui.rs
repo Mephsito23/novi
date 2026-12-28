@@ -279,52 +279,27 @@ impl Ui {
         );
     }
 
-    // As in FreeHand's script f, colour follows the pen, not the screen columns.
-    // The second string maps each braille cell to a position from 0 to z.
+    // The three strokes of assets/novi.svg on a 12 × 6 Braille grid.
     fn logo(self) -> [String; 6] {
-        let stops = if self.light() {
-            [
-                [212, 148, 0],
-                [232, 106, 12],
-                [236, 59, 59],
-                [236, 58, 124],
-                [194, 50, 190],
-                [107, 63, 242],
-                [47, 107, 240],
-                [15, 163, 214],
-            ]
-        } else {
-            [
-                [255, 196, 46],
-                [255, 138, 42],
-                [255, 74, 74],
-                [255, 77, 141],
-                [212, 61, 208],
-                [122, 77, 255],
-                [58, 120, 255],
-                [34, 195, 243],
-            ]
-        };
         let rows = [
-            ("   ⢀⢆    ⢀⠖⢲", "   cd    uvx"),
-            ("   ⢸⠘⡄   ⡎⠔⠁", "   bef   tzy"),
-            ("   ⡎ ⢣  ⢸", "   9 h  r"),
-            ("   ⡇ ⠘⡄ ⡇", "   7 ij q"),
-            ("⣰⠋⢸   ⢣⢰⠁", "106   kop"),
-            ("⠳⠤⠃   ⠘⠎", "234   lm"),
+            ("  ", "⣾⣿⣷⡀", "  ⢠⣾⣿⣿"),
+            (" ⢠⣿", "⣿⣿⣷⡀", " ⢸⣿⣿⡇"),
+            (" ⣸⣿⣿", "⣿⣿⣷⡄", "⣿⣿⣿⠁"),
+            (" ⣿⣿⣿", "⠘⢿⣿⣿", "⣿⣿⡟ "),
+            ("⢸⣿⣿⡇ ", "⠈⢿⣿⣿", "⣿⠇ "),
+            ("⣾⣿⡿⠃  ", "⠈⢿⣿⡿", "  "),
         ];
-        rows.map(|(row, along)| {
-            let mut mark = String::new();
-            for (c, at) in row.chars().zip(along.chars()) {
-                if let Some(n) = at.to_digit(36) {
-                    let t = f64::from(n) / 5.;
-                    let i = (t as usize).min(stops.len() - 2);
-                    mark += &self.blend(&c.to_string(), stops[i], stops[i + 1], t - i as f64);
-                } else {
-                    mark.push(c);
-                }
-            }
-            mark + &" ".repeat(12 - row.width())
+        let [mint, blue, violet] = if self.light() {
+            [[0, 131, 125], [32, 98, 204], [107, 63, 242]]
+        } else {
+            [[81, 244, 218], [97, 194, 255], [190, 155, 255]]
+        };
+        std::array::from_fn(|i| {
+            let (left, fold, right) = rows[i];
+            let t = i as f64 / (rows.len() - 1) as f64;
+            self.blend(left, blue, mint, t)
+                + &self.blend(fold, mint, violet, t)
+                + &self.blend(right, violet, blue, t)
         })
     }
 

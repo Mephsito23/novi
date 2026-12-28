@@ -268,6 +268,52 @@ async fn truncated_sse_leaves_cost_unknown_without_replaying() {
 }
 
 #[tokio::test]
+async fn failed_generation_does_not_restore_the_previous_budget() {
+    let delta = json!({"type":"response.output_text.delta","delta":"partial"});
+    let failed = json!({"type":"response.failed","response":{"error":{"message":"late failure"},"usage":{"cost_usd":1.25}}});
+    for response in [
+        sse(vec![delta.clone(), failed.clone()]),
+        sse(vec![failed]),
+        json!({"status":"failed","error":{"message":"late failure"},"usage":{"cost_usd":1.25}}),
+        sse(vec![
+            delta,
+            json!({"type":"error","message":"late failure"}),
+        ]),
+        json!({"status":"completed","usage":{"cost_usd":1.25}}),
+        json!({"status":"completed"}),
+    ] {
+        let home = tempdir().unwrap();
+        let dir = home.path();
+        fs::create_dir(dir.join(".novi")).unwrap();
+        fs::write(dir.join(".novi/config.json"), r#"{"max_cost_usd":1}"#).unwrap();
+        let (out, _) = run(dir, ARGS, vec![response]).await;
+        assert!(!out.status.success());
+        let events = rows(&out);
+        let cost = &one(&events, "result")["usage"]["cost_usd"];
+        assert!(cost.is_null(), "{events:?}");
+        let (out, _) = run(dir, &["-p", "-c", "next"], vec![]).await;
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("max_cost_usd"));
+    }
+}
+
+#[tokio::test]
+async fn rejection_before_generation_keeps_the_known_budget() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    fs::create_dir(dir.join(".novi")).unwrap();
+    fs::write(dir.join(".novi/config.json"), r#"{"max_cost_usd":1}"#).unwrap();
+    let rejected = sse(vec![
+        json!({"type":"response.failed","response":{"error":{"code":"invalid_request_error"}}}),
+    ]);
+    let (out, _) = run(dir, ARGS, vec![rejected]).await;
+    assert!(!out.status.success());
+    assert_eq!(one(&rows(&out), "result")["usage"]["cost_usd"], 0.0);
+    let (out, _) = run(dir, &["-p", "-c", "next"], vec![complete(vec![text("ok")])]).await;
+    assert!(out.status.success());
+}
+
+#[tokio::test]
 async fn hard_stop_during_generation_blocks_resume() {
     let home = tempdir().unwrap();
     let dir = home.path();

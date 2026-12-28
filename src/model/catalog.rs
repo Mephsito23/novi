@@ -197,26 +197,6 @@ pub fn store(cfg: &Config, value: Value) -> Result<Vec<String>> {
     crate::session::write(&file, &serde_json::to_vec(&models)?)?;
     Ok(models.into_keys().collect())
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn known_model_window_without_service_data() {
-        let data: Value = serde_json::from_str(include_str!("capabilities.json")).unwrap();
-        assert_eq!(data["windows"]["gpt-4o"], 128000);
-        assert!(data["efforts"]["api.openai.com"].is_object());
-    }
-    #[test]
-    fn explicit_units_and_cached_price() {
-        let metadata = Metadata::parse(
-            &json!({"context_length":1234,"cost":{"input":2,"cache_read":1,"output":10}}),
-        );
-        assert_eq!(metadata.window, Some(1234));
-        let usage = json!({"input_tokens":1000,"input_tokens_details":{"cached_tokens":100},"output_tokens":10});
-        assert!((metadata.cost(&usage).unwrap() - 0.002).abs() < 1e-10);
-        assert_eq!(Metadata::default().cost(&usage), None);
-    }
-}
 
 // Public suggestions are kept apart from authenticated model lists. Never use
 // this file to decide which models the current account can access.
@@ -361,4 +341,25 @@ pub async fn sync(url: &str) -> Result<usize> {
     );
     crate::session::write(&public_path()?, &encoded)?;
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn known_model_window_without_service_data() {
+        let data: Value = serde_json::from_str(include_str!("capabilities.json")).unwrap();
+        assert_eq!(data["windows"]["gpt-4o"], 128000);
+        assert!(data["efforts"]["api.openai.com"].is_object());
+    }
+    #[test]
+    fn explicit_units_and_cached_price() {
+        let metadata = Metadata::parse(
+            &json!({"context_length":1234,"cost":{"input":2,"cache_read":1,"output":10}}),
+        );
+        assert_eq!(metadata.window, Some(1234));
+        let usage = json!({"input_tokens":1000,"input_tokens_details":{"cached_tokens":100},"output_tokens":10});
+        assert!((metadata.cost(&usage).unwrap() - 0.002).abs() < 1e-10);
+        assert_eq!(Metadata::default().cost(&usage), None);
+    }
 }

@@ -568,7 +568,25 @@ impl Agent {
         };
         let model = &self.model;
         let cfg = &model.config;
-        let remote = self.session.info.ssh().cloned();
+        let mut remote = self.session.info.ssh().cloned();
+        // Decide before confirmation and hooks so they show the actual workspace.
+        if remote.is_some()
+            && let Request::Read { path, files, .. } = &request
+        {
+            let mut names = path.iter().chain(files.iter().flatten());
+            let is_skill = |name: &String| {
+                self.skill_paths
+                    .iter()
+                    .chain(&self.turn_skills)
+                    .any(|p| p.as_os_str() == name.as_str())
+            };
+            if names.clone().any(is_skill) {
+                if !names.all(is_skill) {
+                    return Ok("read: use separate calls for local skills and SSH files".into());
+                }
+                remote = None;
+            }
+        }
         let cwd = match &remote {
             Some(workspace) => workspace.label(),
             None => env::current_dir()?.display().to_string(),

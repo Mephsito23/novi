@@ -1,4 +1,5 @@
 /target/
+/act.log
 .env
 /benchmarks/results/
 /benchmarks/__pycache__/

@@ -153,9 +153,9 @@ novi --ask --remote dev --remote-dir /srv/app
 novi -p --yes --remote 'user@host -p 2202' --remote-dir /srv/app 'Investigate test failures'
 ```
 
-- Local session metadata records the SSH options, key path if specified, and remote directory, not the private key. `/new` and `/fork` inherit the active workspace. Interactive `/resume` and `-c` restore the selected session's workspace. Non-interactive SSH runs, including resumes, require explicit `--remote` and `--yes`. ACP cannot load SSH-enabled sessions.
+- Local session metadata records the SSH options, key path if specified, and remote directory, not the private key. `/new` and `/fork` inherit the active workspace. Interactive `/resume` and `-c` restore the selected session's workspace. Non-interactive SSH runs, including resumes, require explicit `--remote` and `--yes`. Missing SSH options or a failed connection check leave no new `--fork` session. ACP cannot load SSH-enabled sessions.
 - Each operation uses a separate SSH invocation and returns output on completion. A failure never replays the operation or falls back to local tools. Failed switches leave the previous workspace selected. Check `/remote status` before proceeding and inspect for partial changes after disconnects or cancellations.
-- `--ask`, version checks and timeouts still apply. Bash is unsandboxed. Model requests, sessions, attachments, `@` completion, skills, MCP configuration and hooks stay local. Remote Bash has no local `$NOVI_SESSION`. Switching does not clear existing conversation history; use `/new` when changing projects.
+- `--ask`, version checks and timeouts still apply. Bash is unsandboxed. Model requests, sessions, attachments, `@` completion, skills, MCP configuration and hooks stay local. `read` resolves registered `SKILL.md` references locally by exact absolute path. Read remote project files in a separate call. Remote Bash has no local `$NOVI_SESSION`. Switching does not clear existing conversation history; use `/new` when changing projects.
 
 ### Streaming Markdown
 
@@ -322,7 +322,7 @@ Configure your model and credentials in the terminal first. In an Agent Client P
 
 ## Scripting
 
-Automatic title requests count toward the budget even if the title is unusable. Before generation, compaction, title requests and cache refreshes, Novi saves an unknown cost on disk. If the process stops during the request or a JSON response or SSE event is cut short, the cost stays unknown on resume. With `max_cost_usd` set, an unknown or exhausted budget blocks further model requests. Rejected messages stay out of the history. If the first message is rejected, you can still resume the empty session.
+Automatic title requests count toward the budget even if the title is unusable. Before generation, compaction, title requests and cache refreshes, Novi saves an unknown cost on disk. If the process stops during the request, the response is truncated or malformed, or the stream fails after generation starts, the cost stays unknown on resume. With `max_cost_usd` set, an unknown or exhausted budget blocks further model requests. Rejected messages stay out of the history. If the first message is rejected, you can still resume the empty session.
 
 `usage.tool_calls` and `novi stats --tools` count tools that entered execution after approval and pre-tool hooks. Denied and blocked calls are excluded.
 
@@ -340,6 +340,8 @@ With `-p` or piped input, novi disables all tools by default, including read-onl
 Run `novi --help` for more options. See [AGENTS.md](AGENTS.md) for development and testing instructions and [Offline benchmarks](benchmarks/README.md) for a comparison with FreeHand using a local mock server. Both guides are in Chinese.
 
 Branch pushes and pull requests trigger [Linux CI](.github/workflows/ci.yml), which runs formatting checks, Clippy and the full test suite on Ubuntu x86_64.
+
+With [act](https://github.com/nektos/act) installed and Docker running, run [`./scripts/ci-local.sh`](scripts/ci-local.sh) to execute only the `linux` job, not the release workflow. The script uses `DOCKER_HOST` or the active Docker context (including OrbStack) and runs Ubuntu 24.04 on the Docker server's architecture (ARM64 on Apple Silicon). Docker volumes cache Rust toolchains and Cargo dependencies, but network access is still required. Output is appended to `act.log` and the script exits nonzero on failure.
 
 ## Publishing a release (maintainers)
 
