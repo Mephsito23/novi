@@ -308,7 +308,24 @@ pub struct Config {
     pub compaction: crate::compaction::Settings,
     pub reasoning_effort: Option<String>,
     pub context_window: Option<u64>,
+    pub window_source: &'static str,
     pub context_bar: crate::ui::ContextBar,
+}
+
+fn resolve_window(
+    configured: Option<NonZeroU64>,
+    per_model: Option<&NonZeroU64>,
+    catalog: Option<u64>,
+) -> (Option<u64>, &'static str) {
+    if let Some(n) = configured {
+        (Some(n.get()), "config.json · context_window")
+    } else if let Some(n) = per_model {
+        (Some(n.get()), "config.json · model_windows")
+    } else if catalog.is_some() {
+        (catalog, "model catalog")
+    } else {
+        (None, "unknown")
+    }
 }
 
 pub fn validate_key_env(name: &str) -> Result<()> {
@@ -813,15 +830,18 @@ impl Config {
             &endpoint,
         )?;
         let metadata = crate::model::catalog::lookup(&catalog_scope, &endpoint, model);
-        let window = if model == self.model {
-            self.context_window
-        } else if settings.model.as_deref() == Some(model) {
-            settings.context_window.map(NonZeroU64::get)
+        let (window, source) = if model == self.model && self.context_window.is_some() {
+            (self.context_window, self.window_source)
         } else {
-            None
-        }
-        .or_else(|| settings.model_windows.get(model).map(|w| w.get()))
-        .or(metadata.window);
+            let configured = settings
+                .context_window
+                .filter(|_| model != self.model && settings.model.as_deref() == Some(model));
+            resolve_window(
+                configured,
+                settings.model_windows.get(model),
+                metadata.window,
+            )
+        };
         self.compaction = crate::compaction::Settings::resolve(
             settings.compaction.unwrap_or_default(),
             provider.name(),
@@ -839,6 +859,7 @@ impl Config {
         self.catalog_scope = catalog_scope;
         self.metadata = metadata;
         self.context_window = window;
+        self.window_source = source;
         self.model = model.into();
         self.options(settings.model_options.get(model))?;
         self.fit_effort();
@@ -1122,11 +1143,11 @@ impl Config {
         let catalog_scope =
             crate::model::catalog::scope(&binding, service.as_ref(), provider, &endpoint)?;
         let metadata = crate::model::catalog::lookup(&catalog_scope, &endpoint, &model);
-        let context_window = settings
-            .context_window
-            .map(NonZeroU64::get)
-            .or_else(|| settings.model_windows.get(&model).map(|w| w.get()))
-            .or(metadata.window);
+        let (context_window, window_source) = resolve_window(
+            settings.context_window,
+            settings.model_windows.get(&model),
+            metadata.window,
+        );
         let compaction = crate::compaction::Settings::resolve(
             settings.compaction.unwrap_or_default(),
             provider.name(),
@@ -1218,6 +1239,7 @@ impl Config {
             stream: chatgpt || settings.stream.unwrap_or(true),
             reasoning_effort: initial_effort(provider, settings.reasoning_effort),
             context_window,
+            window_source,
             context_bar: settings.context_bar,
         };
         cfg.options(options)?;

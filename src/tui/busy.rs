@@ -84,32 +84,11 @@ async fn dispatch(task: &str, yes: bool, key: Option<&str>, output_limit: usize)
             interactive::copy(arg, &crate::session::replies(&info)?).await?;
         }
         "/status" | "/usage" => {
-            let (ui, info, provider, credential, chatgpt, skills, commands) = with(|v| {
-                (
-                    v.ui,
-                    v.info.clone(),
-                    v.status["provider"].as_str().unwrap_or_default().to_owned(),
-                    v.credential.clone(),
-                    v.chatgpt,
-                    v.project.commands.values().filter(|c| c.skill).count(),
-                    v.project.commands.len(),
-                )
-            })
-            .context("missing TUI")?;
-            if let Some(info) = info {
-                let footer = with(|v| v.footer.clone()).context("missing footer")?;
-                ui.status(&footer, &info, &provider);
-                if chatgpt {
-                    line!("  ChatGPT plan usage · https://chatgpt.com/settings/usage");
-                }
-                if name == "/status" {
-                    line!("  Accounts      {}", crate::config::account_status()?);
-                    line!(
-                        "  Extras        {} MCP servers · {skills} skills",
-                        crate::config::servers()?.len()
-                    );
-                    line!("  Gateway       {credential} · {commands} extensions");
-                }
+            let (ui, footer, info, connection) =
+                with(|v| (v.ui, v.footer.clone(), v.info.clone(), v.connection.clone()))
+                    .context("missing TUI")?;
+            if let Some(status) = connection {
+                status.show(ui, &footer, info.as_ref(), name == "/usage")?;
             }
         }
         "/help" => {

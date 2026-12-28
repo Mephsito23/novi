@@ -285,6 +285,41 @@ async fn rate_limit_and_small_request_budget_do_not_purchase_summaries() {
 }
 
 #[tokio::test]
+async fn window_edge_uses_reported_input_and_logs_the_triggering_estimate() {
+    for enabled in [false, true] {
+        let home = tempdir().unwrap();
+        let dir = home.path();
+        fs::create_dir(dir.join(".novi")).unwrap();
+        let cfg =
+            json!({"context_window":20000,"compaction":{"enabled":enabled,"keep_recent_tokens":0}});
+        fs::write(dir.join(".novi/config.json"), cfg.to_string()).unwrap();
+        let mut answer = reply("past answer");
+        answer["usage"]["input_tokens"] = json!(5000);
+        let (out, _) = run(dir, &[&"first".repeat(400)], vec![answer]).await;
+        assert!(out.status.success());
+        let (out, req) = run(
+            dir,
+            &["-c", "-p", "--json", "continue"],
+            vec![reply("checkpoint"), reply("done")],
+        )
+        .await;
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(req.len(), 2, "enabled={enabled}");
+        let start = std::str::from_utf8(&out.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|row| row["type"] == "compaction_start")
+            .unwrap();
+        let before = start["tokens_before"].as_u64().unwrap();
+        assert!(before > 5000);
+        let journal =
+            fs::read_to_string(transcript_path(dir).with_file_name("history.jsonl")).unwrap();
+        assert!(journal.contains(&format!("Context compacted · ≈{before} → 30 tokens")));
+    }
+}
+
+#[tokio::test]
 async fn saved_usage_applies_only_to_the_same_prefix_and_model() {
     for change in ["none", "edit", "model"] {
         let home = tempdir().unwrap();
@@ -359,6 +394,31 @@ async fn invalid_compaction_configuration_fails_before_any_request() {
         assert!(!out.status.success() && out.stdout.is_empty(), "{invalid}");
         assert_eq!(fs::read(path).unwrap(), before);
     }
+}
+
+#[tokio::test]
+async fn edited_context_and_compaction_use_the_same_estimate() {
+    let home = session(enabled(), vec![]);
+    let dir = home.path();
+    fs::write(dir.join("edited"), json!({"items":old()}).to_string()).unwrap();
+    let edit = call("edit", r#"cp edited "$NOVI_SESSION/transcript.json""#);
+    let (out, _) = run(
+        dir,
+        &["-p", "--json", "--yes", "--resume", "old", "go"],
+        vec![complete(vec![edit]), reply("checkpoint"), reply("done")],
+    )
+    .await;
+    assert!(out.status.success(), "{out:?}");
+    let rows: Vec<Value> = std::str::from_utf8(&out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let event = |name: &str| rows.iter().find(|e| e["type"] == name).unwrap();
+    assert_eq!(
+        event("context_edit")["tokens_after_est"],
+        event("compaction_start")["tokens_before"]
+    );
 }
 
 #[tokio::test]

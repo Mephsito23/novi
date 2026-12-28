@@ -124,7 +124,8 @@ novi --ask --trust-project  # Load project instructions and command templates an
 | `/model` / Alt+P | Type to filter models by name. Use ↑↓ to navigate, Enter to select, and Esc to cancel. Choose `Use “…”` to enter a model outside the list. |
 | `/context show` / `/context` | View the context or open it in your editor. |
 | `/new` / `/clear` | Return to the welcome screen to start a new conversation. The previous session stays saved. |
-| `/usage` | View session usage, cost, and tool counts for this branch. |
+| `/status` | See the model, context usage, window source, request and session cache hit rates, and gateway. |
+| `/usage` | View session usage, cost, and ranked tool and Bash command counts for this branch. |
 | `/sessions` / `/resume` | List saved sessions or switch to one without quitting novi. |
 | `/fork` / `/export` | Continue in a copy or export the session as HTML. Use `/export notes.md` for Markdown. |
 | `/help` / `/exit` | Show commands and shortcuts or quit novi. |
@@ -209,7 +210,7 @@ novi stats --tools                           # Current folder, most frequent fir
 novi stats --tools --all --days 7 --by-model # All projects over 7 days, by model and overall
 ```
 
-`Tool calls` counts calls started after argument validation, approval, and pre-hooks, including failed runs. One `read` of multiple files counts once. Unused built-ins appear with a zero. During a run, `/usage` and `/status` show tools used on the current branch.
+`Tool calls` counts calls started after argument validation, approval, and pre-hooks, including failed runs. One `read` of multiple files counts once. Unused built-ins appear with a zero. During a run, `/status` shows a summary and `/usage` shows the full rankings.
 
 `Bash commands` counts command names in the script. For example, `rg foo | head; rg bar` counts as one `bash`, two `rg`, and one `head`. This is static analysis, not a process trace: skipped branches can count, loops count as written, and dynamic commands and child scripts aren't expanded. Manual `!` and `!!` commands don't count.
 
@@ -234,6 +235,8 @@ novi sessions restore ID                 # Restore a trashed session
 Forking copies the session, not your project files. If you see `session in use`, wait for the original task to finish and type `/exit` in the original terminal. Esc stops the task but keeps the session locked.
 
 **History and model context are different.** novi stores sessions in `~/.novi/sessions/`. Near the context limit, novi may make an extra, potentially billable request to summarize earlier messages. Use `/context show` to inspect the active context. Editing it with `/context` changes what the model sees next, not the saved conversation history.
+
+The footer, `/status`, and `/context show` show the latest main request's input tokens under `Context`, including cached input. `≈` marks an estimate after an edit. `Window source` identifies the configuration setting or model catalog that supplied the limit. `Request cache` covers the latest main request. `Session cache` covers the entire session. Before the next request, automatic compaction checks the measured input for an unchanged prefix plus an estimate for new replies, tool results, and messages. `Session total` adds up usage across requests, including summaries, and stays cumulative after compaction.
 
 ## Native tools
 

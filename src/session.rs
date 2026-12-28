@@ -46,6 +46,8 @@ pub struct Info {
     pub input_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_context_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cached_tokens: Option<u64>,
     pub cached_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd: Option<f64>,
@@ -173,6 +175,7 @@ impl Info {
             context_edits: 0,
             input_tokens: 0,
             last_context_tokens: None,
+            last_cached_tokens: None,
             cached_tokens: 0,
             output_tokens: 0,
             cost_usd: Some(0.),
@@ -217,6 +220,12 @@ impl Info {
 
     pub(crate) fn save(&self, dir: &Path) -> Result<()> {
         write(&dir.join("session.json"), &serde_json::to_vec_pretty(self)?)
+    }
+
+    pub fn clear_context_usage(&mut self) {
+        self.last_context_tokens = None;
+        self.last_cached_tokens = None;
+        self.compaction_usage = None;
     }
 
     pub fn calls(&self) -> u64 {
@@ -885,7 +894,7 @@ impl Session {
         }
         if !self.info.model.is_empty() && self.info.model != *model {
             self.transcript.drop_reasoning();
-            self.info.last_context_tokens = None;
+            self.info.clear_context_usage();
         }
         self.info.model = model.to_owned();
         self.info.remember(&service.config);

@@ -66,7 +66,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/logout", "Sign out or remove a saved API key"),
     ("/model", "Choose a model · Alt+P"),
     ("/effort", "Set reasoning effort · default to reset"),
-    ("/usage", "Session tokens and cost"),
+    ("/usage", "Session cost, tokens and tool counts"),
     ("/vim", "Toggle Vim input mode"),
     ("/skills", "List available skills"),
     ("/trust", "Show project trust and root"),
@@ -435,13 +435,8 @@ pub fn session_status(info: &crate::session::Info, cfg: &crate::config::Config) 
     with(|v| {
         v.image_limit = cfg.image_limit;
         v.info = Some(info.clone());
-        v.credential = format!(
-            "{} · credential {}",
-            cfg.endpoint.origin().ascii_serialization(),
-            cfg.credential
-        );
+        v.connection = Some(crate::ui::Status::new(cfg, &v.project));
         v.server = cfg.endpoint.host_str().unwrap_or_default().to_string();
-        v.chatgpt = cfg.chatgpt;
         v.status = serde_json::json!({"model_calls":info.calls(),"tool_calls":info.tool_calls,"context_edits":info.context_edits,"model":cfg.model,"provider":cfg.provider.name(),"effort":cfg.reasoning_effort,
         "last_context_tokens":info.last_context_tokens,"session":info.id,"input_tokens":info.input_tokens,"output_tokens":info.output_tokens,"cost_usd":info.cost_usd})
     });
@@ -468,7 +463,7 @@ pub fn clear() {
     with(|v| {
         v.slam = None;
         v.info = None;
-        v.credential.clear();
+        v.connection = None;
     });
     with(|v| v.status = serde_json::json!({}));
     with(|v| v.screen.clear());
@@ -1076,9 +1071,8 @@ struct View {
     steering: usize,
     local: bool,
     info: Option<crate::session::Info>,
-    credential: String,
+    connection: Option<crate::ui::Status>,
     server: String,
-    chatgpt: bool,
     changed_theme: Option<Ui>,
     side: Option<tokio::sync::mpsc::Sender<String>>,
     side_stop: Option<oneshot::Sender<()>>,
@@ -1139,9 +1133,8 @@ impl View {
             steering: 0,
             local: false,
             info: None,
-            credential: String::new(),
+            connection: None,
             server: String::new(),
-            chatgpt: false,
             changed_theme: None,
             side: None,
             side_stop: None,

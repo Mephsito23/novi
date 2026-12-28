@@ -475,7 +475,7 @@ async fn new_session_restores_welcome_and_separates_first_message() {
     assert_eq!(out.stdout, b"ok\n");
     assert!(log.matches("novi  v").count() >= 3);
     let screen = last_screen(&log);
-    let (welcome, _) = screen.split_once(" ╭─ You ─").unwrap();
+    let (welcome, _) = screen.split_once(" ╭─ Me ─").unwrap();
     assert!(screen.contains(" │ hello "));
     assert!(welcome.contains("⣾⣿⣷⡀  ⢠⣾⣿⣿") && welcome.contains("⣾⣿⡿⠃  ⠈⢿⣿⡿"));
     assert!(welcome.contains("Tools · ask before running") && welcome.contains("test-model"));
@@ -756,6 +756,12 @@ async fn context_uses_visual_and_reloads_edits_without_a_model_call() {
     use std::os::unix::fs::PermissionsExt;
     let home = tempdir().unwrap();
     let dir = home.path();
+    fs::create_dir(dir.join(".novi")).unwrap();
+    fs::write(
+        dir.join(".novi/config.json"),
+        r#"{"context_window":922000}"#,
+    )
+    .unwrap();
     let editor = dir.join("test editor");
     fs::write(
         &editor,
@@ -782,7 +788,8 @@ fi
             ("The context is unchanged.", ""),
             ("Ask novi anything", "/context\r"),
             ("Your edits are sent", ""),
-            ("Ask novi anything", "next\r"),
+            ("Ask novi anything", "/status\r"),
+            ("/ 922,000 tokens", "next\r"),
             ("Done in", ""),
             ("Ask novi anything", "\x04"),
         ],
@@ -813,6 +820,21 @@ fi
     assert!(!log.contains("\"input_text\""));
     let journal = fs::read_to_string(transcript_path(dir).with_file_name("history.jsonl")).unwrap();
     assert_eq!(journal.matches("You edited context").count(), 1);
+    let estimate = journal
+        .split_once("→ ≈")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap();
+    let shown = log
+        .split_once("/ 922,000 tokens")
+        .unwrap()
+        .0
+        .rsplit_once('≈')
+        .unwrap()
+        .1;
+    assert_eq!(shown.trim().replace(',', ""), estimate);
     assert!(!req[1].to_string().contains("You edited context"));
     let p = pty();
     let reader = interact(p.master, &[("Ask novi anything", "\x04")]);
@@ -825,6 +847,60 @@ fi
     let replay = reader.join().unwrap();
     assert!(out.status.success() && out.stdout.is_empty());
     assert!(replay.contains("You edited context"));
+}
+
+#[tokio::test]
+async fn status_separates_request_cache_from_session_totals_and_keeps_rankings_in_usage() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    fs::create_dir(dir.join(".novi")).unwrap();
+    fs::write(
+        dir.join(".novi/config.json"),
+        r#"{"context_window":272000}"#,
+    )
+    .unwrap();
+    let mut answer = complete(vec![text("done")]);
+    answer["usage"]["input_tokens"] = serde_json::json!(107989);
+    answer["usage"]["input_tokens_details"] = serde_json::json!({"cached_tokens":106487});
+    let (out, _) = common::run(
+        dir,
+        &["--yes", "go"],
+        vec![complete(vec![call("one", "echo ok")]), answer],
+    )
+    .await;
+    assert!(out.status.success());
+    let p = pty_rows(42);
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "/status\r"),
+            ("Accounts", "/usage\r"),
+            ("echo 1", "\x04"),
+        ],
+    );
+    let path = transcript_path(dir);
+    let id = path
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let (out, _) = run_with(dir, &["--resume", id], vec![], |cmd| {
+        cmd.env("TERM", "xterm")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success() && out.stdout.is_empty());
+    let status = log.split_once("Accounts").unwrap().0;
+    assert!(!status.contains("Bash cmds") && !status.contains("echo 1"));
+    assert!(status.contains("107,989 / 272,000 tokens · 39.7%"));
+    assert!(status.contains("config.json · context_window"));
+    assert!(status.contains("98.61% hit · 106,487 cached · 1,502 new"));
+    assert!(status.contains("98.58% hit · 106,487 cached"));
+    assert!(log.contains("Bash cmds") && log.contains("echo 1"));
 }
 
 #[tokio::test]
@@ -846,7 +922,7 @@ async fn meter_shows_zero_tracks_last_input_and_survives_resume() {
             ("506 tokens · 0%", "no usage\r"),
             ("Done in", ""),
             ("0 tokens · 0%", "/status\r"),
-            ("0 tokens of 922000 (0%)", "fourth\r"),
+            ("0 / 922,000 tokens · 0.0%", "fourth\r"),
             ("131.3k tokens · 14%", "\x04"),
         ],
     );
@@ -879,7 +955,8 @@ async fn meter_shows_zero_tracks_last_input_and_survives_resume() {
         p.master,
         &[
             ("131.3k tokens · 14%", "/status\r"),
-            ("131300 tokens of 922000", "\x04"),
+            ("131,300 / 922,000 tokens", "/context show\r"),
+            ("Session total", "\x04"),
         ],
     );
     let (out, _) = run_with(dir, &["-c"], vec![], |cmd| {
@@ -890,6 +967,8 @@ async fn meter_shows_zero_tracks_last_input_and_survives_resume() {
     .await;
     let log = reader.join().unwrap();
     assert!(out.status.success() && out.stdout.is_empty(), "{log}");
+    assert!(log.contains("items · 131,300 / 922,000 tokens · 14.2%"));
+    assert!(log.contains("Session total · 132195 input"));
 }
 
 #[tokio::test]
@@ -3540,16 +3619,16 @@ async fn automatic_title_uses_no_tools_and_is_not_a_conversation_turn() {
         &[
             ("Ask novi anything", "first prompt\r"),
             ("Session title: Local topic", "/status\r"),
-            ("60 (0 cached)", "\x04"),
+            ("60 in · 10 out", ""),
+            ("25.00% hit · 15 cached", "\x04"),
         ],
     );
+    let mut first = complete(vec![text("first reply")]);
+    first["usage"]["input_tokens_details"] = serde_json::json!({"cached_tokens":15});
     let (out, requests) = run_with(
         dir.path(),
         &[],
-        vec![
-            complete(vec![text("first reply")]),
-            complete(vec![text("Local topic")]),
-        ],
+        vec![first, complete(vec![text("Local topic")])],
         |cmd| {
             cmd.env("TERM", "xterm")
                 .stdin(p.slave.try_clone().unwrap())
@@ -3560,6 +3639,7 @@ async fn automatic_title_uses_no_tools_and_is_not_a_conversation_turn() {
     let log = reader.join().unwrap();
     assert!(out.status.success(), "{log}");
     assert_eq!(out.stdout, b"first reply\n");
+    assert!(log.contains("50.00% hit · 15 cached · 15 new"));
     assert_eq!(requests[1]["tools"], serde_json::json!([]));
     assert!(!requests[1].to_string().contains("transcript.json"));
     let path = transcript_path(dir.path());
@@ -4098,7 +4178,7 @@ async fn queued_templates_and_skills_are_expanded_once() {
     }
     assert_eq!(input.matches("unique-skill-body").count(), 2);
     let history = last_screen(&log);
-    assert!(history.contains(" │ /init               │\n ╰─────────────────────╯\n │\n ╭─ You ───────────────╮\n │ /review"), "{history}");
+    assert!(history.contains(" │ /init               │\n ╰─────────────────────╯\n │\n ╭─ Me ────────────────╮\n │ /review"), "{history}");
     assert!(history.contains(" │ template=hello"), "{history}");
     assert!(!history.contains("/custom hello") && !history.contains("unique-skill-body"));
 
@@ -4115,7 +4195,7 @@ async fn queued_templates_and_skills_are_expanded_once() {
     assert!(out.status.success());
     let history = last_screen(&log);
     assert!(
-        history.contains(" ├─ Ran 1 command  ▸ Expand\n │\n ╭─ You ")
+        history.contains(" ├─ Ran 1 command  ▸ Expand\n │\n ╭─ Me ")
             && history.contains(" │ Queued · "),
         "{history}"
     );
@@ -4840,7 +4920,7 @@ async fn ctrl_f_can_limit_matches_to_framed_user_messages() {
     let screen = last_screen(&log);
     assert!(
         screen.contains(
-            " ╭─ You ───────────────╮\n │ 定位问题            │\n ╰─────────────────────╯"
+            " ╭─ Me ────────────────╮\n │ 定位问题            │\n ╰─────────────────────╯"
         ),
         "{screen}"
     );
@@ -5344,7 +5424,7 @@ async fn startup_picker_cancel_starts_fresh_and_continue_prefers_interactive_his
             assert_eq!(resumed.next(), Some(""), "{history}");
             assert_eq!(
                 resumed.next(),
-                Some(" ╭─ You ───────────────╮"),
+                Some(" ╭─ Me ────────────────╮"),
                 "{history}"
             );
             assert_eq!(

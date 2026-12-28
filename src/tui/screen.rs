@@ -1299,7 +1299,7 @@ impl Screen {
             for y in rows.start.max(first)..rows.end.min(end) {
                 let line = &mut lines[y - first];
                 if y == rows.start && self.rows[y] == " │" {
-                    let label = if size >= 10 { "─ You " } else { "" };
+                    let label = if size >= 10 { "─ Me " } else { "" };
                     let rule = "─".repeat(size - 3 - label.width());
                     *line = self.ui.paint(Accent, &format!(" ╭{label}{rule}╮"));
                 } else if y + 1 == rows.end {

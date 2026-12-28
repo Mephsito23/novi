@@ -84,6 +84,11 @@ impl Repairs {
     }
 }
 
+struct Compacted {
+    before: u64,
+    items: Vec<Value>,
+}
+
 pub struct Agent {
     pub model: Model,
     initial_context: Option<String>,
@@ -167,8 +172,14 @@ impl Agent {
                 transcript.path().display()
             );
         }
-        if session.info.model != model.config.model {
-            session.info.last_context_tokens = None;
+        if session.info.model != model.config.model
+            || session
+                .info
+                .selection
+                .as_ref()
+                .is_some_and(|s| s.provider != model.config.provider.name())
+        {
+            session.info.clear_context_usage();
         }
         let resumed = !session.reserved();
         session.initialize()?;
@@ -247,7 +258,7 @@ impl Agent {
     pub fn switch_model(&mut self, mut cfg: Config) {
         cfg.progress_updates = self.model.config.progress_updates;
         if self.session.info.model != cfg.model || self.model.config.provider != cfg.provider {
-            self.session.info.last_context_tokens = None;
+            self.session.info.clear_context_usage();
             self.context_estimate = None;
             self.warned = false;
         }
@@ -321,6 +332,7 @@ impl Agent {
             .context_estimate
             .or(self.session.info.last_context_tokens)
             .filter(|&n| n > 0);
+        let estimate = self.context_tokens();
         let inspect_images = events::schema_v1() || crate::tui::active();
         let viewed = if by_model && new.images > 0 && inspect_images {
             self.session.transcript.viewed_images(old.items, new.items)
@@ -331,21 +343,22 @@ impl Agent {
             events::emit(
                 json!({"type":"context_edit","when":if by_model {"mid-turn"}else{"between turns"},
                 "before":old.items,"after":new.items,"bytes_before":old.bytes,"bytes_after":new.bytes,
-                "tokens_before":before,"tokens_after_est":before.map(|n|old.estimate(n,&new)),
+                "tokens_before":before,"tokens_after_est":estimate,
                 "images_before":old.images,"images_after":new.images,"viewed":viewed}),
             )?;
         }
+        self.context_estimate = Some(estimate);
+        crate::tui::usage(self.footer());
         let mut displayed = false;
-        if let (Some(before), Some(window)) = (before, self.model.config.context_window) {
-            let estimate = old.estimate(before, &new);
+        if let Some(before) = before {
             note += &format!(
                 " · {before} → ≈{estimate} tokens ({:+} · {:+.1}%)",
                 estimate as i128 - before as i128,
                 100. * (estimate as f64 / before as f64 - 1.)
             );
-            self.context_estimate = Some(estimate);
-            crate::tui::usage(self.footer());
-            if viewed.is_none() {
+            if viewed.is_none()
+                && let Some(window) = self.model.config.context_window
+            {
                 displayed = crate::tui::context_change(
                     before,
                     estimate,
@@ -573,15 +586,16 @@ impl Agent {
             self.check_budget()?;
             if let Some(note) = progress.as_mut().and_then(|p| p.note(Instant::now())) {
                 let item = message("developer", note);
-                if let Some(items) = &mut compacted {
-                    items.push(item);
+                if let Some(summary) = &mut compacted {
+                    summary.items.push(item);
                 } else {
                     self.session.append(vec![item])?;
                 }
             }
             // Keep the transport and tool futures off the CLI's nested async stack.
+            let replacement = compacted.as_ref().map(|summary| summary.items.as_slice());
             let (mut response, mut preview, mut deltas) = match Box::pin(self.request_step(
-                compacted.as_deref(),
+                replacement,
                 &mut ongoing,
                 &mut remaining,
             ))
@@ -645,17 +659,20 @@ impl Agent {
                     .notice("Context ≥85% · /context to edit or /new to start fresh");
             }
             self.warned = high;
-            self.session.info.compaction_usage = self.model.config.compaction.enabled.then(|| {
+            // The window-edge fallback needs the same measured prefix as a custom threshold.
+            self.session.info.compaction_usage = (used > 0).then(|| {
                 compaction::Usage::new(
                     &self.model.config.model,
                     &self.model.instructions,
-                    compacted
-                        .as_deref()
-                        .unwrap_or_else(|| self.session.transcript.items()),
+                    replacement.unwrap_or_else(|| self.session.transcript.items()),
                     used,
                 )
             });
             self.session.info.last_context_tokens = Some(used);
+            self.session.info.last_cached_tokens =
+                response.usage["input_tokens_details"]["cached_tokens"]
+                    .as_u64()
+                    .filter(|&cached| cached <= used);
             self.context_estimate = None;
             let steered = response.steered.clone();
             for usage in &response.prior_usage {
@@ -695,13 +712,7 @@ impl Agent {
                 )?;
             }
             events::step_usage(used, generated)?;
-            if let Some(items) = compacted {
-                let before = compaction::context_tokens(
-                    &self.model.config.model,
-                    &self.model.instructions,
-                    self.session.transcript.items(),
-                    None,
-                );
+            if let Some(Compacted { before, items }) = compacted {
                 let after = if used > 0 {
                     used.to_string()
                 } else {
@@ -815,23 +826,23 @@ impl Agent {
         bail!("max_turns={} reached", self.max_turns)
     }
 
-    async fn compact(&mut self, force: bool, remaining: &mut usize) -> Result<Option<Vec<Value>>> {
+    fn context_tokens(&self) -> u64 {
+        compaction::context_tokens(
+            &self.model.config.model,
+            &self.model.instructions,
+            self.session.transcript.items(),
+            self.session.info.compaction_usage.as_ref(),
+        )
+    }
+
+    async fn compact(&mut self, force: bool, remaining: &mut usize) -> Result<Option<Compacted>> {
         let cfg = &self.model.config;
         let policy = &cfg.compaction;
         if !force && policy.limit.is_none() {
             return Ok(None);
         }
         let items = self.session.transcript.items();
-        let before = compaction::context_tokens(
-            &cfg.model,
-            &self.model.instructions,
-            items,
-            self.session
-                .info
-                .compaction_usage
-                .as_ref()
-                .filter(|_| policy.enabled),
-        );
+        let before = self.context_tokens();
         if !force && policy.limit.is_some_and(|limit| before <= limit) {
             return Ok(None);
         }
@@ -965,7 +976,10 @@ impl Agent {
             &archive,
             !self.model.config.compaction.enabled,
         )?;
-        Ok(Some(replacement))
+        Ok(Some(Compacted {
+            before,
+            items: replacement,
+        }))
     }
 
     fn account(&mut self, usage: &Value) -> String {

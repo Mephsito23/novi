@@ -724,66 +724,35 @@ impl Console {
                 if cmd == "/status" && self.workspace().is_some() {
                     self.workspace_status();
                 }
-                if let Some(s) = &self.pending {
-                    tui::line!("  Session ID    {}", s.info.id);
-                }
-                if self.active.is_none() && cmd == "/usage" {
-                    self.ui
-                        .notice("This session · 0 model calls · 0 in · 0 cached · 0 out · $0.00");
+                let usage = cmd == "/usage";
+                if self.active.is_none() && usage {
+                    if let Some(s) = &self.pending {
+                        tui::line!("  Session ID    {}", s.info.id);
+                    }
+                    self.ui.notice("This session · 0 model calls · 0 in · 0 cached · 0 out · $0.00");
                     return Ok(());
                 }
-                if self.active.is_none() && cmd == "/status" {
-                    tui::line!("  Accounts      {}", crate::config::account_status()?);
-                    let cfg = self.current_config()?;
-                    if cfg.chatgpt {
-                        tui::line!(
-                            "  Signed in     {}",
-                            crate::account::chatgpt::identity(&cfg.profile)?
-                        );
-                    }
-                    self.ui.notice(&format!(
-                        "{} · {} · {} · credential {} · {} extensions",
-                        self.model.as_ref().unwrap_or(&cfg.model),
-                        cfg.provider.name(),
-                        cfg.endpoint.origin().ascii_serialization(),
-                        cfg.credential,
-                        self.project.commands.len()
+                let idle;
+                let (cfg, footer, info) = if let Some(agent) = &self.active {
+                    (&agent.model.config, agent.footer(), Some(&agent.session.info))
+                } else {
+                    idle = self.current_config().inspect_err(|_| {
+                        if let Ok(accounts) = crate::config::account_status() {
+                            tui::line!("  Accounts      {accounts}");
+                        }
+                    })?;
+                    let mut footer = Footer::idle(&crate::config::model_label(
+                        &idle.model,
+                        idle.reasoning_effort.as_deref(),
                     ));
-                    return Ok(());
+                    footer.window = idle.context_window;
+                    (&idle, footer, self.pending.as_ref().map(|s| &s.info))
+                };
+                let mut status = crate::ui::Status::new(cfg, &self.project);
+                if !usage && cfg.chatgpt {
+                    status.identity = Some(crate::account::chatgpt::identity(&cfg.profile)?);
                 }
-                let agent = self
-                    .active
-                    .as_ref()
-                    .context("no session; send a message or use /resume")?;
-                self.ui.status(
-                    &agent.footer(),
-                    &agent.session.info,
-                    agent.model.config.provider.name(),
-                );
-                if agent.model.config.chatgpt {
-                    tui::line!("  ChatGPT plan usage · https://chatgpt.com/settings/usage");
-                }
-                if cmd == "/status" {
-                    let cfg = &agent.model.config;
-                    if cfg.chatgpt {
-                        tui::line!(
-                            "  Signed in     {}",
-                            crate::account::chatgpt::identity(&cfg.profile)?
-                        );
-                    }
-                    tui::line!("  Accounts      {}", crate::config::account_status()?);
-                    tui::line!(
-                        "  Extras        {} MCP servers · {} skills",
-                        crate::config::servers()?.len(),
-                        self.project.commands.values().filter(|c| c.skill).count()
-                    );
-                    tui::line!(
-                        "  Gateway       {} · credential {} · {} extensions",
-                        cfg.endpoint.origin().ascii_serialization(),
-                        cfg.credential,
-                        self.project.commands.len()
-                    );
-                }
+                status.show(self.ui, &footer, info, usage)?;
             }
             "/mouse" => {
                 let enabled = tui::mouse(arg)?;
@@ -893,18 +862,12 @@ impl Console {
                 });
             }
             "/context" if arg.is_empty() || arg == "show" => {
+                let context = self.active.as_ref().map(|agent| agent.footer().context_label());
                 let current = self.current()?;
                 tui::line!(
                     "{}\n{}",
                     current.info.label(),
                     current.transcript.path().display()
-                );
-                tui::line!(
-                    "{} items · {} input ({} cached) · {} output tokens",
-                    current.transcript.items().len(),
-                    current.info.input_tokens,
-                    current.info.cached_tokens,
-                    current.info.output_tokens
                 );
                 let mut visible: Vec<_> = current
                     .transcript
@@ -923,6 +886,18 @@ impl Console {
                     }
                 }
                 tui::line!("{}", serde_json::to_string_pretty(&visible)?);
+                let count = current.transcript.items().len();
+                if let Some(context) = context {
+                    tui::line!("Context · {count} items · {context}");
+                } else {
+                    tui::line!("Context · {count} items");
+                }
+                tui::line!(
+                    "Session total · {} input ({} cached) · {} output tokens",
+                    current.info.input_tokens,
+                    current.info.cached_tokens,
+                    current.info.output_tokens
+                );
             }
             "/delete" if arg.is_empty() => {
                 let id = self.current()?.info.id.clone();

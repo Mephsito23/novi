@@ -94,6 +94,20 @@ impl Footer {
         Some((used as f64 / window as f64).min(1.0))
     }
 
+    pub fn context_label(&self) -> String {
+        let prefix = if self.estimated { "≈" } else { "" };
+        let used = grouped(self.context.unwrap_or_default());
+        if let Some(window) = self.window {
+            let percent = self.level().unwrap_or_default() * 100.;
+            format!(
+                "{prefix}{used} / {} tokens · {percent:.1}%",
+                grouped(window)
+            )
+        } else {
+            format!("{prefix}{used} tokens")
+        }
+    }
+
     pub fn idle(model: &str) -> Self {
         Self {
             model: model.into(),
@@ -217,68 +231,203 @@ impl Footer {
     }
 }
 
-impl Ui {
-    pub fn status(self, footer: &Footer, info: &Info, provider: &str) {
-        let row = |label: &str, value: String| {
-            crate::tui::line!(
-                "   {}  {}",
-                self.paint(Dim, &format!("{label:<12}")),
-                single(&value)
-            )
-        };
-        row("Model", format!("{} · {provider}", footer.model));
-        let used = info.last_context_tokens.unwrap_or_default();
-        let mut context = format!("{used} tokens");
-        if let Some(window) = footer.window {
-            context.push_str(&format!(
-                " of {window} ({:.0}%)",
-                100. * used as f64 / window as f64
-            ));
+fn grouped(n: u64) -> String {
+    let mut digits = n.to_string();
+    let mut i = digits.len();
+    while i > 3 {
+        i -= 3;
+        digits.insert(i, ',');
+    }
+    digits
+}
+
+// Keep each count with its name when a tool ranking spans several rows.
+fn status_lines(value: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for part in value.split(" · ") {
+        if !line.is_empty() && line.width() + 3 + part.width() > width {
+            lines.push(std::mem::take(&mut line));
         }
-        row("Context", context);
-        row(
-            "This session",
-            format!(
-                "{} model calls · {} tool calls · {} context edits",
-                info.calls(),
-                info.tool_calls,
-                info.context_edits
+        if !line.is_empty() {
+            line.push_str(" · ");
+        }
+        if part.width() > width {
+            lines.extend(crate::tui::wrap(part, width));
+        } else {
+            line.push_str(part);
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+// The busy TUI keeps display fields only, never the config's API key.
+#[derive(Clone)]
+pub struct Status {
+    provider: &'static str,
+    window_source: &'static str,
+    gateway: String,
+    chatgpt: bool,
+    pub identity: Option<String>,
+    skills: usize,
+    commands: usize,
+}
+
+impl Status {
+    pub fn new(cfg: &crate::config::Config, project: &crate::project::Project) -> Self {
+        Self {
+            provider: cfg.provider.name(),
+            window_source: cfg.window_source,
+            gateway: format!(
+                "{} · credential {}",
+                cfg.endpoint.origin().ascii_serialization(),
+                cfg.credential
             ),
-        );
-        match info.tool_usage() {
-            Ok([tools, commands]) => {
-                if !tools.is_empty() {
-                    row("Branch tools", tools);
-                }
-                if !commands.is_empty() {
-                    row("Bash cmds", commands);
+            chatgpt: cfg.chatgpt,
+            identity: None,
+            skills: project.commands.values().filter(|c| c.skill).count(),
+            commands: project.commands.len(),
+        }
+    }
+
+    pub fn show(
+        &self,
+        ui: Ui,
+        footer: &Footer,
+        info: Option<&Info>,
+        usage: bool,
+    ) -> anyhow::Result<()> {
+        let width = size().0;
+        let indent = if width < 46 { 4 } else { 19 };
+        let room = width.saturating_sub(indent).max(1);
+        let row = |label: &str, value: String| {
+            let heading = label.starts_with('◇');
+            let meter = label == "Context" && ui.live;
+            let label = if heading {
+                format!("  {label}")
+            } else {
+                format!("    {label}")
+            };
+            let mut prefix = ui.paint(if heading { Accent } else { Dim }, &label);
+            if indent == 4 {
+                crate::tui::line!("{prefix}");
+                prefix = "    ".into();
+            } else {
+                prefix.push_str(&" ".repeat(indent.saturating_sub(label.width())));
+            }
+            let text = single(&value);
+            if meter && let Some(level) = footer.level() {
+                let cells = room.saturating_sub(text.width() + 2).min(20);
+                if cells >= 8 {
+                    crate::tui::line!("{prefix}{}  {text}", footer.bar.draw(ui, cells, level));
+                    return;
                 }
             }
-            Err(e) => row("Branch tools", format!("unavailable: {e}")),
-        }
-        row("Session ID", info.id.clone());
-        if info.input_tokens > 0 {
+            for (i, line) in status_lines(&text, room).iter().enumerate() {
+                if i == 0 {
+                    crate::tui::line!("{prefix}{line}");
+                } else {
+                    crate::tui::line!("{:indent$}{line}", "");
+                }
+            }
+        };
+        row("◇ Model", format!("{} · {}", footer.model, self.provider));
+        row("Context", footer.context_label());
+        row("Window source", self.window_source.into());
+        if let Some(info) = info {
+            if let (Some(input), Some(cached)) = (info.last_context_tokens, info.last_cached_tokens)
+                && input > 0
+                && cached <= input
+            {
+                row(
+                    "Request cache",
+                    format!(
+                        "{:.2}% hit · {} cached · {} new",
+                        100. * cached as f64 / input as f64,
+                        grouped(cached),
+                        grouped(input - cached)
+                    ),
+                );
+            } else if info.calls() > 0 {
+                row("Request cache", "not reported".into());
+            }
+            crate::tui::line!();
+            row("◇ Session", info.id.clone());
             row(
-                "Cache",
+                "Activity",
                 format!(
-                    "{:.1}% cached",
-                    100. * info.cached_tokens as f64 / info.input_tokens as f64
+                    "{} model calls · {} tool calls · {} context edits",
+                    grouped(info.calls()),
+                    grouped(info.tool_calls),
+                    grouped(info.context_edits)
+                ),
+            );
+            let cost = footer
+                .cost
+                .map(|n| format!(" · ${n:.4}"))
+                .unwrap_or_default();
+            row(
+                "Tokens",
+                format!(
+                    "{} in · {} out{cost}",
+                    grouped(info.input_tokens),
+                    grouped(info.output_tokens)
+                ),
+            );
+            if info.input_tokens > 0 {
+                row(
+                    "Session cache",
+                    format!(
+                        "{:.2}% hit · {} cached",
+                        100. * info.cached_tokens as f64 / info.input_tokens as f64,
+                        grouped(info.cached_tokens)
+                    ),
+                );
+            }
+            if usage {
+                match info.tool_usage() {
+                    Ok([tools, commands]) => {
+                        if !tools.is_empty() {
+                            row("Branch tools", tools);
+                        }
+                        if !commands.is_empty() {
+                            row("Bash cmds", commands);
+                        }
+                    }
+                    Err(e) => row("Branch tools", format!("unavailable: {e}")),
+                }
+            } else if info.tool_calls > 0 {
+                row("Details", "/usage · tools and Bash commands".into());
+            }
+        }
+        if !usage {
+            crate::tui::line!();
+            row("◇ Gateway", self.gateway.clone());
+            if let Some(identity) = &self.identity {
+                row("Signed in", identity.clone());
+            }
+            row("Accounts", crate::config::account_status()?);
+            let servers = crate::config::servers()?.len();
+            let plural = if servers == 1 { "" } else { "s" };
+            row(
+                "Extensions",
+                format!(
+                    "{} total · {} skills · {servers} MCP server{plural}",
+                    self.commands, self.skills
                 ),
             );
         }
-        let cost = footer
-            .cost
-            .map(|n| format!(" · ${n:.4}"))
-            .unwrap_or_default();
-        row(
-            "Tokens",
-            format!(
-                "in {} ({} cached) · out {}{cost}",
-                info.input_tokens, info.cached_tokens, info.output_tokens
-            ),
-        );
+        if self.chatgpt {
+            row("ChatGPT plan", "https://chatgpt.com/settings/usage".into());
+        }
+        Ok(())
     }
+}
 
+impl Ui {
     // The three strokes of assets/novi.svg on a 12 × 6 Braille grid.
     fn logo(self) -> [String; 6] {
         let rows = [
@@ -728,6 +877,22 @@ pub fn duration(elapsed: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn narrow_status_keeps_command_counts_together() {
+        let names = "node 201 · head 186 · git 179 · 测试 12";
+        let lines = status_lines(names, 19);
+        assert_eq!(lines, ["node 201 · head 186", "git 179 · 测试 12"]);
+        assert_eq!(
+            status_lines("/usage · tools and Bash commands", 26),
+            ["/usage", "tools and Bash commands"]
+        );
+        assert!(
+            status_lines("超长命令名称 123", 6)
+                .iter()
+                .all(|s| s.width() <= 6)
+        );
+    }
+
     #[test]
     fn folded_user_keeps_the_question() {
         let ui = Ui::new(crate::style::Theme::Light);
