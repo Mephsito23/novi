@@ -170,25 +170,258 @@ pub(super) fn replace(original: &str, edits: Vec<Edit>) -> Result<String> {
     Ok(content)
 }
 
-pub(super) struct Change {
-    path: PathBuf,
-    before: Option<[u8; 32]>,
-    staged: NamedTempFile,
+pub(super) enum Change {
+    Write {
+        path: PathBuf,
+        before: Option<[u8; 32]>,
+        staged: NamedTempFile,
+    },
+    Manage {
+        path: PathBuf,
+        to: Option<PathBuf>,
+        create: bool,
+    },
+}
+
+pub(super) fn manage(root: &Path, name: &str, to: Option<&str>, create: bool) -> Result<Output> {
+    let resolve = |s: &str| -> Result<PathBuf> {
+        let path = target(root, s)?;
+        ensure!(
+            path != root && crate::policy::writable(s),
+            "invalid management target"
+        );
+        Ok(path)
+    };
+    let path = resolve(name)?;
+    let destination = to.map(resolve).transpose()?;
+    Ok(Output {
+        text: to.map_or_else(|| name.to_owned(), |dest| format!("{name} → {dest}")),
+        change: Some(Change::Manage {
+            path,
+            to: destination,
+            create,
+        }),
+        ..Output::default()
+    })
+}
+
+fn check_parent(path: &Path) -> Result<()> {
+    let parent = path.parent().context("missing parent")?;
+    ensure!(parent.canonicalize()? == parent, "target directory changed");
+    Ok(())
+}
+
+// Directory moves must respect every descendant's read version and both path policies.
+fn verify_move_contents(
+    from: &Path,
+    to: &Path,
+    versions: &Versions,
+    stopped: impl Fn() -> bool,
+) -> Result<()> {
+    let root = std::env::current_dir()?.canonicalize()?;
+    let mut pending = vec![from.to_owned()];
+    let mut entries = 0;
+    let mut bytes = 0;
+    while let Some(dir) = pending.pop() {
+        for child in fs::read_dir(&dir)? {
+            ensure!(!stopped(), "directory verification cancelled");
+            let path = child?.path();
+            let dest = to.join(path.strip_prefix(from)?);
+            for p in [&path, &dest] {
+                let rel = p.strip_prefix(&root)?.to_str().context("invalid path")?;
+                ensure!(
+                    crate::policy::writable(rel),
+                    "directory contains a protected path"
+                );
+            }
+            let rel = path.strip_prefix(&root)?.to_str().context("invalid path")?;
+            target(&root, rel)?;
+            let meta = path.symlink_metadata()?;
+            entries += 1;
+            bytes += meta.len();
+            ensure!(
+                entries <= 1024 && bytes <= 16_000_000,
+                "move a smaller subtree"
+            );
+            if meta.is_dir() {
+                pending.push(path);
+            } else {
+                verify_file(&path, versions)?;
+            }
+        }
+    }
+    Ok(())
+}
+#[test]
+fn late_change_after_worker_verification_prevents_move() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let path = root.join("source");
+    let to = root.join("dest");
+    fs::write(&path, "old").unwrap();
+    let versions = Versions::from([(path.clone(), Sha256::digest("old").into())]);
+    let change = Change::Manage {
+        path: path.clone(),
+        to: Some(to.clone()),
+        create: false,
+    };
+    let plan = change.verify(&versions, || false).unwrap();
+    fs::write(&path, "user revision").unwrap();
+    assert!(plan.commit().unwrap_err().to_string().contains("changed"));
+    assert_eq!(fs::read_to_string(path).unwrap(), "user revision");
+    assert!(!to.exists());
+}
+#[test]
+fn cancelled_tree_verification_never_moves_the_source() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("source");
+    let to = tmp.path().join("dest");
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("file"), "preserve").unwrap();
+    let change = Change::Manage {
+        path: path.clone(),
+        to: Some(to.clone()),
+        create: false,
+    };
+    let error = change.verify(&Versions::new(), || true).err().unwrap();
+    assert!(error.to_string().contains("cancelled"));
+    assert_eq!(fs::read_to_string(path.join("file")).unwrap(), "preserve");
+    assert!(!to.exists());
+}
+fn verify_file(path: &Path, versions: &Versions) -> Result<()> {
+    let meta = path.symlink_metadata()?;
+    ensure!(
+        meta.is_file() && !meta.permissions().readonly(),
+        "expected a writable regular file"
+    );
+    let hash: [u8; 32] = Sha256::digest(text(path)?).into();
+    ensure!(
+        versions.get(path) == Some(&hash),
+        "file changed or not read yet; read it before moving or deleting"
+    );
+    Ok(())
+}
+fn move_exclusive(from: &Path, to: &Path) -> Result<()> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        from,
+        rustix::fs::CWD,
+        to,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        ensure!(
+            from.is_file(),
+            "moving a directory is not supported on this platform"
+        );
+        fs::hard_link(from, to)?;
+        fs::remove_file(from).context("destination created, source removal failed")?;
+    }
+    Ok(())
+}
+// Keep the slow tree walk and content checks in the worker. A dropped
+// receiver discards this plan; the worker never renames or deletes paths.
+pub(super) struct Verified {
+    change: Change,
+    original: Option<fs::Metadata>,
 }
 impl Change {
-    pub fn commit(self, versions: &Versions) -> Result<()> {
-        let parent = self.path.parent().context("missing parent")?;
-        ensure!(parent.canonicalize()? == parent, "target directory changed");
-        if let Some(before) = self.before {
+    pub fn verify(self, versions: &Versions, stopped: impl Fn() -> bool) -> Result<Verified> {
+        let original = match &self {
+            Self::Write {
+                path,
+                before: Some(before),
+                ..
+            } => {
+                ensure!(
+                    versions.get(path) == Some(before),
+                    "file changed or not read yet; read it before editing"
+                );
+                let meta = path.symlink_metadata()?;
+                let latest: [u8; 32] = Sha256::digest(text(path)?).into();
+                ensure!(latest == *before, "file changed during edit; read it again");
+                Some(meta)
+            }
+            Self::Manage {
+                path,
+                to,
+                create: false,
+            } => {
+                let meta = path.symlink_metadata()?;
+                if meta.is_dir() {
+                    if let Some(dest) = to {
+                        verify_move_contents(path, dest, versions, stopped)?;
+                    }
+                } else {
+                    verify_file(path, versions)?;
+                }
+                Some(meta)
+            }
+            _ => None,
+        };
+        Ok(Verified {
+            change: self,
+            original,
+        })
+    }
+}
+impl Verified {
+    pub fn commit(self) -> Result<()> {
+        let path = match &self.change {
+            Change::Write { path, .. } | Change::Manage { path, .. } => path,
+        };
+        check_parent(path)?;
+        if let Some(before) = &self.original {
+            let now = path.symlink_metadata()?;
             ensure!(
-                versions.get(&self.path) == Some(&before),
-                "file changed or not read yet; read it before editing"
+                before.file_type() == now.file_type()
+                    && before.len() == now.len()
+                    && before.modified()? == now.modified()?
+                    && before.permissions() == now.permissions(),
+                "target changed during verification"
             );
-            let latest: [u8; 32] = Sha256::digest(text(&self.path)?).into();
-            ensure!(latest == before, "file changed during edit; read it again");
-            self.staged.persist(self.path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                ensure!(
+                    (
+                        before.dev(),
+                        before.ino(),
+                        before.ctime(),
+                        before.ctime_nsec()
+                    ) == (now.dev(), now.ino(), now.ctime(), now.ctime_nsec()),
+                    "target replaced during verification"
+                );
+            }
+        }
+        let (path, before, staged) = match self.change {
+            Change::Write {
+                path,
+                before,
+                staged,
+            } => (path, before, staged),
+            Change::Manage { path, to, create } => {
+                if create {
+                    return Ok(fs::create_dir(path)?);
+                }
+                let meta = self.original.context("missing verification")?;
+                if let Some(to) = to {
+                    check_parent(&to)?;
+                    move_exclusive(&path, &to)?;
+                } else if meta.is_dir() {
+                    fs::remove_dir(path)?;
+                } else {
+                    fs::remove_file(path)?;
+                }
+                return Ok(());
+            }
+        };
+        if before.is_some() {
+            staged.persist(path)?;
         } else {
-            self.staged.persist_noclobber(self.path)?;
+            staged.persist_noclobber(path)?;
         }
         Ok(())
     }
@@ -242,7 +475,7 @@ pub(super) fn prepare(
     Ok(Output {
         text: summary,
         versions,
-        change: Some(Change {
+        change: Some(Change::Write {
             path,
             before,
             staged,

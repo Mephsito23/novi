@@ -216,18 +216,19 @@ pub(crate) async fn run_command(
     seconds: u64,
     key: Option<&str>,
     remote: Option<&crate::remote::Workspace>,
-) -> Result<(String, Option<i32>)> {
+) -> Result<(String, Option<i32>, bool)> {
     if let Some(workspace) = remote {
         let job = crate::remote::Job::Bash {
             command: command.into(),
             seconds,
         };
-        let (text, code): (String, Option<i32>) = workspace.run(job, seconds).await?;
+        let (text, code, timed_out): (String, Option<i32>, bool) =
+            workspace.run(job, seconds).await?;
         let mut text = redact_output(&text);
         if let Some(key) = key {
             text = text.replace(key, "[redacted]");
         }
-        return Ok((text, code));
+        return Ok((text, code, timed_out));
     }
     let start = Instant::now();
     #[cfg(unix)]
@@ -253,7 +254,17 @@ pub(crate) async fn run_command(
             .envs(env::vars_os().filter(|(k, _)| {
                 matches!(
                     k.to_str(),
-                    Some("HOME" | "PATH" | "LANG" | "USER" | "TMPDIR" | "LC_ALL" | "SHELL" | "TZ")
+                    Some(
+                        "HOME"
+                            | "NOVI_HOME"
+                            | "PATH"
+                            | "LANG"
+                            | "USER"
+                            | "TMPDIR"
+                            | "LC_ALL"
+                            | "SHELL"
+                            | "TZ"
+                    )
                 )
             }))
             .envs(dir.map(|p| ("NOVI_SESSION", p)))
@@ -279,7 +290,8 @@ pub(crate) async fn run_command(
             output.extend_from_slice(&buf[..keep]);
             truncated |= n != keep;
             // Redact whole lines before trimming. A label or private key header can cross reads.
-            if (crate::tui::active() || crate::acp::active())
+            crate::cli::events::activity();
+            if (crate::tui::active() || crate::cli::events::active())
                 && !withheld
                 && let Some(newline) = buf[..keep]
                     .iter()
@@ -312,6 +324,8 @@ pub(crate) async fn run_command(
                 }
                 if crate::acp::active() {
                     crate::acp::tool_output(&preview, replace_last, withheld)?;
+                } else if crate::cli::events::active() {
+                    crate::cli::events::tool_output(&preview, replace_last, withheld)?;
                 } else {
                     crate::tui::live_tool(&preview, replace_last, withheld);
                 }
@@ -321,6 +335,7 @@ pub(crate) async fn run_command(
     };
     let result = tokio::time::timeout(Duration::from_secs(seconds), capture).await;
     drop(group);
+    let timed_out = result.is_err();
     let (tail, exit_code) = match result {
         Ok(status) => {
             let status = status?;
@@ -349,7 +364,7 @@ pub(crate) async fn run_command(
         text.push('\n');
     }
     text.push_str(&tail);
-    Ok((text, exit_code))
+    Ok((text, exit_code, timed_out))
 }
 
 pub fn archive(dir: &Path, text: &str) -> Option<String> {

@@ -907,7 +907,7 @@ async fn retry_does_not_inflate_html_model_call_count() {
     .await;
     let result: Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stdout).lines().last().unwrap()).unwrap();
-    assert_eq!(result["usage"]["model_calls"], 1);
+    assert_eq!(result["run_usage"]["model_calls"], 1);
     let row = &list(home.path())[0];
     assert_eq!(row["turns"], 2);
     let html = ok(local(

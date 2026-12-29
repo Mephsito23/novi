@@ -1,5 +1,10 @@
 //! One `-p --json` invocation. Only the outer driver writes the terminal result,
 //! after the agent has saved the session and run its completion hooks.
+use super::automation;
+pub(crate) use super::automation::{activity, applied, boundary, phase, queued, run_id, stage};
+pub(crate) fn failure_phase(phase: &'static str) {
+    let _ = OUTPUT.try_with(|o| o.borrow_mut().result["phase"] = phase.into());
+}
 use crate::{
     agent, bash,
     model::Model,
@@ -8,15 +13,13 @@ use crate::{
 };
 use anyhow::Result;
 use serde_json::{Value, json};
-use std::{
-    cell::RefCell,
-    io::{self, Write},
-};
+use std::{cell::RefCell, io};
 
 #[derive(Default)]
 struct Output {
     result: Value,
-    legacy: bool,
+    baseline: Value,
+    tool_started: Option<std::time::Instant>,
     reasoning: bool,
     tool: Option<Value>,
     compaction: Option<Value>,
@@ -26,9 +29,6 @@ tokio::task_local! { static OUTPUT: RefCell<Output>; }
 pub fn active() -> bool {
     OUTPUT.try_with(|_| ()).is_ok()
 }
-pub fn schema_v1() -> bool {
-    OUTPUT.try_with(|o| !o.borrow().legacy).unwrap_or(false)
-}
 pub fn reasoning() -> bool {
     OUTPUT.try_with(|o| o.borrow().reasoning).unwrap_or(false)
 }
@@ -36,38 +36,78 @@ fn write(event: &Value) -> io::Result<()> {
     if crate::acp::active() {
         return crate::acp::event(event);
     }
-    let mut out = io::stdout().lock();
-    writeln!(out, "{event}")?;
-    out.flush()
+    automation::write(event)
 }
 pub fn emit(event: Value) -> io::Result<()> {
-    if schema_v1() {
+    if active() {
         write(&event)?;
     }
     Ok(())
 }
 
 impl Output {
+    fn close_tool(&mut self, output: &str) -> io::Result<()> {
+        if let Some(mut tool) = self.tool.take() {
+            let status = tool["status"].as_str().unwrap_or("unknown");
+            let counts = &mut self.result["tool_summary"];
+            for key in [status]
+                .into_iter()
+                .chain((tool["executed"] == true).then_some("executed"))
+            {
+                counts[key] = json!(counts[key].as_u64().unwrap_or(0) + 1);
+            }
+            if let Some(change) = tool["change"].as_str() {
+                let changes = &mut self.result["native_file_changes"];
+                changes[change] = json!(changes[change].as_u64().unwrap_or(0) + 1);
+            }
+            tool["error_code"] = json!(match status {
+                "denied" => Some("TOOL_DENIED"),
+                "invalid" => Some("INVALID_TOOL_CALL"),
+                "timeout" => Some("TOOL_TIMEOUT"),
+                "unknown" => Some("SIDE_EFFECT_UNKNOWN"),
+                "cancelled" => Some("INTERRUPTED"),
+                "failed" => Some("TOOL_FAILED"),
+                _ => None,
+            });
+            tool["result"] = json!(output);
+            tool["duration_ms"] = json!(self.tool_started.take().map(|s| s.elapsed().as_millis()));
+            write(&tool)?;
+        }
+        Ok(())
+    }
     fn finish(&mut self, outcome: &Result<()>) -> io::Result<()> {
         if let Err(err) = outcome {
             let interrupted = err
                 .downcast_ref::<io::Error>()
                 .is_some_and(|e| e.kind() == io::ErrorKind::Interrupted);
             let error = style::clean(&bash::redact_output(&err.to_string()));
-            if !self.legacy
-                && let Some(mut tool) = self.tool.take()
-            {
-                tool["result"] = json!(if interrupted {
-                    "Interrupted · result unknown"
-                } else {
-                    &error
-                });
-                tool["error"] = json!(true);
-                write(&tool)?;
+            let code = automation::error_code(err);
+            if self.result["phase"].is_null() {
+                self.result["phase"] = automation::phase().into();
             }
+            self.result["error_code"] = code.into();
+            self.result["stop_reason"] = code.into();
+            if let Some(tool) = self.tool.as_mut()
+                && tool["executed"] == false
+            {
+                tool["status"] = if code == "TOOL_DENIED" {
+                    "denied"
+                } else {
+                    "cancelled"
+                }
+                .into();
+            }
+            // A broken stdout must not prevent the final result reaching the local journal.
+            let _ = self.close_tool(&error);
+            let safe_to_retry = matches!(
+                code,
+                "RATE_LIMITED" | "PROVIDER_UNAVAILABLE" | "NETWORK_ERROR"
+            ) && self.result["tool_summary"]["executed"] == 0
+                && self.result["session_usage"]["cost_usd"].is_number();
+            self.result["retryable"] = json!(code == "SESSION_BUSY" || safe_to_retry);
             if let Some(event) = self.compaction.take() {
-                write(&json!({"type":"compaction_failed","error":error,
-                    "stage":if event["type"]=="compaction" {"validation"} else {"summary"}}))?;
+                let _ = write(&json!({"type":"compaction_failed","error":error,
+                    "stage":if event["type"]=="compaction" {"validation"} else {"summary"}}));
             }
             self.result["status"] = json!(if interrupted {
                 "interrupted"
@@ -75,9 +115,7 @@ impl Output {
                 agent::failure_status(err)
             });
             self.result["error"] = json!(error);
-            if !self.legacy {
-                self.result["summary"] = error.into();
-            }
+            self.result["summary"] = error.into();
         }
         self.result["type"] = json!("result");
         write(&self.result)
@@ -92,16 +130,15 @@ pub async fn acp<T>(task: impl Future<Output = T>) -> Result<T> {
     Ok(OUTPUT.scope(RefCell::new(output), task).await)
 }
 
-pub async fn run(task: impl Future<Output = Result<()>>, legacy: bool) -> Result<()> {
-    let output = RefCell::new(Output {
-        legacy,
-        ..Output::default()
-    });
+pub async fn run(task: impl Future<Output = Result<()>>) -> Result<()> {
+    let output = RefCell::new(Output::default());
     OUTPUT
         .scope(output, async {
             let outcome = task.await;
-            OUTPUT.with(|state| state.borrow_mut().finish(&outcome))?;
-            outcome
+            automation::release_snapshot();
+            let delivery = OUTPUT.with(|state| state.borrow_mut().finish(&outcome));
+            outcome?;
+            Ok(delivery?)
         })
         .await
 }
@@ -110,20 +147,23 @@ pub fn session(session: &Session, model: &Model, resumed: bool) -> Result<()> {
     if !active() {
         return Ok(());
     }
-    if !schema_v1() {
-        write(&json!({"type":"start","session":session.info.id,"model":model.config.model}))?;
-        return Ok(());
-    }
+    automation::bind(session)?;
     let reasoning = crate::config::thinking()? != "off";
     let dir = &session.transcript.dir;
     OUTPUT.with(|o| {
         let mut out = o.borrow_mut();
         out.reasoning = reasoning;
-        out.result = json!({"session":dir,"model":model.config.model,"status":if resumed {"replied"} else {"done"}});
+        out.result = json!({
+            "session_path":dir,"model":model.config.model,"status":if resumed {"replied"} else {"done"},
+            "stop_reason":"end_turn",
+            "tool_summary":{"requested":0,"executed":0,"succeeded":0,"failed":0,"denied":0,
+                            "invalid":0,"timeout":0,"unknown":0,"cancelled":0,"skipped":0},
+            "native_file_changes":{"created":0,"modified":0,"moved":0,"deleted":0,"directories_created":0}
+        });
     });
     usage(&session.info);
     emit(
-        json!({"type":"session","schema":1,"version":env!("CARGO_PKG_VERSION"),"id":session.info.id,"path":dir,"resumed":resumed,"model":model.config.model}),
+        json!({"type":"session","version":env!("CARGO_PKG_VERSION"),"session_path":dir,"resumed":resumed,"model":model.config.model}),
     )?;
     Ok(())
 }
@@ -135,22 +175,55 @@ pub fn step_usage(input: u64, output: Option<u64>) -> io::Result<()> {
     Ok(())
 }
 pub fn usage(info: &Info) {
-    if !schema_v1() {
+    if !active() {
         return;
     }
-    OUTPUT.with(|o| o.borrow_mut().result["usage"] = json!({
+    automation::counters(info);
+    let total = json!({
         "model_calls":info.calls(),"tool_calls":info.tool_calls,"input_tokens":info.input_tokens,
         "cached_tokens":info.cached_tokens,"cache_write_tokens":info.cache_write_tokens,
         "output_tokens":info.output_tokens,"cost_usd":info.cost_usd
-    }));
+    });
+    OUTPUT.with(|o| {
+        let mut out = o.borrow_mut();
+        if out.baseline.is_null() {
+            out.baseline = total.clone();
+        }
+        let mut delta = json!({});
+        if let Some(fields) = total.as_object() {
+            for (k, v) in fields {
+                delta[k] = if k == "cost_usd" {
+                    json!(info.run_cost.usd())
+                } else {
+                    json!(
+                        v.as_u64()
+                            .zip(out.baseline[k].as_u64())
+                            .map(|(n, b)| n.saturating_sub(b))
+                    )
+                };
+            }
+        }
+        out.result["run_usage"] = delta;
+        out.result["session_usage"] = total;
+    });
 }
 pub fn answer(text: String) {
     OUTPUT.with(|o| {
         let mut out = o.borrow_mut();
-        if out.legacy {
-            out.result["status"] = json!("ok");
-        }
         out.result["summary"] = text.into();
+    });
+}
+
+pub fn requested(count: usize) {
+    if count == 0 || crate::acp::active() {
+        return;
+    }
+    let _ = OUTPUT.try_with(|o| {
+        let mut o = o.borrow_mut();
+        let summary = &mut o.result["tool_summary"];
+        for key in ["requested", "skipped"] {
+            summary[key] = json!(summary[key].as_u64().unwrap_or(0) + count as u64);
+        }
     });
 }
 
@@ -160,15 +233,20 @@ pub fn tool_start(call: &Value, model: &Model) -> Result<()> {
     }
     let name = model.redact(call["name"].as_str().unwrap_or_default().to_owned());
     let id = model.redact(call["call_id"].as_str().unwrap_or_default().to_owned());
-    if !schema_v1() {
-        write(&json!({"type":"tool_request","call_id":id,"name":name}))?;
-        OUTPUT.with(|o| o.borrow_mut().tool = Some(json!({"type":"tool_result","call_id":id})));
-        return Ok(());
-    }
     let args = tool_args(call, &name, model.config.key.as_deref());
     emit(json!({"type":"tool_start","call_id":id,"name":name,"args":args}))?;
-    OUTPUT
-        .with(|o| o.borrow_mut().tool = Some(json!({"type":"tool_end","call_id":id,"name":name})));
+    OUTPUT.with(|o| {
+        let mut o = o.borrow_mut();
+        if !crate::acp::active() {
+            let skipped = &mut o.result["tool_summary"]["skipped"];
+            *skipped = json!(skipped.as_u64().unwrap_or(0).saturating_sub(1));
+        }
+        o.tool_started = Some(std::time::Instant::now());
+        o.tool = Some(
+            json!({"type":"tool_end","call_id":id,"name":name,"status":"invalid",
+                           "executed":false,"exit_code":null,"timed_out":false}),
+        );
+    });
     Ok(())
 }
 
@@ -203,16 +281,57 @@ pub fn tool_end(output: &str) -> io::Result<()> {
     if !active() {
         return Ok(());
     }
-    if let Some(mut event) = OUTPUT.with(|o| o.borrow_mut().tool.take()) {
-        event[if schema_v1() { "result" } else { "output" }] = json!(output);
-        write(&event)?;
-    }
-    Ok(())
+    OUTPUT.with(|o| o.borrow_mut().close_tool(output))
+}
+fn update_tool(f: impl FnOnce(&mut Value)) {
+    let _ = OUTPUT.try_with(|o| {
+        if let Some(t) = o.borrow_mut().tool.as_mut() {
+            f(t)
+        }
+    });
+}
+pub fn tool_denied() {
+    update_tool(|t| t["status"] = "denied".into());
+}
+pub fn tool_executing() {
+    update_tool(|t| {
+        t["executed"] = true.into();
+        t["status"] = "unknown".into();
+    });
+}
+pub fn tool_timeout() {
+    update_tool(|t| {
+        t["timed_out"] = true.into();
+        t["status"] = "timeout".into();
+    });
+}
+pub fn tool_completed(code: Option<i32>, change: Option<&str>) {
+    update_tool(|t| {
+        if let Some(code) = code
+            && t["timed_out"] != true
+        {
+            t["exit_code"] = code.into();
+            t["status"] = if code == 0 { "succeeded" } else { "failed" }.into();
+            if code == 0
+                && let Some(c) = change
+            {
+                t["change"] = c.into();
+            }
+        }
+    });
+}
+pub fn tool_output(text: &str, replace: bool, clear: bool) -> io::Result<()> {
+    OUTPUT.with(|o|{
+        if let Some(t)=&o.borrow().tool {
+            write(&json!({"type":"tool_output","call_id":t["call_id"],"delta":text,"replace_last":replace,"clear":clear}))?;
+        }
+        Ok(())
+    })
 }
 
 // A proposed summary is provisional until the next request accepts it.
 pub fn compaction_start(tokens: u64, reason: &str) -> io::Result<()> {
-    if !schema_v1() {
+    if !active() {
         return Ok(());
     }
     let event = json!({"type":"compaction_start","tokens_before":tokens,"reason":reason});
@@ -229,7 +348,7 @@ pub fn prepared(
     archive: &std::path::Path,
     fallback: bool,
 ) -> io::Result<()> {
-    if !schema_v1() {
+    if !active() {
         return Ok(());
     }
     OUTPUT.with(|o| {
@@ -247,7 +366,7 @@ pub fn prepared(
     })
 }
 pub fn compaction_end(error: Option<&str>) -> io::Result<()> {
-    if schema_v1() {
+    if active() {
         OUTPUT.with(|o| o.borrow_mut().compaction = None);
         if let Some(error) = error {
             write(&json!({"type":"compaction_failed","error":error,"stage":"summary"}))?;
@@ -268,6 +387,7 @@ pub fn fallback(detail: &str) -> io::Result<()> {
 struct Channel {
     seen: bool,
     pending: String,
+    shown: String,
 }
 impl Channel {
     fn push(&mut self, model: &Model, name: &str, fragment: &str) -> io::Result<()> {
@@ -282,12 +402,17 @@ impl Channel {
             self.pending = safe.split_off(safe.len() - len);
         }
         if !safe.is_empty() {
-            write(&json!({"type":name,"delta":bash::redact_output(&safe)}))?;
+            let delta = bash::redact_output(&safe);
+            if name == "text" && !crate::acp::active() {
+                self.shown.push_str(&delta);
+            }
+            write(&json!({"type":name,"delta":delta}))?;
         }
         Ok(())
     }
-    fn flush(&self, name: &str) -> io::Result<()> {
+    fn flush(&mut self, name: &str) -> io::Result<()> {
         if !self.pending.is_empty() {
+            self.shown.push_str(&self.pending);
             write(&json!({"type":name,"delta":self.pending}))?;
         }
         Ok(())
@@ -300,6 +425,8 @@ pub struct Deltas {
 }
 impl Deltas {
     pub fn push(&mut self, model: &Model, d: crate::model::Delta<'_>) -> io::Result<()> {
+        // Hidden reasoning still counts as model activity for the idle deadline.
+        activity();
         match d {
             crate::model::Delta::Text(s) => self.text.push(model, "text", s),
             crate::model::Delta::Reasoning(s) if reasoning() => {
@@ -320,7 +447,11 @@ impl Deltas {
         self.reasoning.flush("reasoning")?;
         self.text.flush("text")
     }
-    pub fn has_text(&self) -> bool {
-        self.text.seen
+    pub fn complete_text(&self, reply: &str) -> io::Result<()> {
+        match reply.strip_prefix(&self.text.shown) {
+            Some("") => Ok(()),
+            Some(rest) => emit(json!({"type":"text","delta":rest})),
+            None => emit(json!({"type":"text","delta":reply,"replace":true})),
+        }
     }
 }

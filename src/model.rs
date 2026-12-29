@@ -26,7 +26,7 @@ pub struct ApiError {
     message: String,
     retry_after: Option<f64>,
     transient_stream: bool,
-    code: String,
+    pub(crate) code: String,
 }
 
 impl std::fmt::Display for ApiError {
@@ -93,6 +93,9 @@ impl Model {
         let mut instructions = include_str!("prompt.md")
             .replace("{image_part}", "an input_image part")
             .replace("{transcript_path}", transcript);
+        if crate::policy::active() {
+            instructions.push_str("\nA local tool policy applies. Only use tools declared in this request. If an operation is unavailable, report the limitation rather than attempting a workaround.\n");
+        }
         if interactive {
             instructions.push_str("\nThis is an interactive session with a person. A reply without a tool call ends your turn and is shown to them; their next message continues the session.\n");
         }
@@ -150,6 +153,17 @@ impl Model {
             "include": ["reasoning.encrypted_content"],
             "parallel_tool_calls": self.config.parallel_tool_calls, "tools": crate::agent::tools::specs()
         });
+        if crate::policy::active()
+            && let Some(tools) = body["tools"].as_array_mut()
+        {
+            tools.retain(|tool| crate::policy::allows(tool["name"].as_str().unwrap_or_default()));
+            if tools.is_empty()
+                && let Some(fields) = body.as_object_mut()
+            {
+                fields.remove("parallel_tool_calls");
+                fields.remove("tools");
+            }
+        }
         // Keep provider IDs on disk. With store=false, replay the content and
         // the tool pairing key (call_id) without provider-side item references.
         if let Some(input) = body["input"].as_array_mut() {
@@ -207,7 +221,14 @@ impl Model {
             "model": self.config.model, "instructions": crate::compaction::SYSTEM,
             "input": [input], "max_output_tokens": cap, "tools": []
         });
-        self.send(body, None, retries_left, |_, _| Ok(())).await
+        self.send(body, None, retries_left, |_, delta| {
+            let (Delta::Text(s) | Delta::Reasoning(s)) = delta;
+            if !s.is_empty() {
+                crate::cli::events::activity();
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn retry_auth(&mut self, refreshed: &mut bool, left: &mut usize) -> Result<bool> {
@@ -236,7 +257,8 @@ impl Model {
         if self.config.provider == Provider::Copilot {
             return self.copilot(body, |s| on_delta(self, Delta::Text(s))).await;
         }
-        let main = body["tools"].get(0).is_some();
+        // Main calls have continuation state even when policy removes all tools.
+        let main = ongoing.is_some();
         if main && self.config.provider == Provider::Responses {
             body.as_object_mut()
                 .context("invalid request")?
@@ -259,7 +281,7 @@ impl Model {
             && self.config.stream
             && self.config.provider == Provider::Responses
             && (crate::tui::active()
-                || (crate::cli::events::schema_v1() && self.config.steering == Some(true)))
+                || (crate::cli::events::active() && self.config.steering == Some(true)))
             && main
         {
             let mut socket = self.connect_ws().await;

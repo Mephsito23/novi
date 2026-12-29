@@ -346,7 +346,11 @@ impl Parts {
                 }
                 let f = &t["function"];
                 call.name += f["name"].as_str().unwrap_or_default();
-                call.args += f["arguments"].as_str().unwrap_or_default();
+                let fragment = f["arguments"].as_str().unwrap_or_default();
+                if !fragment.is_empty() {
+                    crate::cli::events::activity();
+                }
+                call.args += fragment;
                 call.closed = true;
             }
         }
@@ -445,9 +449,13 @@ impl Parts {
                             .get_mut(&index()?)
                             .context("missing tool start")?;
                         ensure!(!tool.closed, "tool already closed");
-                        tool.args += d["partial_json"]
+                        let fragment = d["partial_json"]
                             .as_str()
                             .context("invalid JSON fragment")?;
+                        if !fragment.is_empty() {
+                            crate::cli::events::activity();
+                        }
+                        tool.args += fragment;
                     }
                     _ => {}
                 }

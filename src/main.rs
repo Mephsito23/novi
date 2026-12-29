@@ -11,6 +11,7 @@ mod extensions;
 mod markdown;
 mod model;
 mod platform;
+mod policy;
 mod project;
 mod remote;
 mod session;

@@ -119,7 +119,9 @@ impl Updates {
         let kind = match name {
             "bash" => "execute",
             "read" | "view_image" => "read",
-            "edit" | "write" => "edit",
+            "edit" | "write" | "mkdir" => "edit",
+            "delete" => "delete",
+            "move" => "move",
             "search" | "ast_search" | "glob" | "symbols" => "search",
             _ => "other",
         };
@@ -145,7 +147,7 @@ impl Updates {
     pub(super) fn interrupt(&self, disabled: bool) -> io::Result<()> {
         if let Some(id) = self.tool.take() {
             let note = if disabled {
-                "Tool not run: execution disabled."
+                "Tool not run: not authorized."
             } else {
                 "Tool stopped. Check for partial effects before retrying."
             };
@@ -248,7 +250,15 @@ pub fn event(v: &Value) -> io::Result<()> {
             }
             Some("tool_end") => {
                 out.tool.take();
-                out.end(&v["call_id"], v["result"].as_str().unwrap_or_default())
+                out.status(
+                    &v["call_id"],
+                    v["result"].as_str().unwrap_or_default(),
+                    if v["status"] == "succeeded" {
+                        "completed"
+                    } else {
+                        "failed"
+                    },
+                )
             }
             _ => Ok(()),
         }

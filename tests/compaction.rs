@@ -98,6 +98,71 @@ fn old() -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn private_summary_stream_keeps_idle_timer_alive() {
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+    let home = session(enabled(), old());
+    let d = home.path();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_novi"))
+        .env_clear()
+        .current_dir(d)
+        .env("HOME", d)
+        .env("NOVI_MODEL", "test-model")
+        .env(
+            "OPENAI_BASE_URL",
+            format!("http://{}/v1", listener.local_addr().unwrap()),
+        )
+        .args([
+            "-p",
+            "--json",
+            "--idle-timeout",
+            "1",
+            "--resume",
+            "old",
+            "continue",
+        ])
+        .kill_on_drop(true)
+        .output();
+    let server = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let req = common::read_request(&mut socket, None).await;
+        assert_eq!(req["tools"], json!([]));
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        for _ in 0..6 {
+            let event = json!({"type":"response.output_text.delta","delta":"private-chunk"});
+            socket
+                .write_all(format!("data: {event}\n\n").as_bytes())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(225)).await;
+        }
+        let event = json!({"type":"response.completed","response":reply("private summary")});
+        socket
+            .write_all(format!("data: {event}\n\n").as_bytes())
+            .await
+            .unwrap();
+        drop(socket);
+        let (mut socket, _) = listener.accept().await.unwrap();
+        common::read_request(&mut socket, None).await;
+        let body = reply("done").to_string();
+        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+    };
+    let out = tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::join!(child, server).0.unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("private-chunk") && !stdout.contains("private summary"));
+}
+#[tokio::test]
 async fn interrupted_summary_invalidates_the_budget_before_fallback() {
     let home = tempdir().unwrap();
     let mut cfg = enabled();
@@ -510,7 +575,7 @@ async fn json_compaction_reports_commit_or_failure_but_not_private_summary() {
             assert!(Path::new(events[1]["archive"].as_str().unwrap()).is_file());
         }
         assert_eq!(
-            rows.last().unwrap()["usage"]["model_calls"],
+            rows.last().unwrap()["session_usage"]["model_calls"],
             if mode == "rejected" { 1 } else { 2 }
         );
     }

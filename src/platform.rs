@@ -49,6 +49,21 @@ pub fn private_file() -> OpenOptions {
     }
     opts
 }
+// A stalled pipe writer must never hold Rust's global stdout lock at exit.
+pub fn independent_stdout() -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    let handle = {
+        use std::os::fd::AsFd;
+        io::stdout().as_fd().try_clone_to_owned()?
+    };
+    #[cfg(windows)]
+    let handle = {
+        use std::os::windows::io::AsHandle;
+        io::stdout().as_handle().try_clone_to_owned()?
+    };
+    Ok(handle.into())
+}
+
 pub fn editor_stdout() -> io::Result<Stdio> {
     #[cfg(unix)]
     {

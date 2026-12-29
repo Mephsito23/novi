@@ -94,6 +94,15 @@ pub(super) async fn invoke(
     .await
     .context("Copilot SDK timeout")?
 }
+fn sdk_tools(body: &Value) -> &[Value] {
+    body["tools"].as_array().map_or(&[], Vec::as_slice)
+}
+#[test]
+fn sdk_empty_policy_sends_an_iterable_array() {
+    for body in [json!({}), json!({"tools":[]})] {
+        assert_eq!(json!(sdk_tools(&body)), json!([]));
+    }
+}
 impl Model {
     pub(super) async fn copilot(
         &self,
@@ -110,7 +119,8 @@ impl Model {
                 msg["role"] = json!("user");
             }
         }
-        let request = json!({"operation":"call","model":body["model"],"tools":body["tools"],"prompt":body["instructions"],"items":messages,"effort":body["reasoning"]["effort"]});
+        let tools = sdk_tools(&body);
+        let request = json!({"operation":"call","model":body["model"],"tools":tools,"prompt":body["instructions"],"items":messages,"effort":body["reasoning"]["effort"]});
         self.trace(&request);
         let result = invoke(self.config.key.as_deref(), request, on_text).await?;
         decode_result(result)

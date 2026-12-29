@@ -86,17 +86,7 @@ pub(super) async fn buffered<T>(task: impl Future<Output = T>) -> io::Result<T> 
 pub(super) async fn run(task: impl Future<Output = Result<()>>) -> Result<()> {
     let (tx, mut queue) = mpsc::channel::<Value>(64);
     let (send, rx) = sync::channel::<(Value, oneshot::Sender<io::Result<()>>)>();
-    // An independent handle avoids blocking stdout cleanup during process exit.
-    #[cfg(unix)]
-    let mut out = {
-        use std::os::fd::AsFd;
-        std::fs::File::from(io::stdout().as_fd().try_clone_to_owned()?)
-    };
-    #[cfg(windows)]
-    let mut out = {
-        use std::os::windows::io::AsHandle;
-        std::fs::File::from(io::stdout().as_handle().try_clone_to_owned()?)
-    };
+    let mut out = crate::platform::independent_stdout()?;
     std::thread::spawn(move || {
         for (msg, ack) in rx {
             let result = out.write_all(format!("{msg}\n").as_bytes());

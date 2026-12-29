@@ -144,6 +144,67 @@ async fn ssh_routes_the_whole_batch_and_never_replays_on_disconnect() {
 }
 
 #[tokio::test]
+async fn ssh_reports_timeout_and_verifies_directory_move_versions() {
+    for portable in [false, true] {
+        let tmp = tempdir().unwrap();
+        let d = tmp.path();
+        let path = ssh(d);
+        let root = d.join("remote");
+        if portable {
+            fs::write(root.join("portable"), "").unwrap();
+        }
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/file"), "original").unwrap();
+        let calls = vec![
+            tool(
+                "timeout",
+                "bash",
+                json!({"command":"sleep 4","timeout_s":1}),
+            ),
+            tool("mkdir", "mkdir", json!({"path":"dir"})),
+            tool("unread", "move", json!({"path":"src","to":"other"})),
+            tool("read", "read", json!({"path":"src/file"})),
+            tool("move", "move", json!({"path":"src","to":"dir/moved"})),
+            tool("again", "read", json!({"path":"dir/moved/file"})),
+            tool("delete", "delete", json!({"path":"dir/moved/file"})),
+        ];
+        let (out, _) = run_with(
+            d,
+            &["--yes", "--remote", "user@server", "-p", "--json", "check"],
+            vec![complete(calls), complete(vec![text("ok")])],
+            |cmd| {
+                cmd.env("PATH", path);
+            },
+        )
+        .await;
+        assert!(out.status.success(), "{out:?}");
+        let events: Vec<Value> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let end = |id: &str| {
+            events
+                .iter()
+                .find(|e| e["type"] == "tool_end" && e["call_id"] == id)
+                .unwrap()
+        };
+        assert_eq!(end("timeout")["timed_out"], true);
+        assert_eq!(end("timeout")["status"], "timeout");
+        assert_eq!(events.last().unwrap()["tool_summary"]["timeout"], 1);
+        assert_eq!(end("unread")["status"], "failed");
+        for id in ["mkdir", "read", "move", "again", "delete"] {
+            assert_eq!(end(id)["status"], "succeeded", "{}", end(id));
+        }
+        assert!(
+            !root.join("src").exists()
+                && !root.join("other").exists()
+                && root.join("dir/moved").is_dir()
+                && !root.join("dir/moved/file").exists()
+        );
+    }
+}
+#[tokio::test]
 async fn failed_ssh_resume_does_not_create_a_fork() {
     let home = tempdir().unwrap();
     let dir = home.path();

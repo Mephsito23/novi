@@ -182,7 +182,7 @@ impl Retries {
                 model.config.endpoint.origin().ascii_serialization()
             )
         };
-        if crate::cli::events::schema_v1() {
+        if crate::cli::events::active() {
             crate::cli::events::emit(json!({"type":"retry","reason":reason,
                 "detail":reason.chars().take(2000).collect::<String>(),
                 "status":err.downcast_ref::<ApiError>().and_then(|api|api.status),

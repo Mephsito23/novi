@@ -216,7 +216,7 @@ pub enum Job {
     Native {
         request: String,
         image_limit: usize,
-        version: Option<[u8; 32]>,
+        versions: crate::agent::tools::Versions,
     },
 }
 
@@ -255,9 +255,9 @@ pub async fn worker() -> Result<()> {
             Job::Native {
                 request,
                 image_limit,
-                version,
+                versions,
             } => {
-                let result = crate::agent::tools::worker(&request, image_limit, version).await;
+                let result = crate::agent::tools::worker(&request, image_limit, versions).await;
                 reply(result)
             }
         }

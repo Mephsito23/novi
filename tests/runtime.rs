@@ -80,7 +80,7 @@ async fn one_text_reply_ends_the_task_without_a_key_or_tool() {
     assert!(prompt.contains(transcript_path(dir.path()).to_str().unwrap()));
     assert!(prompt.contains("an input_image part"));
     assert!(!prompt.contains("{transcript_path}") && !prompt.contains("{image_part}"));
-    assert_eq!(req[0]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(req[0]["tools"].as_array().unwrap().len(), 12);
     assert_eq!(req[0]["tools"][0]["name"], "bash");
 }
 

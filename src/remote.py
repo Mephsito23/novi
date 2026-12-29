@@ -33,6 +33,7 @@ def shell(command, seconds):
                                stderr=subprocess.STDOUT, start_new_session=True)
     data = bytearray()
     truncated = False
+    timed_out = False
     try:
         while True:
             remaining = start + seconds - time.monotonic()
@@ -51,6 +52,7 @@ def shell(command, seconds):
         code = process.wait(timeout=max(0, start + seconds - time.monotonic()))
         status = f'[exit {code}, {time.monotonic() - start:.1f}s]'
     except subprocess.TimeoutExpired:
+        timed_out = True
         code = None
         status = f'[killed after {seconds}s timeout; effects unknown]'
     finally:
@@ -63,7 +65,7 @@ def shell(command, seconds):
     text = data.decode('utf-8', 'replace').replace('\r\n', '\n').replace('\r', '\n')
     if truncated:
         text += '\n[output truncated at 4000000 bytes]'
-    return [text + ('\n' if text and not text.endswith('\n') else '') + status, code]
+    return [text + ('\n' if text and not text.endswith('\n') else '') + status, code, timed_out]
 
 
 def allowed(name):
@@ -275,6 +277,85 @@ def search(tool, args):
     return result or 'No matches\n'
 
 
+def verify_file(parent, path, versions):
+    data, mode = load(parent, path.name)
+    text(data)
+    check(mode & 0o222 and digest(data) == versions.get(os.path.abspath(path)),
+          'read-only file, changed or not read yet')
+
+
+def verify_tree(path, versions):
+    count = size = 0
+    pending = [path]
+    while pending:
+        folder = pending.pop()
+        fd = directory(folder)
+        try:
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    check(allowed(entry.name), 'excluded path')
+                    child = folder / entry.name
+                    meta = entry.stat(follow_symlinks=False)
+                    count += 1
+                    size += meta.st_size
+                    check(count <= 1024 and size <= 16_000_000, 'move a smaller subtree')
+                    if stat.S_ISDIR(meta.st_mode):
+                        pending.append(child)
+                    else:
+                        verify_file(fd, child, versions)
+        finally:
+            os.close(fd)
+
+
+def exclusive_move(parent, name, dest, target):
+    # Python's os.rename replaces an existing file. Require an atomic no-replace
+    # operation instead, including when the target is an empty directory.
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == 'darwin':
+        rename, flags = getattr(libc, 'renameatx_np', None), 4  # RENAME_EXCL
+    elif sys.platform.startswith('linux'):
+        rename, flags = getattr(libc, 'renameat2', None), 1  # RENAME_NOREPLACE
+    else:
+        rename = None
+    check(rename is not None, 'exclusive move unavailable on this host')
+    if rename(parent, os.fsencode(name), dest, os.fsencode(target), flags) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+
+
+def manage(tool, args, versions, output):
+    path = path_of(args['path'])
+    check(path.parts, 'expected a project path')
+    parent = directory(path.parent)
+    try:
+        output['text'] = str(path)
+        if tool != 'mkdir':
+            is_dir = stat.S_ISDIR(os.stat(path.name, dir_fd=parent, follow_symlinks=False).st_mode)
+            if not is_dir:
+                verify_file(parent, path, versions)
+            elif tool == 'move':
+                verify_tree(path, versions)
+        check(not select.select([sys.stdin], [], [], 0)[0], 'SSH channel closed')
+        if tool == 'mkdir':
+            os.mkdir(path.name, dir_fd=parent)
+        elif tool == 'delete':
+            (os.rmdir if is_dir else os.unlink)(path.name, dir_fd=parent)
+        else:
+            target = path_of(args['to'])
+            check(target.parts, 'expected a project path')
+            dest = directory(target.parent)
+            try:
+                exclusive_move(parent, path.name, dest, target.name)
+            finally:
+                os.close(dest)
+            output['text'] += ' → ' + str(target)
+            if not is_dir:
+                output['versions'][os.path.abspath(target)] = versions[os.path.abspath(path)]
+    finally:
+        os.close(parent)
+
+
 def native(job):
     signal.alarm(120)
     tool, args = next(iter(json.loads(job['request']).items()))
@@ -282,6 +363,8 @@ def native(job):
     output = dict(text='', notes='', image=None, versions={})
     if tool == 'read':
         read(args, output)
+    elif tool in ('mkdir', 'move', 'delete'):
+        manage(tool, args, job['versions'], output)
     elif tool in ('edit', 'write', 'view_image'):
         path = path_of(args['path'])
         parent = directory(path.parent)
@@ -294,7 +377,7 @@ def native(job):
                 output['image'] = 'data:image/' + mime + ';base64,' + base64.b64encode(data).decode()
                 output['text'] = f'{path} · {len(data)} bytes'
             else:
-                change(parent, path, tool, args, job['version'], output)
+                change(parent, path, tool, args, job['versions'].get(os.path.abspath(path)), output)
         finally:
             os.close(parent)
     elif tool in ('glob', 'search'):

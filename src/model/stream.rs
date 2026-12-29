@@ -270,6 +270,11 @@ impl Model {
         }
         ensure!(kind != "[DONE]", "stream ended before response.completed");
         match kind {
+            "response.function_call_arguments.delta" | "response.reasoning_text.delta"
+                if value["delta"].as_str().is_some_and(|s| !s.is_empty()) =>
+            {
+                crate::cli::events::activity();
+            }
             "response.reasoning_summary_text.delta" => {
                 if let Some(s) = value["delta"].as_str() {
                     on_delta(Delta::Reasoning(s))?;

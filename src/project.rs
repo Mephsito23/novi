@@ -108,7 +108,7 @@ fn valid(s: &str) -> bool {
 impl Project {
     pub fn load(trust: bool) -> Result<Self> {
         let cwd = env::current_dir()?.canonicalize()?;
-        let home = crate::platform::home()?.canonicalize()?.join(".novi");
+        let home = crate::session::home()?;
         let git = cwd.ancestors().find(|p| p.join(".git").exists());
         let root = git.unwrap_or(&cwd);
         let (trusted, project_skills) = crate::config::project_settings(root)?;
@@ -124,8 +124,13 @@ impl Project {
             .ancestors()
             .take_while(|p| p.starts_with(root))
             .collect();
+        if let Some(extensions) = crate::policy::extensions()
+            && !extensions.skills
+        {
+            project.skill_dirs.clear();
+        }
         for dir in dirs.into_iter().rev() {
-            if project_skills {
+            if project_skills && crate::policy::extensions().is_none_or(|e| e.project_skills) {
                 project
                     .skill_dirs
                     .extend(PROJECT_SKILLS.iter().map(|suffix| dir.join(suffix)));
@@ -136,6 +141,9 @@ impl Project {
                     project.command_dirs.push(dir.join(".novi/commands"));
                 }
             }
+        }
+        if crate::policy::active() {
+            project.command_dirs.clear();
         }
         project.refresh()?;
         Ok(project)
@@ -223,6 +231,9 @@ impl Project {
             "\n<mcp_servers>\n{:?}. Use \"$NOVI_BIN\" mcp tools SERVER [TOOL] or \"$NOVI_BIN\" mcp call SERVER TOOL '{{}}' via Bash.\n</mcp_servers>",
             self.servers
         )
+    }
+    pub fn skill_json(&self) -> serde_json::Value {
+        self.commands.iter().filter(|(_,c)|c.skill).map(|(name,c)|serde_json::json!({"name":name,"description":c.about,"path":c.path,"manual":c.manual})).collect()
     }
     pub fn skill_list(&self) -> String {
         let mut lines = String::new();

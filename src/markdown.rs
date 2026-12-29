@@ -1,4 +1,5 @@
 //! Terminal Markdown for live previews, completed replies and session replay.
+mod mermaid;
 use crate::style::{Tone::*, Ui, clean};
 use unicode_width::UnicodeWidthStr;
 
@@ -449,10 +450,35 @@ impl Blocks {
                 self.gap = false;
             }
             if let Some((marker, info)) = fence(trimmed) {
+                if mermaid::fence(info)
+                    && let Some(len) = lines[i..]
+                        .iter()
+                        .position(|s| closes(s.trim_start(), marker))
+                    && let Some(rows) = mermaid::render(ui, &lines[i..i + len], width)
+                {
+                    result.extend(rows);
+                    i += len + 1;
+                    continue;
+                }
                 let lang = info.split_whitespace().next().unwrap_or_default();
                 self.code = Some(marker.to_owned());
                 self.syntax = highlighter(ui, lang);
                 continue;
+            }
+            if mermaid::header(trimmed) {
+                let end = i + lines[i..].iter().take_while(|s| mermaid::row(s)).count();
+                if end > i {
+                    let source = &lines[i - 1..end];
+                    if (!preview || end < lines.len() - usize::from(partial))
+                        && let Some(rows) = mermaid::render(ui, source, width)
+                    {
+                        result.extend(rows);
+                    } else {
+                        result.extend(source.iter().map(|s| ui.paint(Code, s)));
+                    }
+                    i = end;
+                    continue;
+                }
             }
             if s.contains('|') && i < lines.len() {
                 let header = cells(s);
@@ -562,7 +588,7 @@ impl Blocks {
             .join("\n")
     }
 }
-// Keep only the unfinished line or table mutable. Committed rows belong to
+// Keep only the unfinished line, table or diagram mutable. Committed rows belong to
 // terminal scrollback and must never be repainted by a later delta.
 #[derive(Default)]
 pub(crate) struct Stream {
@@ -578,6 +604,12 @@ impl Stream {
             return safe;
         }
         self.pending += &safe;
+        // A single unterminated source line can exceed the layout budget too.
+        // Defer repainting it until a newline or EOF instead of rescanning it
+        // on each small delta. The complete source stays in pending.
+        if !finish && mermaid::oversized(0, self.pending.len()) && !safe.contains('\n') {
+            return String::new();
+        }
         let (width, height) = crate::style::size();
         let width = width.max(5);
         let mut end = self.pending.len();
@@ -585,21 +617,44 @@ impl Stream {
             end = self.pending.rfind('\n').map_or(0, |n| n + 1);
             // A single delta can close a code fence and start a table.
             let mut code = self.blocks.code.as_deref();
+            let mut diagram = false;
+            let (mut rows, mut bytes) = (0, 0);
             let mut stable = 0;
             let mut offset = 0;
             for line in self.pending[..end].split_inclusive('\n') {
                 offset += line.len();
                 let trimmed = line.trim();
+                if diagram {
+                    rows += 1;
+                    bytes += line.trim_end_matches(['\r', '\n']).len();
+                }
                 if let Some(marker) = code {
                     if closes(trimmed, marker) {
                         code = None;
+                        diagram = false;
                     }
-                } else if let Some((marker, _)) = fence(trimmed) {
+                } else if let Some((marker, info)) = fence(trimmed) {
                     code = Some(marker);
-                } else if line.contains('|') {
-                    continue;
+                    diagram = mermaid::fence(info);
+                    rows = 0;
+                    bytes = 0;
+                } else {
+                    if mermaid::header(trimmed) {
+                        diagram = true;
+                        rows = 1;
+                        bytes = trimmed.len();
+                    } else {
+                        diagram &= mermaid::row(trimmed);
+                    }
+                    if !diagram && line.contains('|') {
+                        continue;
+                    }
                 }
-                stable = offset;
+                // Once layout is impossible, commit complete source lines even
+                // before the closing fence; Blocks retains the code state.
+                if !diagram || mermaid::oversized(rows, bytes) {
+                    stable = offset;
+                }
             }
             end = stable;
         }
@@ -690,6 +745,224 @@ pub fn blocks(s: &str) -> Vec<(&str, String)> {
 mod tests {
     use super::*;
     #[test]
+    fn oversized_mermaid_stream_releases_complete_lines_before_close() {
+        let mut ui = Ui::new(Default::default());
+        ui.live = true;
+        for row in [
+            "A --> B\n".to_string(),
+            format!("A[{}] --> B\n", "x".repeat(100)),
+        ] {
+            let mut stream = Stream::default();
+            stream.push(ui, "```mermaid\nflowchart TD\n", false);
+            for i in 0..400 {
+                for piece in row.as_bytes().chunks(5) {
+                    stream.push(ui, std::str::from_utf8(piece).unwrap(), false);
+                }
+                if i >= 128 || i * row.len() > 8500 {
+                    assert!(stream.pending.is_empty());
+                }
+            }
+            assert!(stream.blocks.code.is_some());
+            assert!(clean(&stream.push(ui, "```\nend", true)).contains("end"));
+        }
+    }
+    #[test]
+    fn oversized_mermaid_line_defers_repaint_until_eof_without_losing_text() {
+        let mut ui = Ui::new(Default::default());
+        ui.live = true;
+        let mut stream = Stream::default();
+        stream.push(ui, "```mermaid\nflowchart TD\n", false);
+        for _ in 0..1000 {
+            assert!(
+                stream.push(ui, "xxxxxxxxxx", false).is_empty() || stream.pending.len() <= 8192
+            );
+        }
+        let final_text = clean(&stream.push(ui, "\n```\nend", true));
+        assert!(final_text.contains("end") && final_text.matches('x').count() >= 9000);
+        assert!(stream.pending.is_empty());
+    }
+    #[test]
+    fn mermaid_flowchart_renders_with_or_without_a_fence() {
+        let ui = Ui::new(Default::default());
+        let source = "flowchart TD
+    A[读取完整 PRD] --> B[读取上一次源码快照]
+    B --> C[将源码交给 Agent]
+    C --> D[Agent 返回代码修改内容]
+    D --> E[工作台应用修改并校验]
+    E --> F[保存 SQLite 源码快照]
+    E --> G[保存本地历史文件]
+    F --> H{Agent 判断完成？}
+    H -->|否| C
+    H -->|是| I[保存最终开发草稿]
+    I --> J[AI 团队检查与制定计划]
+    I --> K[用户主动触发编译验收]
+    K --> L[创建或更新 Git 工程]
+    L --> M[验收通过后更新 main]";
+        let fenced = format!("```mermaid\n{source}\n```");
+        let diagram = clean(&render(ui, &fenced, 79));
+        assert!(
+            diagram.contains("╭─────────▾────────╮")
+                && diagram.contains("│ Agent 判断完成？ ├──")
+                && diagram.contains("╰─────────┬────────╯")
+                && diagram.contains("┬─┬"),
+            "{diagram}"
+        );
+        let mut live = ui;
+        live.live = true;
+        let styled = render(live, source, 79);
+        assert!(styled.contains(&live.paint(Accent, "▾")));
+        assert!(styled.contains(&live.paint(Dim, "╰─────────┬────────╯")));
+        assert_eq!(clean(&styled), diagram);
+        assert!(
+            diagram.contains('▾') && diagram.contains('◂') && !diagram.contains("-->"),
+            "{diagram}"
+        );
+        for label in [
+            "读取完整 PRD",
+            "Agent 判断完成？",
+            "否",
+            "是",
+            "验收通过后更新 main",
+        ] {
+            assert!(diagram.contains(label), "{diagram}");
+        }
+        assert!(diagram.lines().all(|s| s.width() <= 79), "{diagram}");
+        assert_eq!(clean(&render(ui, source, 79)), diagram);
+        assert_eq!(blocks(&fenced), [("mermaid", source.into())]);
+    }
+
+    #[test]
+    fn mermaid_branches_stay_outside_class_boxes() {
+        let ui = Ui::new(Default::default());
+        let draw = |body: &str| {
+            clean(&render(
+                ui,
+                &format!("```mermaid\nclassDiagram\n{body}\n```"),
+                79,
+            ))
+        };
+        let animals = draw(
+            "Animal <|-- Dog\nAnimal <|-- Cat\nAnimal <|-- Bird\nclass Animal {\n+String name\n}\nclass Dog {\n+bark()\n}\nclass Cat {\n+meow()\n}\nclass Bird {\n+fly()\n}",
+        );
+        assert!(
+            animals.contains('△')
+                && animals
+                    .lines()
+                    .any(|s| s.contains('┌') && s.contains('┐') && s.contains(['┴', '┼']))
+                && !animals.contains("┼───┤"),
+            "{animals}"
+        );
+        let app = draw(
+            "Workbench *-- Agent\nWorkbench *-- Database\nAgent --> SourceCode\nDatabase --> Snapshot\nclass Agent {\n+run()\n}",
+        );
+        assert!(
+            app.contains('◆')
+                && app.lines().any(|s| s.matches('▾').count() == 2)
+                && !app.contains('▴'),
+            "{app}"
+        );
+        assert_eq!(draw("Dog --|> Animal"), draw("Animal <|-- Dog"));
+        let cycle = draw("A --> B\nB --> A");
+        assert!(cycle.contains("A --> B") && cycle.contains("B --> A"));
+    }
+
+    #[test]
+    fn mermaid_pie_shows_horizontal_percentage_bars() {
+        let mut ui = Ui::new(crate::style::Theme::Dark);
+        ui.live = true;
+        let source = "```mermaid\npie title 项目代码占比\n\"Rust\" : 65\n\"TypeScript\" : 20\n\"Python\" : 10\n\"Shell\" : 5\n```";
+        let styled = render(ui, source, 125);
+        let text = clean(&styled);
+        for (name, value) in [
+            ("Rust", "65.0%"),
+            ("TypeScript", "20.0%"),
+            ("Python", "10.0%"),
+            ("Shell", "5.0%"),
+        ] {
+            assert!(
+                text.lines()
+                    .any(|s| s.contains(name) && s.contains("█░") && s.contains(value)),
+                "{text}"
+            );
+        }
+        assert!(text.contains("项目代码占比"));
+        assert_eq!(styled, preview(ui, source, 125));
+        for columns in [44, 79, 125] {
+            let text = clean(&render(ui, source, columns));
+            assert!(
+                text.lines().all(|line| line.width() <= columns) && text.contains("65.0%"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn mermaid_other_fenced_diagrams() {
+        let ui = Ui::new(Default::default());
+        for (source, label) in [
+            ("flowchart TD\nA([开始]) --> B([结束])", "│  开始  │"),
+            (
+                "flowchart TD\nA[用户登录] --> B{账号是否存在？}\nB -->|否| C[注册账号]\nB -->|是| D[验证密码]\nC --> D\nD --> E{密码正确？}\nE -->|否| F[提示错误]\nF --> D\nE -->|是| G[进入工作台]",
+                "否 ││",
+            ),
+            (
+                "sequenceDiagram\nparticipant U as 用户\nparticipant W as 工作台\nparticipant A as Agent\nparticipant D as 数据库\nU->>W: 提交开发需求\nW->>D: 读取源码快照\nW->>A: 发送开发任务",
+                "提交开发需求",
+            ),
+            (
+                "stateDiagram-v2\n[*] --> Idle\nIdle --> Running : 开始任务\nRunning --> Reviewing : 生成完成\nReviewing --> Running : 需要修改\nReviewing --> Completed : 验收通过\nRunning --> Failed : 执行异常\nFailed --> Running : 重试\nCompleted --> [*]",
+                "需要修改",
+            ),
+            (
+                "erDiagram\nUSER ||--o{ PROJECT : owns\nPROJECT ||--o{ TASK : contains\nTASK ||--o{ SNAPSHOT : generates\nTASK {\nint project_id FK\n}",
+                "project_id",
+            ),
+            (
+                "mindmap\n  root((Novi))\n    模型管理\n      OpenAI\n    工具系统",
+                "模型管理",
+            ),
+            (
+                "pie title 项目代码占比\n\"Rust\" : 65\n\"TypeScript\" : 35",
+                "65.0%",
+            ),
+        ] {
+            let out = clean(&render(ui, &format!("```mermaid\n{source}\n```"), 79));
+            assert!(
+                !out.contains(source.lines().next().unwrap()) && out.contains(label),
+                "{out}"
+            );
+            assert!(out.lines().all(|line| line.width() <= 79), "{out}");
+        }
+    }
+
+    #[test]
+    fn mermaid_keeps_surrounding_markdown_and_falls_back_to_source() {
+        let ui = Ui::new(Default::default());
+        let source = "classDiagram\n  Agent <|-- Bot";
+        let fenced = format!("~~~~mermaid\n{source}\n~~~~");
+        let diagram = clean(&render(ui, &fenced, 80));
+        assert!(diagram.contains('△') && diagram.contains("Agent") && diagram.contains("Bot"));
+        assert_eq!(clean(&preview(ui, &fenced, 80)), diagram);
+        let reply = format!("{source}\n**说明**\n```text\n{source}\n```");
+        let displayed = clean(&render(ui, &reply, 80));
+        assert!(
+            displayed.starts_with(&diagram) && displayed.contains(" │  说明\n"),
+            "{displayed}"
+        );
+        assert_eq!(displayed.matches("Agent <|-- Bot").count(), 1);
+        assert!(clean(&render(ui, &fenced, 9)).contains("Agent <|-- Bot"));
+        let partial = "flowchart TD\nA[**开始**] --> B\nC";
+        assert!(clean(&preview(ui, partial, 80)).contains("A[**开始**] --> B"));
+        for raw in [
+            "```mermaid\nflowchart TD\nA --> B",
+            "```mermaid\nflowchart TD\nA -->\n```",
+            "```mermaid\nnot a diagram\nA --> B\n```",
+        ] {
+            assert!(clean(&render(ui, raw, 80)).contains("A -->"));
+        }
+    }
+
+    #[test]
     fn syntax_budget_preserves_text_and_resets_at_the_next_fence() {
         let mut ui = Ui::new(crate::style::Theme::Dark);
         ui.live = true;
@@ -706,11 +979,20 @@ mod tests {
         let mut ui = Ui::new(crate::style::Theme::Dark);
         ui.live = true;
         let source = "## 进度\n\n> - [x] **检查** *ok* ~~old~~ `v`\n\n```rs\nfn f() {}\n```\n| name | value |\n| :- | -: |\n| 一 | 2 |\n\n[link](https://example.org)";
+        check_splits(ui, source, "| :-");
+        check_splits(
+            ui,
+            "图\n```mermaid\nflowchart TD\nA -->|是| B\n```\n\ngraph LR\nX --> Y\n\n**结束**",
+            "|是",
+        );
+    }
+
+    fn check_splits(ui: Ui, source: &str, marker: &str) {
         let expected = render(ui, source, crate::style::size().0.max(5));
         for (i, _) in source.char_indices() {
             let mut stream = Stream::default();
             let mut raw = stream.push(ui, &source[..i], false);
-            let split = source.find("| :-").unwrap().max(i);
+            let split = source.find(marker).unwrap().max(i);
             raw += &stream.push(ui, &source[i..split], false);
             raw += &stream.push(ui, &source[split..], false);
             raw += &stream.push(ui, "", true);

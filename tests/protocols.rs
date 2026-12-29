@@ -350,6 +350,11 @@ async fn mcp_redirect_does_not_forward_headers_or_replay() {
 
 #[tokio::test]
 async fn anthropic_keepalive_reuses_prefix_and_never_generates_output() {
+    for limit in [2, 3] {
+        check_keepalive(limit).await;
+    }
+}
+async fn check_keepalive(limit: usize) {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -363,12 +368,21 @@ async fn anthropic_keepalive_reuses_prefix_and_never_generates_output() {
         .env("HOME", root)
         .env("SOURCE_A", "token-a")
         .current_dir(root)
-        .args(["--yes", "-p", "run"])
+        .args([
+            "--yes",
+            "-p",
+            "--json",
+            "--max-turns",
+            &limit.to_string(),
+            "--max-cost-usd",
+            "1",
+            "run",
+        ])
         .kill_on_drop(true)
         .output();
     let server = async {
         let mut original = Value::Null;
-        for i in 0..3 {
+        for i in 0..limit {
             let mut sock = BufReader::new(listener.accept().await.unwrap().0);
             let mut h = String::new();
             while !h.ends_with("\r\n\r\n") {
@@ -384,9 +398,14 @@ async fn anthropic_keepalive_reuses_prefix_and_never_generates_output() {
             sock.read_exact(&mut data).await.unwrap();
             let req: Value = serde_json::from_slice(&data).unwrap();
             assert_eq!(req["cache_control"]["type"], "ephemeral");
+            let command = if limit == 2 {
+                "sleep 0.1; echo finished"
+            } else {
+                "while [ ! -e release ]; do sleep 0.05; done; echo finished"
+            };
             let body=match i {
-                0=>{original=req; json!({"stop_reason":"tool_use","content":[{"type":"tool_use","name":"bash","id":"call","input":{"command":"while [ ! -e release ]; do :; done; echo finished","timeout_s":5}}],"usage":{"input_tokens":1,"cache_creation_input_tokens":100,"output_tokens":1}})},
-                1=>{assert_eq!(req["max_tokens"],0);assert!(req.get("stream").is_none());assert_eq!(req["messages"],original["messages"]);json!({"usage":{"cache_read_input_tokens":100,"output_tokens":0}})},
+                0=>{original=req; json!({"stop_reason":"tool_use","content":[{"type":"tool_use","name":"bash","id":"call","input":{"command":command,"timeout_s":5}}],"usage":{"input_tokens":1,"cache_creation_input_tokens":100,"output_tokens":1}})},
+                1 if limit==3=>{assert_eq!(req["max_tokens"],0);assert!(req.get("stream").is_none());assert_eq!(req["messages"],original["messages"]);json!({"usage":{"cache_read_input_tokens":100,"output_tokens":0}})},
                 _=>{assert!(req["messages"].to_string().contains("finished"));json!({"stop_reason":"end_turn","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":1,"output_tokens":1}})}
             }.to_string();
             sock.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
@@ -400,7 +419,11 @@ async fn anthropic_keepalive_reuses_prefix_and_never_generates_output() {
     })
     .await
     .unwrap();
-    assert_eq!(out.stdout, b"done\n", "{out:?}");
+    let last: Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).lines().last().unwrap()).unwrap();
+    assert_eq!(last["summary"], "done", "{last}");
+    assert_eq!(last["run_usage"]["model_calls"], limit);
+    assert_eq!(last["session_usage"]["model_calls"], limit);
 }
 
 #[tokio::test]
@@ -628,7 +651,7 @@ async fn catalogs_are_isolated_and_retained_per_credential_source() {
         let result: Value =
             serde_json::from_str(String::from_utf8_lossy(&out.stdout).lines().last().unwrap())
                 .unwrap();
-        assert_eq!(result["usage"]["cost_usd"], price);
+        assert_eq!(result["run_usage"]["cost_usd"], price);
         assert_eq!(req[0]["reasoning"]["effort"], effort);
     }
 }
@@ -815,7 +838,7 @@ async fn chat_remembers_rejected_usage_option_without_replaying_tools() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(events.iter().filter(|v| v["type"] == "retry").count(), 1);
-    assert_eq!(events.last().unwrap()["usage"]["model_calls"], 2);
+    assert_eq!(events.last().unwrap()["run_usage"]["model_calls"], 2);
 }
 
 #[tokio::test]
@@ -841,7 +864,7 @@ async fn models_sync_applies_prices_and_keeps_previous_on_failure() {
     assert_eq!(req[0]["reasoning"]["effort"], "low");
     let result: Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stdout).lines().last().unwrap()).unwrap();
-    assert_eq!(result["usage"]["cost_usd"], 12.0);
+    assert_eq!(result["run_usage"]["cost_usd"], 12.0);
 }
 #[tokio::test]
 async fn models_provider_and_check_service() {

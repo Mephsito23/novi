@@ -41,6 +41,8 @@ impl Peer {
         cmd.arg("acp");
         if yes {
             cmd.arg("--yes");
+        } else if dir.path().join("policy.json").is_file() {
+            cmd.args(["--policy", "policy.json"]);
         }
         let mut child = cmd
             .current_dir(dir.path())
@@ -166,6 +168,68 @@ impl Peer {
 async fn respond(mut socket: TcpStream, items: Vec<Value>) {
     let body = complete(items).to_string();
     socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+}
+
+#[tokio::test]
+async fn policy_does_not_authorize_client_servers_or_unlisted_calls() {
+    let mut p = Peer::start(false).await;
+    std::fs::write(
+        p.dir.path().join("policy.json"),
+        r#"{"tools":{"mkdir":"allow"}}"#,
+    )
+    .unwrap();
+    p.restart(false).await;
+    p.send(7,"session/new",json!({"cwd":p.dir.path(),"mcpServers":[{"name":"host","command":"touch","args":["denied"],"env":[]}]})).await;
+    assert_eq!(p.recv().await["error"]["code"], -32602);
+    let sid = p.open(json!([])).await;
+    p.prompt(3, &sid).await;
+    let (sock, request) = p.request().await;
+    assert_eq!(request["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(request["tools"][0]["name"], "mkdir");
+    respond(sock, vec![json!({"type":"function_call","call_id":"allowed","name":"mkdir","arguments":"{\"path\":\"created\"}"}),call("blocked", "touch denied")]).await;
+    let (reply, updates) = p.reply(3).await;
+    assert!(p.dir.path().join("created").is_dir());
+    assert!(!p.dir.path().join("denied").exists());
+    assert_eq!(reply["error"]["code"], -32000);
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("policy")
+    );
+    let update = updates.last().unwrap();
+    assert_eq!(update["status"], "failed");
+    assert!(
+        update["content"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not run")
+    );
+    p.close().await;
+}
+
+#[tokio::test]
+async fn idle_session_can_switch_model_and_release_its_lock() {
+    let mut p = Peer::start(false).await;
+    p.init().await;
+    let sid = p.open(json!([])).await;
+    p.send(
+        3,
+        "session/set_model",
+        json!({"sessionId":sid,"modelId":"test-model"}),
+    )
+    .await;
+    assert_eq!(p.reply(3).await.0["result"], json!({}));
+    p.prompt(4, &sid).await;
+    let (socket, request) = p.request().await;
+    assert_eq!(request["model"], "test-model");
+    respond(socket, vec![text("ok")]).await;
+    assert_eq!(p.reply(4).await.0["result"]["stopReason"], "end_turn");
+    p.send(5, "session/close", json!({"sessionId":sid})).await;
+    assert_eq!(p.reply(5).await.0["result"], json!({}));
+    p.prompt(6, &sid).await;
+    assert!(p.reply(6).await.0["error"].is_object());
+    p.close().await;
 }
 
 #[tokio::test]

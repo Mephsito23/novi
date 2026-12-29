@@ -82,14 +82,21 @@ impl Conversation {
             agent.finish_turn("interrupted").await?;
         }
         if !matches!(result, Some(Ok(()))) {
-            let disabled = matches!(&result, Some(Err(err)) if err.to_string()
-                .ends_with("requires terminal confirmation or --yes; nothing was run"));
+            use crate::agent::tools::Denied;
+            let denial = match &result {
+                Some(Err(err)) => err.downcast_ref::<Denied>(),
+                _ => None,
+            };
             agent.session.recover()?;
-            wire::buffered(async { CURRENT.with(|out| out.interrupt(disabled)) }).await??;
-            if disabled {
+            wire::buffered(async { CURRENT.with(|out| out.interrupt(denial.is_some())) }).await??;
+            if let Some(reason) = denial {
                 bail!(RpcError(
                     -32000,
-                    "Tool execution disabled. Start novi acp --yes only for a trusted client and project"
+                    match reason {
+                        Denied::Policy => "Tool not run: denied by policy",
+                        Denied::Disabled(_) =>
+                            "Tool execution disabled. Start novi acp --yes only for a trusted client and project",
+                    }
                 ))
             }
         }
@@ -197,7 +204,7 @@ impl Server {
             session.initialize()?;
         }
         let id = session.info.id.clone();
-        let (yes, max_turns) = (self.yes, self.max_turns);
+        let (yes, max_turns) = (self.yes || crate::policy::active(), self.max_turns);
         let build = move || {
             Agent::new(
                 session,
@@ -276,6 +283,27 @@ impl Server {
         ensure!(self.initialized, RpcError(-32600, "Initialize first"));
         match method {
             "session/new" | "session/load" => self.open(p, method == "session/load", id).await,
+            "session/close" | "session/set_model" => {
+                let sid = string(p, "sessionId")?;
+                ensure!(
+                    !self.busy.contains_key(sid),
+                    RpcError(-32000, "Session is busy")
+                );
+                if method == "session/close" {
+                    self.idle.remove(sid).context(invalid("Unknown session"))?;
+                } else {
+                    let agent = &mut self
+                        .idle
+                        .get_mut(sid)
+                        .context(invalid("Unknown session"))?
+                        .agent;
+                    let mut cfg = agent.model.config.clone();
+                    cfg.select(string(p, "modelId")?)
+                        .context(invalid("Invalid model"))?;
+                    agent.switch_model(cfg);
+                }
+                Ok(Some(json!({})))
+            }
             "session/cancel" => {
                 let sid = string(p, "sessionId")?;
                 if let Some(pending) = self.busy.get_mut(sid) {

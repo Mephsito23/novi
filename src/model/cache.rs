@@ -61,7 +61,7 @@ impl Cache {
         Ok(usage)
     }
     pub async fn during<T>(
-        slot: &mut Option<Self>,
+        (slot, remaining): (&mut Option<Self>, &mut usize),
         model: &Model,
         session: &mut Session,
         command: impl Future<Output = T>,
@@ -74,13 +74,10 @@ impl Cache {
         let mut saved = cache.savings;
         tokio::pin!(command);
         for _ in 0..cfg.cache_keepalive_max {
-            if cache.read >= saved
-                || cfg.max_cost_usd.is_some_and(|limit| {
-                    session
-                        .info
-                        .cost_usd
-                        .is_none_or(|cost| cost + cache.read > limit)
-                })
+            // A refresh consumes a request. Reserve the last step for the reply.
+            if *remaining <= 1
+                || cache.read >= saved
+                || !session.info.can_refresh(cfg.max_cost_usd, cache.read)
             {
                 break;
             }
@@ -92,6 +89,7 @@ impl Cache {
                 break;
             }
             cache.since = Instant::now();
+            *remaining -= 1;
             let refreshed = tokio::select! {biased;
                 result=&mut command=>{*slot=None;return result},
                 usage=session.info.during_request(&session.transcript.dir, cache.refresh(model))=>usage

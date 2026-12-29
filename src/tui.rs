@@ -514,7 +514,16 @@ impl Queued {
     }
 }
 pub fn queued() -> Vec<Queued> {
-    with(|v| std::mem::take(&mut v.queue)).unwrap_or_default()
+    with(|v| std::mem::take(&mut v.queue)).unwrap_or_else(|| {
+        crate::cli::events::queued()
+            .into_iter()
+            .map(|message| Queued {
+                draft: message.clone().into(),
+                message,
+                custom: false,
+            })
+            .collect()
+    })
 }
 
 static REFRESH: tokio::sync::Notify = tokio::sync::Notify::const_new();

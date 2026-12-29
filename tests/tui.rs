@@ -341,6 +341,8 @@ async fn print_terminal_formats_split_markdown_and_preserves_the_transcript() {
         "## 状态\n> - [x] **完",
         "成** ~~旧版~~\n| 项目 | 数量 |\n| :- | -: |\n| 测试 | 1 |",
         "\n\n```rs\nfn main() {}\n```\n[说明](https://example.org)",
+        "\n```mermaid\nflowchart TD\nA[开始] -->|是",
+        "| B[结束]\n```",
     ];
     let answer = chunks.concat();
     let mut stream = String::new();
@@ -368,6 +370,8 @@ async fn print_terminal_formats_split_markdown_and_preserves_the_transcript() {
         "┘",
         "\x1b[38;2;",
         "\x1b]8;;https://example.org",
+        "▾",
+        "结束",
     ] {
         assert!(
             display.contains(fragment),
@@ -377,12 +381,13 @@ async fn print_terminal_formats_split_markdown_and_preserves_the_transcript() {
     assert_eq!(display.matches("状态").count(), 1);
     let transcript = fs::read_to_string(transcript_path(home.path())).unwrap();
     assert!(transcript.contains("**完成** ~~旧版~~") && !transcript.contains("\\u001b"));
+    assert!(transcript.contains("A[开始] -->|是| B[结束]"));
 }
 
 #[tokio::test]
 async fn piped_stream_and_json_keep_original_markdown_and_usage() {
     let home = tempdir().unwrap();
-    let answer = "## Title\n**bold** `code`";
+    let answer = "## Title\n**bold** `code`\n```mermaid\nflowchart TD\nA --> B\n```";
     let response = complete(vec![text(answer)]);
     let stream = format!(
         "data: {}\n\ndata: {}\n\n",

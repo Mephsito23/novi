@@ -52,11 +52,11 @@ async fn session_stream_tool_and_resumed_usage() {
     let events = rows(&out);
     let start = &events[0];
     assert_eq!(start["type"], "session");
-    assert_eq!(start["schema"], 1);
+    assert_eq!(start["schema"], 2);
     assert_eq!(start["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(start["resumed"], false);
     assert_eq!(
-        start["id"],
+        start["session_id"],
         transcript_path(d)
             .parent()
             .unwrap()
@@ -65,7 +65,10 @@ async fn session_stream_tool_and_resumed_usage() {
             .to_str()
             .unwrap()
     );
-    assert_eq!(start["path"], json!(transcript_path(d).parent().unwrap()));
+    assert_eq!(
+        start["session_path"],
+        json!(transcript_path(d).parent().unwrap())
+    );
     assert_eq!(req[0]["reasoning"]["summary"], "auto");
     assert_eq!(one(&events, "reasoning")["delta"], "阅读");
     let types: Vec<_> = events
@@ -98,12 +101,12 @@ async fn session_stream_tool_and_resumed_usage() {
             .contains("[redacted]")
     );
     let end = one(&events, "result");
-    assert_eq!(end["session"], start["path"]);
+    assert_eq!(end["session_path"], start["session_path"]);
     assert_eq!(end["model"], "test-model");
     assert_eq!(end["summary"], "done");
     assert_eq!(end["status"], "done");
     assert_eq!(
-        end["usage"],
+        end["session_usage"],
         json!({"model_calls":2,"tool_calls":1,"input_tokens":60,"cached_tokens":12,"cache_write_tokens":4,"output_tokens":10,"cost_usd":0.02})
     );
     assert!(!String::from_utf8_lossy(&out.stderr).contains("unit-secret"));
@@ -118,9 +121,12 @@ async fn session_stream_tool_and_resumed_usage() {
     let more = rows(&out);
     assert_eq!(more[0]["resumed"], true);
     assert_eq!(one(&more, "result")["status"], "replied");
-    assert_eq!(more[0]["id"], start["id"]);
+    assert_eq!(more[0]["session_id"], start["session_id"]);
     assert_eq!(one(&more, "model_call")["turn"], 3);
-    assert_eq!(one(&more, "result")["usage"]["cache_write_tokens"], 4);
+    assert_eq!(
+        one(&more, "result")["session_usage"]["cache_write_tokens"],
+        4
+    );
 }
 #[tokio::test]
 async fn denied_tool_ends_before_failure_without_execution() {
@@ -139,8 +145,8 @@ async fn denied_tool_ends_before_failure_without_execution() {
     let end = one(&events, "result");
     assert_eq!(end["status"], "error");
     assert_eq!(end["summary"], end["error"]);
-    assert_eq!(end["usage"]["input_tokens"], 30);
-    assert_eq!(end["usage"]["tool_calls"], 0);
+    assert_eq!(end["run_usage"]["input_tokens"], 30);
+    assert_eq!(end["run_usage"]["tool_calls"], 0);
     let (out, req) = run(
         home.path(),
         &["-p", "-c", "next"],
@@ -260,7 +266,7 @@ async fn truncated_sse_leaves_cost_unknown_without_replaying() {
         assert!(!out.status.success());
         let events = rows(&out);
         assert!(events.iter().all(|e| e["type"] != "retry"));
-        assert!(one(&events, "result")["usage"]["cost_usd"].is_null());
+        assert!(one(&events, "result")["session_usage"]["cost_usd"].is_null());
         let (out, _) = run(dir, &["-p", "-c", "continue"], vec![]).await;
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains("max_cost_usd"));
@@ -289,7 +295,7 @@ async fn failed_generation_does_not_restore_the_previous_budget() {
         let (out, _) = run(dir, ARGS, vec![response]).await;
         assert!(!out.status.success());
         let events = rows(&out);
-        let cost = &one(&events, "result")["usage"]["cost_usd"];
+        let cost = &one(&events, "result")["session_usage"]["cost_usd"];
         assert!(cost.is_null(), "{events:?}");
         let (out, _) = run(dir, &["-p", "-c", "next"], vec![]).await;
         assert!(!out.status.success());
@@ -308,7 +314,7 @@ async fn rejection_before_generation_keeps_the_known_budget() {
     ]);
     let (out, _) = run(dir, ARGS, vec![rejected]).await;
     assert!(!out.status.success());
-    assert_eq!(one(&rows(&out), "result")["usage"]["cost_usd"], 0.0);
+    assert_eq!(one(&rows(&out), "result")["session_usage"]["cost_usd"], 0.0);
     let (out, _) = run(dir, &["-p", "-c", "next"], vec![complete(vec![text("ok")])]).await;
     assert!(out.status.success());
 }
@@ -359,7 +365,7 @@ async fn truncated_json_leaves_cost_unknown() {
         .unwrap();
     assert!(!out.status.success());
     let events = rows(&out);
-    assert!(one(&events, "result")["usage"]["cost_usd"].is_null());
+    assert!(one(&events, "result")["session_usage"]["cost_usd"].is_null());
     assert!(events.iter().all(|e| e["type"] != "retry"));
     let meta: Value = serde_json::from_slice(
         &fs::read(transcript_path(d).with_file_name("session.json")).unwrap(),
@@ -449,7 +455,7 @@ async fn ctrl_c_while_waiting_flushes_one_interrupted_result() {
     .unwrap();
     assert_eq!(meta["status"], "interrupted");
     assert!(meta["cost_usd"].is_null());
-    assert!(result["usage"]["cost_usd"].is_null());
+    assert!(result["session_usage"]["cost_usd"].is_null());
     assert_resume_blocked(home.path(), &listener).await;
 }
 
@@ -527,39 +533,6 @@ async fn early_failure_is_json_without_a_session_or_model_request() {
 }
 
 #[tokio::test]
-async fn legacy_mode_keeps_old_names_status_and_no_extra_events() {
-    let home = tempdir().unwrap();
-    let (out, req) = run(
-        home.path(),
-        &["--yes", "-p", "--json-legacy", "go"],
-        vec![
-            complete(vec![call("x", "echo old")]),
-            complete(vec![text("done")]),
-        ],
-    )
-    .await;
-    assert!(out.status.success(), "{out:?}");
-    assert!(req[0]["reasoning"]["summary"].is_null());
-    let events = rows(&out);
-    let names: Vec<_> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
-    assert_eq!(
-        names,
-        [
-            "start",
-            "usage",
-            "tool_request",
-            "tool_result",
-            "usage",
-            "result"
-        ]
-    );
-    assert_eq!(
-        events[5],
-        json!({"type":"result","status":"ok","summary":"done"})
-    );
-}
-
-#[tokio::test]
 async fn edit_metadata_distinguishes_a_view_from_replacing_history() {
     let home = tempdir().unwrap();
     let d = home.path();
@@ -622,7 +595,7 @@ async fn rejected_message_redacts_both_streams_and_keeps_accounted_usage() {
     let events = rows(&out);
     let result = one(&events, "result");
     assert_eq!(result["status"], "error");
-    assert_eq!(result["usage"]["model_calls"], 1);
-    assert_eq!(result["usage"]["output_tokens"], 5);
+    assert_eq!(result["run_usage"]["model_calls"], 1);
+    assert_eq!(result["run_usage"]["output_tokens"], 5);
     assert!(!events.iter().any(|e| e["type"] == "text"));
 }

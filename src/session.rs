@@ -34,6 +34,8 @@ pub struct Info {
     pub updated_at: DateTime<Utc>,
     #[serde(default)]
     pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     pub turns: u64,
     #[serde(default)]
     pub model_calls: Option<u64>,
@@ -51,6 +53,9 @@ pub struct Info {
     pub cached_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd: Option<f64>,
+    // Per-invocation counters never survive a reload or fork.
+    #[serde(skip)]
+    pub run_cost: crate::agent::RunCost,
     pub parent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_usage: Option<crate::compaction::Usage>,
@@ -98,6 +103,11 @@ pub(crate) fn directory(path: PathBuf) -> Result<PathBuf> {
     Ok(path)
 }
 pub fn home() -> Result<PathBuf> {
+    if let Some(path) = env::var_os("NOVI_HOME") {
+        let path = PathBuf::from(path);
+        ensure!(path.is_absolute(), "NOVI_HOME must be absolute");
+        return Ok(directory(path)?.canonicalize()?);
+    }
     directory(crate::platform::home()?.canonicalize()?.join(".novi"))
 }
 fn root(trash: bool) -> Result<PathBuf> {
@@ -168,6 +178,7 @@ impl Info {
             created_at: now,
             updated_at: now,
             status: None,
+            run_id: None,
             turns: 0,
             model_calls: Some(0),
             cache_write_tokens: 0,
@@ -179,6 +190,7 @@ impl Info {
             cached_tokens: 0,
             output_tokens: 0,
             cost_usd: Some(0.),
+            run_cost: Default::default(),
             parent: None,
             compaction_usage: None,
         })
@@ -499,6 +511,154 @@ fn find(id: &str, trash: bool) -> Result<PathBuf> {
     Ok(first)
 }
 
+// Keep the on-disk metadata portable. Only the CLI view includes a local path.
+pub fn metadata(info: &Info, trash: bool) -> Result<Value> {
+    let mut value = serde_json::to_value(info)?;
+    value["session_id"] = json!(info.id);
+    value["session_path"] = json!(root(trash)?.join(&info.id));
+    Ok(value)
+}
+
+pub fn status(id: &str) -> Result<Value> {
+    let dir = find(id, false)?;
+    let guard = try_lock(&dir)?;
+    let info = Info::load(&dir).map_err(session_failure)?;
+    let busy = guard.is_none();
+    let recorded = info.status.as_deref().unwrap_or("idle");
+    let stale = !busy && recorded == "running";
+    let running = busy && recorded == "running";
+    let mut state = json!({
+        "session_id":info.id,"session_path":dir,"run_id":info.run_id,"model":info.model,"turns":info.turns,
+        "tool_calls":info.tool_calls,"busy":busy,"running":running,"stale":stale,
+        "state":if stale{"interrupted"}else{recorded}
+    });
+    if running
+        && info.run_id.is_some()
+        && let Some(bytes) = read(&dir.join("run.json"))?
+    {
+        let snapshot: Value = serde_json::from_slice(&bytes).context(Failure::Corrupt)?;
+        if snapshot["session_id"] == info.id
+            && snapshot["run_id"].as_str() == info.run_id.as_deref()
+        {
+            // Both counters are monotonic. A model call can update the snapshot
+            // before metadata, while a tool start can update metadata first.
+            for key in ["turns", "tool_calls"] {
+                if snapshot[key].as_u64() > state[key].as_u64() {
+                    state[key] = snapshot[key].clone();
+                }
+            }
+            for key in [
+                "state",
+                "elapsed_ms",
+                "idle_ms",
+                "current_tool",
+                "request_id",
+                "pid",
+                "seq",
+                "updated_at",
+                "last_activity_at",
+                "queued",
+            ] {
+                state[key] = snapshot[key].clone();
+            }
+        }
+    }
+    Ok(state)
+}
+#[derive(Debug, Clone, Copy)]
+pub enum Failure {
+    Corrupt,
+    Recovery,
+    MissingLog,
+    CorruptLog,
+    Storage,
+}
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Corrupt => "invalid session data",
+            Self::Recovery => "session recovery failed",
+            Self::MissingLog => "event log not found",
+            Self::CorruptLog => "invalid event log",
+            Self::Storage => "session storage error",
+        })
+    }
+}
+impl std::error::Error for Failure {}
+fn session_failure(err: anyhow::Error) -> anyhow::Error {
+    if err.is::<Failure>() {
+        return err;
+    }
+    let kind = if err.downcast_ref::<std::io::Error>().is_some_and(|e| {
+        !matches!(
+            e.kind(),
+            ErrorKind::InvalidData | ErrorKind::UnexpectedEof | ErrorKind::NotFound
+        )
+    }) {
+        Failure::Storage
+    } else {
+        Failure::Corrupt
+    };
+    err.context(kind)
+}
+pub fn replay(id: &str, run: &str, after: u64) -> Result<()> {
+    ensure!(
+        run.len() == 32 && run.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid run id"
+    );
+    let dir = find(id, false)?;
+    let path = dir.join(format!("events-{run}.jsonl"));
+    let file = crate::platform::private_file()
+        .read(true)
+        .open(path)
+        .map_err(|e| {
+            let kind = if e.kind() == ErrorKind::NotFound {
+                Failure::MissingLog
+            } else {
+                Failure::Storage
+            };
+            anyhow::Error::new(e).context(kind)
+        })?;
+    ensure!(file.metadata()?.is_file(), Failure::CorruptLog);
+    let mut input = BufReader::new(file);
+    let mut previous = 0;
+    let mut truncated = false;
+    let mut finished = false;
+    let mut out = std::io::stdout().lock();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        input
+            .read_until(b'\n', &mut line)
+            .context(Failure::Storage)?;
+        if line.last() != Some(&b'\n') {
+            break;
+        }
+        let event: Value = serde_json::from_slice(&line).context(Failure::CorruptLog)?;
+        let seq = event["seq"].as_u64().context(Failure::CorruptLog)?;
+        ensure!(
+            event["schema"] == 2
+                && event["type"].is_string()
+                && !finished
+                && seq > previous
+                && if truncated {
+                    event["type"] == "result" && event["event_log_truncated"] == true
+                } else {
+                    seq == previous + 1 && event["event_log_truncated"] != true
+                }
+                && event["run_id"] == run
+                && event["session_id"].as_str() == dir.file_name().and_then(|n| n.to_str()),
+            Failure::CorruptLog
+        );
+        truncated = event["type"] == "event_log_truncated";
+        finished = event["type"] == "result";
+        previous = seq;
+        if seq > after {
+            out.write_all(&line)?;
+        }
+    }
+    Ok(())
+}
 fn lock(dir: &Path) -> Result<File> {
     try_lock(dir)?.with_context(|| format!(
         "session in use: {}. Wait for the other process to finish or type /exit in the original terminal, then retry.",
@@ -552,6 +712,12 @@ pub struct Session {
     start_notified: bool,
 }
 
+pub(crate) fn image_message((id, url): (String, String)) -> Value {
+    json!({"type":"message","role":"user","source":"view_image","content":[
+        {"type":"input_text","text":format!("[harness] view_image result for {id}")},
+        {"type":"input_image","image_url":url}
+    ]})
+}
 impl Session {
     // An idle prompt has an ID and a lock, but no saved files until it is used.
     pub fn reserve(interactive: bool) -> Result<Self> {
@@ -658,8 +824,8 @@ impl Session {
     }
 
     fn load_locked(dir: &Path, guard: File, start_notified: bool) -> Result<Self> {
-        let info = Info::load(dir)?;
-        let transcript = Transcript::open(dir)?;
+        let info = Info::load(dir).map_err(session_failure)?;
+        let transcript = Transcript::open(dir).map_err(session_failure)?;
         Ok(Self {
             info,
             transcript,
@@ -712,7 +878,9 @@ impl Session {
             created_at: branch.info.created_at,
             updated_at: branch.info.updated_at,
             parent: Some(self.info.id.clone()),
+            run_cost: Default::default(),
             status: None,
+            run_id: None,
             title: if self.info.title.is_empty() {
                 String::new()
             } else {
@@ -743,10 +911,16 @@ impl Session {
         Ok(branch)
     }
 
-    pub fn checkpoint(&self, items: &[Value], running: Option<&str>) -> Result<()> {
+    pub fn checkpoint(
+        &self,
+        items: &[Value],
+        images: &[(String, String)],
+        running: Option<&str>,
+    ) -> Result<()> {
         #[derive(Serialize)]
         struct Pending<'a> {
             items: &'a [Value],
+            images: &'a [(String, String)],
             running: Option<&'a str>,
             journal_start: u64,
         }
@@ -755,6 +929,7 @@ impl Session {
             &self.transcript.dir.join("pending.json"),
             &serde_json::to_vec(&Pending {
                 items,
+                images,
                 running,
                 journal_start,
             })?,
@@ -769,8 +944,36 @@ impl Session {
     // A process may have stopped before reporting the result of a side effect.
     // Never infer success or retry; close each outstanding call with a marker.
     pub fn recover(&mut self) -> Result<()> {
-        let Some(bytes) = read(&self.transcript.dir.join("pending.json"))? else {
+        let Some((items, logged)) = self.recovery_plan().map_err(session_failure)? else {
             return Ok(());
+        };
+        if !items.is_empty() {
+            self.append_record(items, None, logged)
+                .and_then(|()| self.save_info())
+                .context(Failure::Recovery)?;
+            crate::tui::line!("novi: recovered interrupted tools without running them again");
+        }
+        self.finish_tools().context(Failure::Recovery)
+    }
+    pub fn check_recovery(&self) -> Result<()> {
+        self.recovery_plan().map_err(session_failure)?;
+        self.visit_history(|_| {}).map_err(session_failure)?;
+        ensure!(
+            !self
+                .transcript
+                .items()
+                .iter()
+                .any(|item| item["content"].as_array().is_some_and(|parts| parts
+                    .iter()
+                    .any(|part| part["type"] == "input_image" && part.get("path").is_some()))),
+            "local image paths require terminal confirmation"
+        );
+        Ok(())
+    }
+    // Shared read-only validation. An empty plan means only the checkpoint needs removing.
+    fn recovery_plan(&self) -> Result<Option<(Vec<Value>, usize)>> {
+        let Some(bytes) = read(&self.transcript.dir.join("pending.json"))? else {
+            return Ok(None);
         };
         #[derive(Deserialize)]
         #[serde(untagged)]
@@ -779,14 +982,17 @@ impl Session {
             Legacy(Vec<Value>),
             Batch {
                 items: Vec<Value>,
+                #[serde(default)]
+                images: Vec<(String, String)>,
                 running: Value,
                 journal_start: Option<u64>,
             },
         }
-        let (mut items, running, journal_start) = match serde_json::from_slice(&bytes)? {
-            Pending::Legacy(items) => (items, None, None),
+        let (mut items, images, running, journal_start) = match serde_json::from_slice(&bytes)? {
+            Pending::Legacy(items) => (items, vec![], None, None),
             Pending::Batch {
                 items,
+                images,
                 running,
                 journal_start,
             } => {
@@ -794,37 +1000,93 @@ impl Session {
                     running.is_null() || running.is_string(),
                     "invalid pending call"
                 );
-                (items, Some(running), journal_start)
+                (items, images, Some(running), journal_start)
             }
         };
-        let calls: Vec<_> = items
-            .iter()
-            .filter(|item| item["type"] == "function_call")
-            .filter_map(|item| item["call_id"].as_str().map(str::to_owned))
-            .collect();
+        // The journal and both transcript copies must remain untouched on any
+        // malformed batch. Results form a prefix of calls, never an arbitrary set.
+        let mut calls = Vec::new();
+        let mut seen = HashSet::new();
+        let mut completed = 0;
+        for item in &items {
+            ensure!(item.get("source").is_none(), "unexpected checkpoint source");
+            match item["type"].as_str() {
+                Some("function_call") if completed == 0 => {
+                    let id = item["call_id"]
+                        .as_str()
+                        .context("missing pending call ID")?;
+                    ensure!(
+                        !id.is_empty()
+                            && seen.insert(id)
+                            && item["name"].is_string()
+                            && item["arguments"].is_string(),
+                        "invalid pending call"
+                    );
+                    calls.push(id.to_owned());
+                }
+                Some("function_call_output") => {
+                    ensure!(
+                        item["call_id"].is_string()
+                            && item["call_id"].as_str() == calls.get(completed).map(String::as_str)
+                            && item["output"].is_string(),
+                        "invalid pending output"
+                    );
+                    completed += 1;
+                }
+                Some("message") if completed == 0 => {
+                    ensure!(
+                        matches!(item["role"].as_str(), Some("assistant" | "user"))
+                            && item["content"].as_array().is_some_and(|parts| {
+                                parts
+                                    .iter()
+                                    .all(|p| p["type"].is_string() && p.get("path").is_none())
+                            }),
+                        "invalid pending message"
+                    );
+                }
+                Some("reasoning") if completed == 0 && item["encrypted_content"].is_string() => {}
+                _ => anyhow::bail!("invalid pending item"),
+            }
+        }
+        ensure!(
+            !calls.is_empty()
+                && running
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .is_none_or(|id| calls.get(completed).is_some_and(|next| next == id)),
+            "invalid pending batch"
+        );
+        let mut image_ids = HashSet::new();
+        ensure!(images.len() <= 8, "too many pending images");
+        for (id, url) in &images {
+            ensure!(
+                image_ids.insert(id)
+                    && calls[..completed].contains(id)
+                    && items
+                        .iter()
+                        .any(|i| i["name"] == "view_image" && i["call_id"] == *id)
+                    && crate::attachments::image_info(url).is_some_and(|(_, size)| size.is_some()),
+                "invalid pending image"
+            );
+        }
         if !calls.iter().all(|id| {
             self.transcript
                 .items()
                 .iter()
                 .any(|it| it["type"] == "function_call_output" && it["call_id"] == *id)
         }) {
-            for id in calls {
-                if !items
-                    .iter()
-                    .any(|item| item["type"] == "function_call_output" && item["call_id"] == id)
-                {
-                    items.push(if running.as_ref().is_some_and(|active| active != &id) {
-                        json!({"type":"function_call_output","call_id":id,"output":"[not run; stopped before execution.]"})
-                    } else {
-                        crate::transcript::unknown_result(&id)
-                    });
-                }
+            for id in &calls[completed..] {
+                items.push(if running.as_ref().is_some_and(|active| active != id) {
+                    json!({"type":"function_call_output","call_id":id,"output":"[not run; stopped before execution.]"})
+                } else {
+                    crate::transcript::unknown_result(id)
+                });
             }
             let logged = self.logged_prefix(&items, journal_start)?;
-            self.append_record(items, None, logged)?;
-            crate::tui::line!("novi: recovered interrupted tools without running them again");
+            items.extend(images.into_iter().map(image_message));
+            return Ok(Some((items, logged)));
         }
-        self.finish_tools()
+        Ok(Some((Vec::new(), 0)))
     }
 
     // The journal is written before the transcript. Only skip a matching prefix
@@ -872,6 +1134,7 @@ impl Session {
         service: &crate::model::Model,
         draft: &crate::tui::Draft,
         context: Option<&str>,
+        on_saved: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<()> {
         let model = &service.config.model;
         self.check_cwd()?;
@@ -923,11 +1186,17 @@ impl Session {
         if let Some(context) = context {
             item["content"][0]["text"] = service.redact(format!("{context}{task}")).into();
         }
-        self.append_record(vec![item], entry, 0)
+        self.append_record(vec![item], entry, 0)?;
+        // Once the transcript is committed, a later metadata error must not
+        // cause the controller to retry the same message on resume.
+        let delivery = on_saved();
+        self.save_info()?;
+        Ok(delivery?)
     }
 
     pub fn append(&mut self, items: Vec<Value>) -> Result<()> {
-        self.append_record(items, None, 0)
+        self.append_record(items, None, 0)?;
+        self.save_info()
     }
     fn append_record(
         &mut self,
@@ -969,7 +1238,7 @@ impl Session {
         }
         self.transcript.append(items)?;
         self.info.updated_at = Utc::now();
-        self.save_info()
+        Ok(())
     }
 
     fn journal(&self) -> Result<File> {
@@ -1010,7 +1279,7 @@ impl Session {
                 seen.insert(id.to_owned());
             }
         };
-        self.visit_history(&mut collect)?;
+        self.visit_history(&mut collect).map_err(session_failure)?;
         self.transcript.items().iter().for_each(collect);
         Ok(seen)
     }

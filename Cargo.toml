@@ -24,6 +24,7 @@ grep-regex = "0.1"
 grep-searcher = "0.1"
 ignore = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+mermaid-text = "0.58"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
 serde = { version = "1", features = ["derive"] }
@@ -48,7 +49,7 @@ keyring = { version = "3.6", default-features = false, features = ["sync-secret-
 terminput = "0.5.16"
 terminput-crossterm = "0.4.12"
 nix = { version = "0.31", features = ["signal", "term", "user"] }
-rustix = { version = "1", features = ["stdio", "termios"] }
+rustix = { version = "1", features = ["stdio", "termios", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
 tokio = { version = "1", features = ["fs"] }

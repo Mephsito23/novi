@@ -22,6 +22,24 @@ use std::{
 
 pub type Versions = std::collections::HashMap<PathBuf, [u8; 32]>;
 
+#[derive(Debug)]
+pub(crate) enum Denied {
+    Policy,
+    Disabled(String),
+}
+impl std::fmt::Display for Denied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Policy => f.write_str("tool denied by policy; nothing was run"),
+            Self::Disabled(label) => write!(
+                f,
+                "{label} requires terminal confirmation or --yes; nothing was run"
+            ),
+        }
+    }
+}
+impl std::error::Error for Denied {}
+
 pub fn specs() -> &'static Value {
     static TOOLS: LazyLock<Value> = LazyLock::new(|| {
         let spec = |name: &str, description: &str, properties: Value, required: &[&str]| {
@@ -90,6 +108,24 @@ pub fn specs() -> &'static Value {
                 &["path", "content"]
             ),
             spec(
+                "mkdir",
+                "Create one project directory in an existing parent.",
+                json!({"path":string}),
+                &["path"]
+            ),
+            spec(
+                "move",
+                "Move a file or small directory without replacing a destination. Read every file first. Re-read moved directory contents before editing.",
+                json!({"path":string,"to":string}),
+                &["path", "to"]
+            ),
+            spec(
+                "delete",
+                "Delete a previously read file or an empty directory. Never recursive.",
+                json!({"path":string}),
+                &["path"]
+            ),
+            spec(
                 "view_image",
                 "Inspect a project image or screenshot by attaching a PNG, JPEG, GIF or WebP to the next model request.",
                 json!({"path":string}),
@@ -133,7 +169,7 @@ impl ToolDisplay {
         } else {
             // Never copy edit bodies or file contents into the preview.
             command.push_str(name);
-            for field in ["language", "pattern", "path", "glob"] {
+            for field in ["language", "pattern", "path", "to", "glob"] {
                 if let Some(value) = args[field].as_str() {
                     command.push_str(&format!(" {value:?}"));
                 }
@@ -173,6 +209,9 @@ impl ToolDisplay {
             "symbols" => "Outlining code",
             "edit" => "Editing file",
             "write" => "Writing file",
+            "mkdir" => "Creating directory",
+            "move" => "Moving path",
+            "delete" => "Deleting path",
             "view_image" => "Viewing image",
             _ => "Unknown tool",
         }
@@ -289,6 +328,12 @@ enum Request {
     },
     #[command(skip)]
     ViewImage { path: String },
+    #[command(skip)]
+    Mkdir { path: String },
+    #[command(skip)]
+    Move { path: String, to: String },
+    #[command(skip)]
+    Delete { path: String },
 }
 
 #[derive(Default, serde::Serialize, Deserialize)]
@@ -305,11 +350,33 @@ pub(crate) struct Output {
 impl Request {
     fn write_path(&self) -> Option<&str> {
         match self {
-            Self::Edit { path, .. } | Self::Write { path, .. } => Some(path),
+            Self::Edit { path, .. }
+            | Self::Write { path, .. }
+            | Self::Mkdir { path }
+            | Self::Move { path, .. }
+            | Self::Delete { path } => Some(path),
             _ => None,
         }
     }
 
+    fn versions_for(&self, root: &std::path::Path, known: &Versions) -> Versions {
+        let Some(path) = self.write_path() else {
+            return Versions::new();
+        };
+        let source = root.join(path);
+        if matches!(self, Self::Move { .. }) {
+            known
+                .iter()
+                .filter(|(p, _)| p.starts_with(&source))
+                .map(|(p, h)| (p.clone(), *h))
+                .collect()
+        } else {
+            known
+                .get(&source)
+                .map(|hash| Versions::from([(source, *hash)]))
+                .unwrap_or_default()
+        }
+    }
     fn prepare(
         self,
         image_limit: usize,
@@ -347,6 +414,9 @@ impl Request {
                 offset.unwrap_or(1),
                 limit.unwrap_or(200),
             ),
+            Self::Mkdir { path } => files::manage(&root, &path, None, true),
+            Self::Move { path, to } => files::manage(&root, &path, Some(&to), false),
+            Self::Delete { path } => files::manage(&root, &path, None, false),
             Self::ViewImage { path } => {
                 let target = files::target(&root, &path)?;
                 let url = crate::tui::project_image(&target, image_limit)?;
@@ -451,31 +521,42 @@ async fn native(
 ) -> Result<Output> {
     // Dropping the receiver stops long walks. Only this task can commit a staged change.
     let (send, recv) = tokio::sync::oneshot::channel();
-    tokio::task::spawn_blocking(move || {
-        let result = request.prepare(image_limit, &skills, || send.is_closed());
-        let _ = send.send(result);
-    });
+    let versions = request.versions_for(&env::current_dir()?, versions);
+    std::thread::Builder::new()
+        .name("novi-native".into())
+        .spawn(move || {
+            let stopped = || send.is_closed();
+            let result = request
+                .prepare(image_limit, &skills, stopped)
+                .and_then(|mut output| {
+                    let change = output.change.take();
+                    if let Some(files::Change::Manage {
+                        path, to: Some(to), ..
+                    }) = &change
+                        && let Some(hash) = versions.get(path)
+                    {
+                        output.versions.insert(to.clone(), *hash);
+                    }
+                    let plan = change.map(|c| c.verify(&versions, stopped)).transpose()?;
+                    Ok((output, plan))
+                });
+            let _ = send.send(result);
+        })?;
     let result = tokio::time::timeout(Duration::from_secs(120), recv)
         .await
+        .inspect_err(|_| events::tool_timeout())
         .context("native tool timed out")?;
-    let mut output = result.context("native worker stopped")??;
-    if let Some(change) = output.change.take() {
-        change.commit(versions)?;
+    let (mut output, plan) = result.context("native worker stopped")??;
+    if let Some(plan) = plan {
+        tokio::task::yield_now().await;
+        plan.commit()?;
     }
     output.text.push_str(&output.notes);
     Ok(output)
 }
 
-pub(crate) async fn worker(
-    raw: &str,
-    image_limit: usize,
-    version: Option<[u8; 32]>,
-) -> Result<Output> {
+pub(crate) async fn worker(raw: &str, image_limit: usize, versions: Versions) -> Result<Output> {
     let request: Request = serde_json::from_str(raw)?;
-    let mut versions = Versions::new();
-    if let (Some(path), Some(hash)) = (request.write_path(), version) {
-        versions.insert(env::current_dir()?.canonicalize()?.join(path), hash);
-    }
     native(request, image_limit, Default::default(), &versions).await
 }
 
@@ -485,16 +566,27 @@ impl Agent {
         turn: &mut Turn,
         mut cache: Option<Cache>,
         steered: &[usize],
+        remaining: &mut usize,
     ) -> Result<()> {
-        self.session.checkpoint(&turn.items, None)?;
+        self.session.checkpoint(&turn.items, &[], None)?;
         crate::tui::consume_steered(steered, &mut self.turn_skills);
         let mut images = Vec::new();
         for &index in &turn.calls {
             let call = &turn.items[index];
+            events::boundary().await?;
             events::tool_start(call, &self.model)?;
+            events::boundary().await?;
             let display = ToolDisplay::new(call, self.model.config.key.as_deref());
+            let mut post_hook = None;
             let output = self
-                .invoke(call, &display, &mut cache, &mut images, &turn.items)
+                .invoke(
+                    call,
+                    &display,
+                    (&mut cache, remaining),
+                    &mut images,
+                    &turn.items,
+                    &mut post_hook,
+                )
                 .await?;
             let output = self.model.redact(output);
             if crate::tui::active() {
@@ -508,7 +600,6 @@ impl Agent {
                 self.model.config.tool_output_max_chars,
                 file.as_deref(),
             );
-            events::tool_end(&output)?;
             let mut result = json!({
                 "type": "function_call_output",
                 "call_id": call["call_id"],
@@ -518,10 +609,18 @@ impl Agent {
                 result["output_file"] = name.into();
             }
             turn.items.push(result);
-            self.session.checkpoint(&turn.items, None)?;
+            // Commit the result before publishing it. A lost reader must not turn
+            // a completed side effect into an unknown one on resume.
+            self.session.checkpoint(&turn.items, &images, None)?;
+            let delivery = events::tool_end(&output);
+            if let Some(payload) = post_hook {
+                crate::extensions::notify(&self.model.config.hooks.post_bash, payload).await;
+            }
+            delivery?;
         }
         // Keep all tool results adjacent, including for Chat and Anthropic.
-        turn.items.extend(images);
+        turn.items
+            .extend(images.into_iter().map(crate::session::image_message));
         Ok(())
     }
 
@@ -529,9 +628,10 @@ impl Agent {
         &mut self,
         call: &Value,
         display: &ToolDisplay,
-        cache: &mut Option<Cache>,
-        images: &mut Vec<Value>,
+        cache: (&mut Option<Cache>, &mut usize),
+        images: &mut Vec<(String, String)>,
         batch: &[Value],
+        post_hook: &mut Option<Value>,
     ) -> Result<String> {
         let name = call["name"].as_str().unwrap_or_default();
         if definition(name).is_none() {
@@ -545,6 +645,13 @@ impl Agent {
             Ok(request) if raw.trim_start().starts_with('{') => request,
             _ => return Ok(format!("{name}: invalid arguments; nothing was run")),
         };
+        ensure!(
+            crate::policy::allows(name)
+                && request.write_path().is_none_or(crate::policy::writable)
+                && !matches!(&request,Request::Move{to,..} if !crate::policy::writable(to))
+                && !matches!(&request,Request::Bash{command,..} if !crate::policy::command_allowed(command)),
+            Denied::Policy
+        );
         let (command, timeout) = match &request {
             Request::Bash {
                 command, timeout_s, ..
@@ -600,10 +707,7 @@ impl Agent {
             }
         }
         if !self.yes {
-            ensure!(
-                self.terminal,
-                "{label} requires terminal confirmation or --yes; nothing was run"
-            );
+            ensure!(self.terminal, Denied::Disabled(label.to_owned()));
             let allowed = if name == "bash" {
                 bash::confirm(&command, timeout, true, remote.as_ref()).await?
             } else {
@@ -620,19 +724,35 @@ impl Agent {
         for hook in &cfg.hooks.pre_bash {
             if let Err(err) = hook.run(&payload).await {
                 let why = model.redact(crate::style::single(&err.to_string()));
+                events::tool_denied();
                 return Ok(format!(
                     "pre_bash rejected or failed; command not run · {why}"
                 ));
             }
         }
         // Only this call can have side effects if the batch is interrupted.
-        self.session.checkpoint(batch, call["call_id"].as_str())?;
+        self.session
+            .checkpoint(batch, images, call["call_id"].as_str())?;
+        events::tool_executing();
+        let mut change = match &request {
+            Request::Mkdir { .. } => Some("directories_created"),
+            Request::Move { .. } => Some("moved"),
+            Request::Delete { .. } => Some("deleted"),
+            Request::Write {
+                overwrite: false, ..
+            } => Some("created"),
+            Request::Write { .. } | Request::Edit { .. } => Some("modified"),
+            _ => None,
+        };
         let commands = if name == "bash" {
             bash::command_names(&command, cfg.key.as_deref())
         } else {
             Vec::new()
         };
         self.session.info.tool_calls = self.session.info.tool_calls.saturating_add(1);
+        if events::run_id().is_some() {
+            self.session.save_info()?;
+        }
         crate::tui::session_status(&self.session.info, cfg);
         crate::cli::events::usage(&self.session.info);
         if let Err(e) = self.session.info.record_tool(&cfg.model, name, commands) {
@@ -649,28 +769,32 @@ impl Agent {
                 cfg.key.as_deref(),
                 remote.as_ref(),
             );
-            self.ui
+            match self
+                .ui
                 .activity(display.activity())
                 .wait(Cache::during(cache, model, &mut self.session, run))
                 .await
-                .unwrap_or_else(|e| {
-                    (
-                        format!("bash: {e}; check for partial effects before retrying"),
-                        None,
-                    )
-                })
+            {
+                Ok((text, code, timed_out)) => {
+                    if timed_out {
+                        events::tool_timeout();
+                    }
+                    (text, code)
+                }
+                Err(e) => (
+                    format!("bash: {e}; check for partial effects before retrying"),
+                    None,
+                ),
+            }
         } else {
             let run = async {
                 if let Some(workspace) = remote {
-                    let version = request.write_path().and_then(|path| {
-                        self.versions
-                            .get(&PathBuf::from(&workspace.cwd).join(path))
-                            .copied()
-                    });
+                    let versions =
+                        request.versions_for(std::path::Path::new(&workspace.cwd), &self.versions);
                     let job = crate::remote::Job::Native {
                         request: encoded,
                         image_limit: cfg.image_limit,
-                        version,
+                        versions,
                     };
                     let output: Output = workspace.run(job, timeout).await?;
                     if let Some(url) = &output.image {
@@ -707,12 +831,24 @@ impl Agent {
                 .await;
             let (text, code) = match result {
                 Ok(result) => {
+                    if change == Some("modified")
+                        && !result.versions.is_empty()
+                        && result
+                            .versions
+                            .iter()
+                            .all(|(path, version)| self.versions.get(path) == Some(version))
+                    {
+                        change = None;
+                    }
                     self.versions.extend(result.versions);
                     if let Some(url) = result.image {
-                        images.push(json!({"type":"message","role":"user","source":"view_image","content":[
-                            {"type":"input_text","text":format!("[harness] view_image result for {}",call["call_id"])},
-                            {"type":"input_image","image_url":url}
-                        ]}));
+                        images.push((
+                            call["call_id"]
+                                .as_str()
+                                .context("missing image call ID")?
+                                .to_owned(),
+                            url,
+                        ));
                     }
                     (result.text, 0)
                 }
@@ -728,12 +864,13 @@ impl Agent {
                 Some(code),
             )
         };
+        events::tool_completed(exit_code, change);
         if !cfg.hooks.post_bash.is_empty() {
             payload["event"] = json!("post_bash");
             payload["status"] = json!(output.lines().last());
             payload["exit_code"] = json!(exit_code);
             payload["duration_s"] = json!(started.elapsed().as_secs_f64());
-            crate::extensions::notify(&cfg.hooks.post_bash, payload).await;
+            *post_hook = Some(payload);
         }
         Ok(output)
     }

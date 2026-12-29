@@ -379,11 +379,20 @@ pub fn catalog_url() -> Result<Option<String>> {
 }
 fn raw_settings() -> Result<(PathBuf, Settings)> {
     let path = crate::session::home()?.join("config.json");
-    let settings = match crate::session::read(&path)? {
+    let mut settings = match crate::session::read(&path)? {
         Some(bytes) => serde_json::from_slice::<Settings>(&bytes)
             .with_context(|| format!("invalid {}", path.display()))?,
         None => Settings::default(),
     };
+    if let Some(extensions) = crate::policy::extensions() {
+        if !extensions.mcp {
+            settings.mcp_servers.clear();
+            settings.magpie_servers.clear();
+        }
+        if !extensions.hooks {
+            settings.hooks = Default::default();
+        }
+    }
     Ok((path, settings))
 }
 fn settings() -> Result<(PathBuf, Settings)> {

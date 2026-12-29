@@ -164,6 +164,8 @@ novi -p --yes --remote 'user@host -p 2202' --remote-dir /srv/app '检查测试�
 
 交互界面会在回复生成时排版标题、强调、链接、引用、任务列表、表格和代码块。`-p` 直接输出到彩色终端时也会排版，表格在列宽确定后对齐。重定向到文件、管道或使用 `--json` 时，回复保留 Markdown 原文。
 
+终端支持 `mermaid` 代码块中的流程图、类图、时序图、状态图、实体关系图、思维导图和饼图。状态图按行列出转换和条件，饼图用横向百分比条显示。简单的流程图和类图也可以直接以 `flowchart TD` 或 `classDiagram` 等独立一行的声明开头。图太大、超出终端宽度或无法可靠排版时（如带环的类图），会保留源码。用 `/copy code` 可复制代码块原文。
+
 ### 项目指令与命令模板
 
 在受信任的项目中，novi 从 Git 仓库根目录逐层查到启动目录，每层优先读取 `AGENTS.md`，没有时再读取 `CLAUDE.md`。首条消息会保存这些指令。修改后用 `/new` 开始新对话即可加载新内容。
@@ -240,7 +242,7 @@ novi sessions restore ID                 # 从回收站恢复会话
 
 ## 原生工具
 
-novi 内置 8 个在进程内运行的工具，无需另装 `rg`、`fd` 或 `ast-grep`。模型可以在一次响应中请求多个操作，novi 按顺序执行后一起回传结果。构建、测试、Git 等任务仍通过 Bash 执行。
+novi 内置 11 个在进程内运行的工具，无需另装 `rg`、`fd` 或 `ast-grep`。模型可以在一次响应中请求多个操作，novi 按顺序执行后一起回传结果。构建、测试、Git 等任务仍通过 Bash 执行。
 
 例如，在 novi 仓库里，你可以这样问：
 
@@ -257,6 +259,9 @@ novi 内置 8 个在进程内运行的工具，无需另装 `rg`、`fd` 或 `ast
 | `read` | 带行号读取 UTF-8 文本，可指定起始行及行数，一次最多读 16 个文件 |
 | `edit` | 依次精确替换一或多处文本。每处必须唯一匹配，全部通过后才保存。用 `similar` 返回差异 |
 | `write` | 在已有目录中新建文件。覆盖已有文件需要先读取并显式指定 `overwrite=true` |
+| `mkdir` | 在已有父目录下创建一级目录 |
+| `move` | 移动文件或小目录，不覆盖目标。先读取所有文件。本地目录移动支持 macOS 和 Linux |
+| `delete` | 永久删除已读取的文件或空目录 |
 | `view_image` | 把项目内的 PNG、JPEG、GIF 或 WebP 快照附到下一次模型请求，每轮最多 8 张 |
 
 ### 在终端直接使用只读工具
@@ -284,7 +289,7 @@ nread src/main.rs --offset 10 --limit 8
 
 这些函数使用当前 novi 可执行文件启动只读子进程，即使脚本中执行了 `cd`，路径仍相对启动目录。搜索结果写入标准输出，未匹配、截断等提示写入标准错误。模型的整条脚本统一确认、触发 Bash 钩子并计作一次 `bash`；函数名计入 `Bash commands`，不重复计作直接调用。
 
-`nread` 和 `novi tool read` 都不登记会话文件版本。修改已有文件前仍需直接调用 `read`。`edit`、`write`、`view_image` 仅作为会话工具提供。
+`nread` 和 `novi tool read` 都不登记会话文件版本。修改已有文件前仍需直接调用 `read`。`edit`、`write`、`mkdir`、`move`、`delete`、`view_image` 仅作为会话工具提供。
 
 ### 代码结构与语言支持
 
@@ -319,6 +324,7 @@ novi mcp tools demo  # 查看工具列表，将 demo 换成已配置的服务名
 
 在支持 Agent Client Protocol v1 的客户端中，将启动命令设为 `novi`，参数设为 `["acp"]`，工作目录设为项目根目录。先在终端配置好模型和凭据。客户端通过标准输入输出收发逐行 JSON-RPC 2.0 消息，每条输入最多 16 MiB。
 
+- 对空闲会话，可通过 `session/set_model` 传入 `sessionId` 和 `modelId`，或用 `session/close` 传入 `sessionId` 释放会话锁，保留本地历史。
 - `initialize` 后使用 `session/new` 创建会话，或使用完整的 `sessionId` 和 `session/load` 恢复历史。`cwd` 必须是启动目录的绝对路径。每条连接最多打开 64 个会话，多个会话可并发运行。不同项目请分别启动进程。
 - `session/prompt` 支持文本、图片、内嵌资源和资源链接。每次最多 8 张 PNG、JPEG、GIF 或 WebP 图片。链接只作为文本传入。客户端通过 `session/update` 接收回复、可见的推理摘要和工具状态。`session/cancel` 只取消指定会话的当前请求。如果取消时模型请求尚未结束，费用可能无法确定。此时若设置了 `max_cost_usd`，Novi 会阻止该会话继续请求模型。
 - 默认禁止执行工具。仅对信任的客户端和项目使用 `novi acp --yes`，这会授权文件写入、无沙箱 Bash 和客户端提供的 MCP 服务。macOS 和 Linux 支持在创建或加载会话时传入 `mcpServers`，支持 stdio 和 Streamable HTTP，地址限制同上。环境变量值和请求头按原文传递。Novi 会对返回结果中的请求头值和凭据脱敏。普通环境设置（如 `LOG_LEVEL=info`）不会改写工具名和参数结构中的标识符。会话仅记录服务名，恢复时需重新提供连接配置。省略列表或传入 `[]` 会在加载成功后移除之前的客户端服务。加载失败时，已打开的会话和原有连接仍然保留。
@@ -334,11 +340,15 @@ printf '解释 Rust 的 Result 类型\n' | novi -p - --json
 
 自动标题请求即使返回了无效标题，也会按返回的用量计费。在模型生成、上下文压缩、自动标题或缓存续期请求发出前，Novi 会先在磁盘上将费用标为未知。请求期间进程被强制终止、响应被截断或格式无效、开始生成后流式请求失败时，恢复会话后费用仍为未知。设置了 `max_cost_usd` 时，若费用未知或预算已用尽，Novi 会阻止后续模型请求。被预算检查拒绝的消息不会进入历史，首条消息被拒绝后仍可恢复空会话。
 
-`usage.tool_calls` 和 `novi stats --tools` 只统计通过授权和前置钩子后进入执行阶段的工具调用。被拒绝或拦截的调用不计入。
+`result.run_usage.tool_calls` 和 `novi stats --tools` 只统计通过授权和前置钩子后进入执行阶段的工具调用。被拒绝或拦截的调用不计入。
 
-使用 `-p --json` 时，stdout 每行输出一个 JSON 事件。`session` 事件包含 `schema: 1` 和会话 `id`。脚本应读取最后的 `result` 事件并检查进程退出码。成功时，`summary` 是最终答案，`status` 在新会话中为 `done`，恢复会话后为 `replied`。需要兼容旧版事件格式时，用 `--json-legacy` 替代 `--json`。
+`-p --json` 在 stdout 输出 Schema 2 JSONL。保存 `session_id` 用于 `--resume`，按 `run_id` 和 `seq` 关联事件。脚本应检查最终 `result` 和退出码。`done` 或 `replied` 表示新会话或续跑正常结束。用 `tool_summary`、`native_file_changes` 和独立验收判断实际交付。用 `run_usage` 统计本次用量，`session_usage` 是会话累计值。
 
-`-p` 或管道输入默认禁止执行工具，包括只读工具。需要访问项目时可显式传入 `--yes`，但这也会允许写文件和执行无沙箱的 Bash 命令。
+持续读取 stdout。使用 `--control` 时按 `command_id` 关联 `control_ack`，等待 `applied`、`rejected` 或 `expired`。`--max-cost-usd` 限制本次运行的费用。启用 `--record-events` 时，每次运行默认最多记录 100 MiB，回放时检查 `result.event_log_truncated`。恢复前可用 `novi sessions check ID --json` 校验会话。
+
+工作台可用 `novi capabilities --json` 预检，设置独立的 `NOVI_HOME`，再用 `--policy` 按工具授权。CLI 和 `novi acp --policy FILE` 都支持此策略。原生 `mkdir`、`move`、`delete` 支持在禁用 Bash 时管理项目文件。参见[自动化调用指南](docs/automation.md)，包含双向控制、超时、停止、恢复和事件补取示例。
+
+`-p` 或管道输入默认禁止执行工具，包括只读工具。本地任务可用 `-p --policy FILE` 按需授权。传入 `--yes` 会开放全部工具，包含写文件和执行无沙箱的 Bash 命令。
 
 更多选项见 `novi --help`。开发与测试见 [AGENTS.md](AGENTS.md)。使用本地模拟服务对比 novi 与 FreeHand 的方法见[离线基准测试](benchmarks/README.md)。
 

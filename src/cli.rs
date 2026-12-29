@@ -1,4 +1,8 @@
+mod automation;
+mod event_log;
 pub(crate) mod events;
+mod pipe;
+use serde_json::json;
 pub(crate) mod interactive;
 use crate::{
     agent::Agent,
@@ -22,7 +26,7 @@ use std::{
 #[command(
     version,
     about = "Start a conversation with an optional first message, or use -p for one task.",
-    after_help = "Config: ~/.novi/config.json\nEnvironment: OPENAI_API_KEY, OPENAI_BASE_URL, NOVI_MODEL, NOVI_MAX_TURNS\nType /help in a conversation for local commands."
+    after_help = "Config: ~/.novi/config.json\nEnvironment: OPENAI_API_KEY, OPENAI_BASE_URL, NOVI_HOME, NOVI_MODEL, NOVI_MAX_TURNS\nType /help in a conversation for local commands."
 )]
 struct Cli {
     /// Allow native tools and unsandboxed Bash even without a terminal (automatic in a terminal)
@@ -34,12 +38,20 @@ struct Cli {
     /// Run one non-interactive task (use -p - to read stdin)
     #[arg(short = 'p', long)]
     print: bool,
-    /// Emit schema 1 newline-delimited JSON events instead of plain answers
+    /// Emit schema 2 newline-delimited JSON events instead of plain answers
     #[arg(long = "json", requires = "print")]
     task_json: bool,
-    /// Use the original novi JSON event names and success status
-    #[arg(long, requires = "print", conflicts_with = "task_json")]
-    json_legacy: bool,
+    #[command(flatten)]
+    automation: automation::Options,
+    /// Local tool allowlist and native write rules (JSON)
+    #[arg(long,requires="print",conflicts_with_all=["yes","ask","remote"])]
+    policy: Option<PathBuf>,
+    /// Limit model steps for this invocation
+    #[arg(long, requires = "print")]
+    max_turns: Option<std::num::NonZeroUsize>,
+    /// Additional cost ceiling for this invocation, in USD
+    #[arg(long, requires = "print")]
+    max_cost_usd: Option<f64>,
     /// Load this repository's instructions and command templates
     #[arg(long)]
     trust_project: bool,
@@ -87,7 +99,15 @@ enum Command {
         profile: Option<String>,
     },
     /// Show local connection and credential sources without making a request
-    Status,
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Describe CLI automation and tools without calling a model
+    Capabilities {
+        #[arg(long)]
+        json: bool,
+    },
     /// List or manage saved sessions locally, without calling a model
     Sessions(Sessions),
     /// Serve ACP v1 sessions over stdio in this directory
@@ -95,15 +115,23 @@ enum Command {
         /// Allow native tools, unsandboxed Bash and client-supplied MCP servers
         #[arg(long)]
         yes: bool,
+        /// Local allowlist, excluding client-supplied MCP servers
+        #[arg(long, conflicts_with = "yes")]
+        policy: Option<PathBuf>,
     },
     /// Run a read-only native tool locally without starting a session
     Tool(crate::agent::tools::Tool),
     /// Manage MCP servers, inspect tools or make one call
     Mcp(crate::extensions::Mcp),
     /// List available skills locally, without contacting a model
-    Skills,
+    Skills {
+        #[arg(long)]
+        json: bool,
+    },
     /// List models from the configured service
     Models {
+        #[arg(long, conflicts_with = "sync")]
+        json: bool,
         /// Refresh public capabilities and prices, without sending credentials
         #[arg(long,conflicts_with_all=["provider","api_base","api_key_env","effort"])]
         sync: bool,
@@ -152,7 +180,10 @@ enum Command {
         rev: Option<String>,
     },
     /// Validate local configuration without contacting the service
-    Doctor,
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
     /// Sum usage for this folder, or all sessions
     Stats {
         #[arg(long)]
@@ -178,7 +209,7 @@ struct Sessions {
     /// List sessions in trash instead
     #[arg(long, global = true)]
     trash: bool,
-    /// Print the list as JSON
+    /// Use JSON for session queries and errors
     #[arg(long, global = true)]
     json: bool,
     #[arg(long, global = true, default_value_t = 30)]
@@ -191,6 +222,22 @@ enum Action {
     List,
     /// Print session metadata
     Show { id: String },
+    /// Read current state without opening the conversation
+    Status { id: String },
+    /// Check whether a local session can be resumed without interaction
+    Check {
+        id: String,
+        #[arg(long)]
+        max_cost_usd: Option<f64>,
+    },
+    /// Replay a recorded run's JSON lines after a sequence number
+    Events {
+        id: String,
+        #[arg(long)]
+        run_id: String,
+        #[arg(long, default_value_t = 0)]
+        after: u64,
+    },
     /// Export Markdown or self-contained HTML; never overwrite a file
     Export {
         id: String,
@@ -282,7 +329,11 @@ impl Sessions {
                 let mut rows = session::list(self.all || self.trash, self.trash)?;
                 rows.truncate(self.limit);
                 if self.json {
-                    println!("{}", serde_json::to_string(&rows)?);
+                    let entries = rows
+                        .iter()
+                        .map(|info| session::metadata(info, self.trash))
+                        .collect::<Result<Vec<_>>>()?;
+                    println!("{}", serde_json::to_string(&entries)?);
                 } else if rows.is_empty() {
                     println!("No sessions. Try novi sessions --all.");
                 } else {
@@ -300,9 +351,34 @@ impl Sessions {
                     }
                 }
             }
+            Action::Status { id } => println!("{}", session::status(&id)?),
+            Action::Events { id, run_id, after } => session::replay(&id, &run_id, after)?,
+            Action::Check { id, max_cost_usd } => {
+                let check = async {
+                    let mut s = Session::open(&id)?;
+                    ensure!(
+                        s.info.ssh().is_none(),
+                        "resuming an SSH workspace requires --remote"
+                    );
+                    let cfg = Config::for_session(&s, None).await?;
+                    s.check_recovery()?;
+                    s.info.run_cost = crate::agent::RunCost::new(max_cost_usd)?;
+                    s.info.check_cost(cfg.max_cost_usd)
+                }
+                .await;
+                let reason = check.as_ref().err().map(automation::error_code);
+                println!(
+                    "{}",
+                    json!({"resumable":check.is_ok(),"reason":reason,"requires_interaction":matches!(reason,Some("AUTH_REQUIRED"|"CONNECTION_CONFIRMATION"|"INTERACTION_REQUIRED"))})
+                );
+                check?;
+            }
             Action::Show { id } => println!(
                 "{}",
-                serde_json::to_string_pretty(&Session::open(&id)?.info)?
+                serde_json::to_string_pretty(&session::metadata(
+                    &Session::open(&id)?.info,
+                    false
+                )?)?
             ),
             Action::Export { id, output, html } => export(&Session::open(&id)?, output, html)?,
             Action::Rename { id, title } => Session::open(&id)?.rename(&title.join(" "))?,
@@ -390,6 +466,7 @@ struct Console {
     yes: bool,
     terminal: bool,
     max_turns: usize,
+    max_cost_usd: Option<f64>,
     active: Option<Agent>,
     #[cfg(unix)]
     broker: crate::extensions::mcp::acp::Broker,
@@ -473,7 +550,8 @@ impl Console {
         tui::failed(self.ui, err);
         Ok(())
     }
-    fn switch(&mut self, session: Session, mut config: Config) -> Result<()> {
+    fn switch(&mut self, mut session: Session, mut config: Config) -> Result<()> {
+        session.info.run_cost = crate::agent::RunCost::new(self.max_cost_usd)?;
         config.progress_updates.get_or_insert(self.interactive);
         #[cfg(unix)]
         let broker = crate::extensions::mcp::acp::Broker::default().with_globals(&session.info)?;
@@ -1000,6 +1078,28 @@ pub fn literal_task(text: &str) -> &str {
     }
 }
 
+async fn interruptible(handle_term: bool, task: impl Future<Output = Result<()>>) -> Result<()> {
+    let term = async {
+        #[cfg(unix)]
+        if handle_term {
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?
+                .recv()
+                .await;
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "terminated").into());
+        }
+        #[cfg(windows)]
+        let _ = handle_term;
+        std::future::pending::<Result<()>>().await
+    };
+    // Drop the active task before reporting cancellation or emitting the final result.
+    tokio::select! {
+        biased;
+        stopped = term => stopped,
+        _ = tokio::signal::ctrl_c() => Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted").into()),
+        result = task => result,
+    }
+}
+
 pub async fn run() -> Result<()> {
     // In print mode every positional word belongs to the task, even if it
     // is also a subcommand. Let clap parse the flags on either side of it.
@@ -1010,22 +1110,58 @@ pub async fn run() -> Result<()> {
     let matches = Cli::command()
         .args_conflicts_with_subcommands(print)
         .get_matches();
-    let args = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
-    let legacy = args.json_legacy;
-    let json = args.command.is_none() && args.print && (args.task_json || legacy);
-    let task = async {
-        // Drop the active task before reporting cancellation or emitting the final result.
-        tokio::select! {
-            biased;
-            _ = tokio::signal::ctrl_c() => Err(io::Error::new(io::ErrorKind::Interrupted,"interrupted").into()),
-            // Don't carry the entire conversation future through the JSON event wrapper.
-            result = Box::pin(execute(args)) => result,
-        }
-    };
+    let mut args = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let json = args.command.is_none() && args.print && args.task_json;
+    // The task stream and sessions check have their own terminal error records.
+    let query_json = matches!(
+        &args.command,
+        Some(
+            Command::Status { json: true }
+                | Command::Doctor { json: true }
+                | Command::Models { json: true, .. }
+                | Command::Skills { json: true }
+                | Command::Sessions(Sessions {
+                    json: true,
+                    action: None
+                        | Some(
+                            Action::List
+                                | Action::Show { .. }
+                                | Action::Status { .. }
+                                | Action::Events { .. }
+                        ),
+                    ..
+                })
+        )
+    );
+    let mut options = std::mem::take(&mut args.automation);
+    let task_frame = options.control && (args.task.is_empty() || args.task == ["-"]);
+    options.task_frame = task_frame;
+    let handle_term = print || (args.command.is_none() && !io::stdin().is_terminal());
+    // Don't carry the entire conversation future through the JSON event wrapper.
+    let task = interruptible(
+        handle_term,
+        Box::pin(async move {
+            if task_frame {
+                args.automation.task_frame = true;
+                args.task = vec![automation::first_task().await?];
+            }
+            execute(args).await?;
+            if json {
+                automation::release_snapshot();
+                automation::drain().await?;
+            }
+            Ok(())
+        }),
+    );
     if json {
-        events::run(task, legacy).await
+        automation::run(task, options).await
     } else {
-        task.await
+        task.await.inspect_err(|err| {
+            if query_json {
+                let code = automation::error_code(err);
+                let _ = writeln!(io::stdout().lock(), "{}", json!({"type":"error","ok":false,"error_code":code,"retryable":code=="SESSION_BUSY"}));
+            }
+        })
     }
 }
 
@@ -1040,7 +1176,7 @@ async fn execute(args: Cli) -> Result<()> {
                 && !args.cont
                 && args.resume.is_none()
                 && args.remote.is_none()
-                && (!args.trust_project || matches!(command, Command::Skills))
+                && (!args.trust_project || matches!(command, Command::Skills { .. }))
                 && args.model.is_none()
                 && !args.overrides.connection()
                 && args.overrides.effort.is_none(),
@@ -1062,22 +1198,47 @@ async fn execute(args: Cli) -> Result<()> {
             } => {
                 return crate::account::Login::logout(service, profile, key_env, terminal).await;
             }
-            Command::Status => {
+            Command::Capabilities { .. } => println!(
+                "{}",
+                json!({
+                    "name":"novi","version":env!("CARGO_PKG_VERSION"),"event_schemas":[2],
+                    "features":{"non_interactive":true,"resume":true,"fork":true,"streaming":true,
+                                "acp":true,"tool_permissions":true,"tool_output_streaming":true,
+                                "graceful_sigterm":cfg!(unix),"events":true,"control":true,"heartbeat":true,"run_limits":true,
+                                "control_ack":true,"event_log_limits":true,"text_replace":true},
+                    "tools":crate::agent::tools::specs().as_array().into_iter().flatten().map(|v|&v["name"]).collect::<Vec<_>>()
+                })
+            ),
+            Command::Status { json: true } => println!(
+                "{}",
+                json!({"connection":Overrides::default().label(None)?,"accounts":crate::config::account_status()?})
+            ),
+            Command::Status { json: false } => {
                 println!(
                     "New sessions · {}",
                     crate::style::single(&Overrides::default().label(None)?)
                 );
                 println!("Accounts · {}", crate::config::account_status()?);
             }
-            Command::Skills => {
+            Command::Skills { json } => {
                 let project = crate::project::Project::load(args.trust_project)?;
-                print!("{}", project.skill_list());
+                if json {
+                    println!("{}", project.skill_json());
+                } else {
+                    print!("{}", project.skill_list());
+                }
             }
             Command::Sessions(sessions) => return sessions.run(terminal).await,
-            Command::Acp { yes } => return crate::acp::run(yes, max_turns()?).await,
+            Command::Acp { yes, policy } => {
+                if let Some(path) = policy {
+                    crate::policy::load(&path).context("invalid policy")?;
+                }
+                return crate::acp::run(yes, max_turns()?).await;
+            }
             Command::Tool(tool) => return tool.run(),
             Command::Mcp(mcp) => return mcp.run().await,
             Command::Models {
+                json,
                 sync,
                 catalog_url,
                 overrides,
@@ -1105,6 +1266,10 @@ async fn execute(args: Cli) -> Result<()> {
                 } else {
                     crate::model::catalog(&cfg).await?
                 };
+                if json {
+                    println!("{}", json!(models));
+                    return Ok(());
+                }
                 for model in models {
                     println!("{model}");
                 }
@@ -1155,9 +1320,17 @@ async fn execute(args: Cli) -> Result<()> {
             } => return crate::trace::show(id.as_deref(), request, verify, output.as_deref()),
             Command::Gc { days, apply, .. } => return session::gc(days, apply),
             Command::Update { rev } => return update(rev, terminal).await,
-            Command::Doctor => {
+            Command::Doctor { json } => {
                 let cfg = Config::load()?;
-                ensure!(crate::platform::bash().is_file(), "missing bash");
+                let bash = crate::platform::bash().is_file();
+                ensure!(bash, "missing bash");
+                if json {
+                    println!(
+                        "{}",
+                        json!({"ok":bash,"bash":bash,"model":cfg.model,"origin":cfg.endpoint.origin().ascii_serialization(),"credential_configured":cfg.key.is_some(),"mcp_servers":crate::config::servers()?.len()})
+                    );
+                    return Ok(());
+                }
                 println!(
                     "OK · Bash · {} · {} · credential {} · {} MCP servers",
                     crate::style::single(&cfg.model),
@@ -1187,7 +1360,13 @@ async fn execute(args: Cli) -> Result<()> {
         terminal || args.remote.is_none() || args.yes,
         "--remote requires --yes without a terminal"
     );
-    let max_turns = max_turns()?;
+    if let Some(path) = &args.policy {
+        crate::policy::load(path).context("invalid policy")?;
+    }
+    let max_turns = match args.max_turns {
+        Some(n) => n.get(),
+        None => max_turns()?,
+    };
     let (theme, label) = args
         .overrides
         .appearance()
@@ -1213,7 +1392,7 @@ async fn conversation(
     ui: Ui,
     label: &str,
 ) -> Result<()> {
-    let yes = args.yes || (terminal && !args.ask);
+    let yes = args.yes || crate::policy::active() || (terminal && !args.ask);
     if tui::active() {
         let connection = if args.cont || args.resume.is_some() {
             Overrides::default().label(args.model.as_deref())?
@@ -1244,6 +1423,7 @@ async fn conversation(
         yes,
         terminal,
         max_turns,
+        max_cost_usd: args.max_cost_usd,
         active: None,
         pending: None,
     };
@@ -1318,7 +1498,7 @@ async fn conversation(
         console.workspace_status();
     }
     if !tui::active() && (!args.task.is_empty() || !terminal) {
-        let task = if args.print && args.task == ["-"] {
+        let task = if args.print && !args.automation.task_frame && args.task == ["-"] {
             read_input(true).await?.trim().to_owned()
         } else if args.task.is_empty() {
             read_input(true).await?

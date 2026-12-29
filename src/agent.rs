@@ -15,13 +15,112 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{collections::HashSet, time::Instant};
 
+// Convert at the provider/JSON boundary. Never accumulate binary fractions.
+const SCALE: f64 = 1_000_000_000.;
+fn nanos(usd: f64) -> Option<u64> {
+    let n = (usd * SCALE).round();
+    (usd >= 0. && n < u64::MAX as f64).then(|| (n as u64).max(u64::from(usd > 0.)))
+}
+fn dollars(n: u64) -> f64 {
+    n as f64 / SCALE
+}
+#[derive(Debug)]
+pub enum Limit {
+    InvalidBudget,
+    UnknownCost,
+    Cost(u64),
+    Turns(usize),
+}
+impl std::fmt::Display for Limit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidBudget => f.write_str(
+                "invalid max-cost-usd: expected a positive amount of at least 0.000000001 USD",
+            ),
+            Self::UnknownCost => {
+                f.write_str("Cannot enforce max_cost_usd: past spending is unknown")
+            }
+            Self::Cost(cap) => write!(f, "max_cost_usd={} reached", dollars(*cap)),
+            Self::Turns(cap) => write!(f, "max_turns={cap} reached"),
+        }
+    }
+}
+impl std::error::Error for Limit {}
+#[derive(Clone)]
+pub struct RunCost {
+    spent: Option<u64>,
+    cap: Option<u64>,
+}
+impl Default for RunCost {
+    fn default() -> Self {
+        Self {
+            spent: Some(0),
+            cap: None,
+        }
+    }
+}
+impl RunCost {
+    pub fn new(limit: Option<f64>) -> Result<Self> {
+        let cap = limit
+            .map(|v| {
+                nanos(v)
+                    .filter(|_| v >= 1. / SCALE)
+                    .context(Limit::InvalidBudget)
+            })
+            .transpose()?;
+        Ok(Self {
+            cap,
+            ..Default::default()
+        })
+    }
+    pub fn usd(&self) -> Option<f64> {
+        self.spent.map(dollars)
+    }
+}
+impl crate::session::Info {
+    pub fn check_cost(&self, session_limit: Option<f64>) -> Result<()> {
+        let session_cap = session_limit
+            .map(|v| nanos(v).context(Limit::InvalidBudget))
+            .transpose()?;
+        for (cost, limit) in [
+            (self.cost_usd.and_then(nanos), session_cap),
+            (self.run_cost.spent, self.run_cost.cap),
+        ] {
+            if let Some(cap) = limit {
+                let spent = cost.context(Limit::UnknownCost)?;
+                ensure!(spent < cap, Limit::Cost(cap));
+            }
+        }
+        Ok(())
+    }
+    pub fn can_refresh(&self, session_limit: Option<f64>, estimate: f64) -> bool {
+        let Some(extra) = nanos(estimate) else {
+            return false;
+        };
+        let fits = |cost: Option<u64>, cap: u64| {
+            cost.and_then(|v| v.checked_add(extra))
+                .is_some_and(|n| n <= cap)
+        };
+        session_limit
+            .is_none_or(|v| nanos(v).is_some_and(|cap| fits(self.cost_usd.and_then(nanos), cap)))
+            && self
+                .run_cost
+                .cap
+                .is_none_or(|cap| fits(self.run_cost.spent, cap))
+    }
+}
 pub fn failure_status(err: &anyhow::Error) -> &'static str {
+    if let Some(limit) = err.downcast_ref::<Limit>() {
+        return match limit {
+            Limit::Turns(_) => "stopped_max_turns",
+            Limit::UnknownCost | Limit::Cost(_) => "stopped_max_cost",
+            Limit::InvalidBudget => "error",
+        };
+    }
     match err.downcast_ref::<ApiError>().map(|e| e.kind) {
         Some(Rejection::UsageLimit) => "stopped_usage_limit",
         Some(Rejection::ContextFull) => "context_full",
         Some(_) => "error",
-        _ if err.to_string().contains("max_cost_usd") => "stopped_max_cost",
-        _ if err.to_string().starts_with("max_turns=") => "stopped_max_turns",
         _ => "error",
     }
 }
@@ -102,6 +201,7 @@ pub struct Agent {
     yes: bool,
     terminal: bool,
     max_turns: usize,
+    run_remaining: usize,
     start: Instant,
     seen: HashSet<String>,
     versions: tools::Versions,
@@ -187,6 +287,7 @@ impl Agent {
         let mut agent = Self {
             model,
             initial_context,
+            run_remaining: max_turns,
             warned: false,
             title_candidate: session.info.title.is_empty(),
             pending_title: None,
@@ -209,15 +310,7 @@ impl Agent {
     }
 
     fn check_budget(&self) -> Result<()> {
-        if let Some(cap) = self.model.config.max_cost_usd {
-            let spent = self
-                .session
-                .info
-                .cost_usd
-                .context("Cannot enforce max_cost_usd: past spending is unknown")?;
-            ensure!(spent < cap, "max_cost_usd={cap} reached");
-        }
-        Ok(())
+        self.session.info.check_cost(self.model.config.max_cost_usd)
     }
     pub async fn title_while_idle(&mut self) {
         let Some((asked, said)) = self.pending_title.take() else {
@@ -309,6 +402,7 @@ impl Agent {
             &self.model,
             &crate::tui::Draft::shared(String::new()),
             None,
+            || Ok(()),
         )?;
         self.ui
             .notice("The model will see the output with your next message");
@@ -333,13 +427,13 @@ impl Agent {
             .or(self.session.info.last_context_tokens)
             .filter(|&n| n > 0);
         let estimate = self.context_tokens();
-        let inspect_images = events::schema_v1() || crate::tui::active();
+        let inspect_images = events::active() || crate::tui::active();
         let viewed = if by_model && new.images > 0 && inspect_images {
             self.session.transcript.viewed_images(old.items, new.items)
         } else {
             None
         };
-        if events::schema_v1() {
+        if events::active() {
             events::emit(
                 json!({"type":"context_edit","when":if by_model {"mid-turn"}else{"between turns"},
                 "before":old.items,"after":new.items,"bytes_before":old.bytes,"bytes_after":new.bytes,
@@ -394,6 +488,11 @@ impl Agent {
     pub async fn submit(&mut self, task: &str, draft: &crate::tui::Draft) -> Result<()> {
         self.turn_started = Some(Instant::now());
         self.session.info.status = Some("running".into());
+        self.session.info.run_id = events::run_id();
+        if self.session.info.run_id.is_some() {
+            self.session.save_info()?;
+            events::stage("starting_hooks")?;
+        }
         crate::tui::session_status(&self.session.info, &self.model.config);
         crate::tui::refresh_footer();
         self.session
@@ -412,23 +511,34 @@ impl Agent {
             Err(e) => failure_status(e),
         };
         events::usage(&self.session.info);
+        let failed_at = events::phase();
         self.finish_turn(status).await?;
+        if result.is_err() {
+            events::failure_phase(failed_at);
+        }
         result
     }
     pub async fn finish_turn(&mut self, status: &str) -> Result<()> {
-        let Some(started) = self.turn_started.take() else {
+        let Some(started) = self.turn_started else {
             return Ok(());
         };
         let ok = matches!(status, "done" | "replied");
-        self.session.info.status = Some(if ok { "idle" } else { status }.into());
-        self.session.save_info()?;
-        crate::tui::session_status(&self.session.info, &self.model.config);
-        crate::tui::refresh_footer();
+        if !self.model.config.hooks.post_turn.is_empty() {
+            events::stage("finishing_hooks")?;
+        }
         let payload = json!({
             "event":"post_turn", "session":self.session.info.id, "cwd":self.session.info.cwd,
             "ok":ok, "status":status, "elapsed_s":started.elapsed().as_secs_f64()
         });
         crate::extensions::notify(&self.model.config.hooks.post_turn, payload).await;
+        if ok && self.session.info.run_id.is_some() {
+            events::stage("finishing")?;
+        }
+        self.session.info.status = Some(if ok { "idle" } else { status }.into());
+        self.session.save_info()?;
+        self.turn_started = None;
+        crate::tui::session_status(&self.session.info, &self.model.config);
+        crate::tui::refresh_footer();
         Ok(())
     }
     async fn request_step(
@@ -441,6 +551,7 @@ impl Agent {
         self.session.info.turns = self.session.info.turns.saturating_add(1);
         crate::tui::session_status(&self.session.info, &self.model.config);
         *remaining -= 1;
+        events::usage(&self.session.info);
         events::emit(json!({"type":"model_call","turn":self.session.info.turns}))?;
         let input = compacted.unwrap_or_else(|| self.session.transcript.items());
         let mut retries = crate::model::Retries::default();
@@ -486,7 +597,9 @@ impl Agent {
             if err.is::<crate::model::stream::Interrupted>() {
                 crate::tui::session_status(&self.session.info, &self.model.config);
                 crate::tui::usage(self.footer());
-                if self.model.config.max_cost_usd.is_some() {
+                if self.model.config.max_cost_usd.is_some()
+                    || self.session.info.run_cost.cap.is_some()
+                {
                     preview.close_line();
                     return Err(err.context(
                         "Stream interrupted · cost unknown, cannot enforce max_cost_usd",
@@ -513,11 +626,12 @@ impl Agent {
 
     async fn turn(&mut self, task: &str, draft: &crate::tui::Draft) -> Result<()> {
         self.check_budget()?;
+        ensure!(self.run_remaining > 0, Limit::Turns(self.max_turns));
         self.turn_skills.clone_from(&draft.skill_refs);
         let workspace = self.session.info.remote.as_ref().map(|remote| {
             let environment = if remote.active {
                 let mode = if remote.portable {
-                    " Portable mode: use read, edit, write, search (Python regex), glob, view_image and bash directly. Search and glob do not honor .gitignore. No ast_search, symbols or n-prefixed Bash helpers."
+                    " Portable mode: use read, edit, write, mkdir, move (requires exclusive rename), delete, search (Python regex), glob, view_image and bash directly. Search and glob do not honor .gitignore. No ast_search, symbols or n-prefixed Bash helpers."
                 } else { "" };
                 format!("Remote SSH workspace: {:?}. Project tools and Bash run there. Use project-relative paths, not ssh. Read referenced local SKILL.md files by their exact absolute paths in separate read calls. The session transcript, local MCP services and local skills are not available in remote Bash.{mode}", remote.label())
             } else {
@@ -530,13 +644,21 @@ impl Agent {
             &self.model,
             draft,
             self.initial_context.as_deref().or(workspace.as_deref()),
+            || {
+                if draft.queued {
+                    events::applied(true)
+                } else {
+                    Ok(())
+                }
+            },
         )?;
         self.initial_context = None;
         crate::tui::usage(self.footer());
         let started = Instant::now();
         let mut empty = 0;
         let mut ongoing = std::collections::BTreeMap::new();
-        let mut remaining = self.max_turns;
+        let mut remaining = self.run_remaining;
+        let initial_remaining = remaining;
         let mut forced = None;
         let mut progress = self
             .model
@@ -547,9 +669,10 @@ impl Agent {
         let mut repaired = Repairs::default();
         let limit = self.model.config.image_limit;
         while remaining > 0 {
+            events::boundary().await?;
             self.check_budget()?;
             // The next model step, never an unfinished tool batch, receives follow-ups.
-            if forced.is_none() && remaining < self.max_turns {
+            if forced.is_none() && remaining < initial_remaining {
                 for item in crate::tui::queued() {
                     self.ui.user(item.display());
                     let mut line = item.draft;
@@ -563,6 +686,7 @@ impl Agent {
                         &self.model,
                         &line,
                         None,
+                        || events::applied(false),
                     )?;
                 }
             }
@@ -704,12 +828,11 @@ impl Agent {
                 }
                 Err(err) => return Err(err),
             };
+            events::requested(turn.calls.len());
             if crate::acp::active() {
                 crate::acp::complete_text(&self.model.redact(bash::redact_output(&turn.reply)))?;
-            } else if events::schema_v1() && !deltas.has_text() && !turn.reply.is_empty() {
-                events::emit(
-                    json!({"type":"text","delta":self.model.redact(bash::redact_output(&turn.reply))}),
-                )?;
+            } else if events::active() {
+                deltas.complete_text(&self.model.redact(bash::redact_output(&turn.reply)))?;
             }
             events::step_usage(used, generated)?;
             if let Some(Compacted { before, items }) = compacted {
@@ -737,6 +860,7 @@ impl Agent {
             } else {
                 self.session.transcript.accepted();
             }
+            events::boundary().await?;
             let done = turn.calls.is_empty() && !turn.incomplete;
             if done && turn.reply.trim().is_empty() {
                 if !steered.is_empty() {
@@ -768,7 +892,7 @@ impl Agent {
             }
             let tools = !turn.calls.is_empty();
             if tools {
-                Box::pin(self.run_tools(&mut turn, cache, &steered)).await?;
+                Box::pin(self.run_tools(&mut turn, cache, &steered, &mut remaining)).await?;
             }
             if turn.incomplete {
                 turn.items.push(message(
@@ -804,6 +928,10 @@ impl Agent {
                 crate::tui::line!("{status}");
             }
             if done {
+                // Follow-ups accepted via --control share the original limit, including compactions.
+                if events::active() && !crate::acp::active() {
+                    self.run_remaining = remaining;
+                }
                 self.session.event(
                     "receipt",
                     &format!("✓ Done in {:.1}s", started.elapsed().as_secs_f64()),
@@ -823,7 +951,7 @@ impl Agent {
                 return Ok(());
             }
         }
-        bail!("max_turns={} reached", self.max_turns)
+        bail!(Limit::Turns(self.max_turns))
     }
 
     fn context_tokens(&self) -> u64 {
@@ -985,8 +1113,6 @@ impl Agent {
     fn account(&mut self, usage: &Value) -> String {
         let info = &mut self.session.info;
         let context = input_tokens(usage);
-        let calls = info.model_calls.get_or_insert(0);
-        *calls = calls.saturating_add(1);
         info.account(usage, &self.model.config);
         let cost = info
             .cost_usd
@@ -1031,6 +1157,7 @@ impl crate::session::Info {
             self.cost_usd = before;
             return Err(err.context("could not save pending request cost"));
         }
+        let run_before = self.run_cost.spent.take();
         let result = request.await;
         // Only a failure before generation can restore the old total. Late stream
         // errors have no status, and a malformed success may already be billable.
@@ -1044,6 +1171,7 @@ impl crate::session::Info {
             events::usage(self);
         } else {
             self.cost_usd = before;
+            self.run_cost.spent = run_before;
             // The caller accounts for successful responses before saving.
             if result.is_err() && before.is_some() {
                 self.save(dir)?;
@@ -1053,6 +1181,8 @@ impl crate::session::Info {
     }
 
     pub(crate) fn account(&mut self, usage: &Value, cfg: &Config) {
+        let calls = self.model_calls.get_or_insert(0);
+        *calls = calls.saturating_add(1);
         let context = input_tokens(usage);
         if let Err(e) = self.record_usage(
             &cfg.model,
@@ -1078,15 +1208,14 @@ impl crate::session::Info {
         self.output_tokens = self
             .output_tokens
             .saturating_add(usage["output_tokens"].as_u64().unwrap_or_default());
-        self.cost_usd = self
-            .cost_usd
-            .zip(
-                usage["cost_usd"]
-                    .as_f64()
-                    .filter(|v| *v >= 0.)
-                    .or_else(|| cfg.metadata.cost(usage)),
-            )
-            .map(|(a, b)| a + b);
+        let charge = usage["cost_usd"]
+            .as_f64()
+            .filter(|v| *v >= 0.)
+            .or_else(|| cfg.metadata.cost(usage))
+            .and_then(nanos);
+        let add = |total: u64| total.checked_add(charge?);
+        self.cost_usd = self.cost_usd.and_then(nanos).and_then(add).map(dollars);
+        self.run_cost.spent = self.run_cost.spent.and_then(add);
         events::usage(self);
     }
 }
