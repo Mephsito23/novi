@@ -62,13 +62,6 @@ impl RunCost {
             ..Default::default()
         })
     }
-    pub fn set_limit(&mut self, limit: f64) -> Result<()> {
-        self.cap = Self::new(Some(limit))?.cap;
-        Ok(())
-    }
-    pub fn invalidate(&mut self) {
-        self.spent = None;
-    }
     pub fn usd(&self) -> Option<f64> {
         self.spent.map(dollars)
     }
@@ -112,18 +105,54 @@ impl Info {
         dir: &std::path::Path,
         request: impl Future<Output = Result<T>>,
     ) -> Result<T> {
+        self.with_pending_cost(dir, async |_| request.await).await
+    }
+
+    pub(super) async fn request_with_retries<T>(
+        &mut self,
+        dir: &std::path::Path,
+        goal: Option<&super::goal::Goal>,
+        left: &mut usize,
+        request: impl AsyncFnOnce(crate::model::RetryBudget<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.with_pending_cost(dir, async |info| {
+            let mut reserve = || {
+                if let Some(goal) = goal {
+                    let _guard = goal.admit()?.context(crate::model::RetryDeferred)?;
+                    info.turns = info.turns.saturating_add(1);
+                    info.save(dir)?;
+                }
+                Ok(())
+            };
+            request(crate::model::RetryBudget {
+                left,
+                before_retry: Some(&mut reserve),
+            })
+            .await
+        })
+        .await
+    }
+
+    async fn with_pending_cost<T>(
+        &mut self,
+        dir: &std::path::Path,
+        request: impl AsyncFnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
         let before = self.cost_usd.take();
-        if before.is_some()
+        if (before.is_some() || self.goal_id.is_some())
             && let Err(err) = self.save(dir)
         {
             self.cost_usd = before;
             return Err(err.context("could not save pending request cost"));
         }
         let run_before = self.run_cost.spent.take();
-        let result = request.await;
+        let result = request(self).await;
         // Only a failure before generation can restore the old total. Late stream
         // errors have no status, and a malformed success may already be billable.
         if result.as_ref().is_err_and(|e| {
+            if e.is::<crate::model::RetryDeferred>() {
+                return false;
+            }
             if let Some(api) = e.downcast_ref::<ApiError>() {
                 return api.status.is_none();
             }

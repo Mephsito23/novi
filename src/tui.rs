@@ -43,7 +43,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/new", "Start a fresh conversation"),
     (
         "/goal",
-        "Run a long task · Esc interrupts · status/pause from another terminal",
+        "Run one persistent goal · Esc interrupts · steer/pause from another terminal",
     ),
     ("/sessions", "List sessions · --all for every folder"),
     ("/resume", "Choose a session or enter its ID"),
@@ -207,6 +207,34 @@ macro_rules! line {
     ($($arg:tt)*) => {{let _ = $crate::tui::write(&format!("{}\n", format_args!($($arg)*)));}};
 }
 pub(crate) use line;
+
+// Keep command feedback in the conversation gutter, including hard and soft wraps.
+pub(crate) fn notice(text: &str, tone: crate::style::Tone) {
+    let text = clean(text);
+    if !active() {
+        line!("{text}");
+        return;
+    }
+    with(|v| {
+        let first = if matches!(tone, Error) {
+            " ╰─ "
+        } else {
+            " ├─ "
+        };
+        let rows = text
+            .lines()
+            .enumerate()
+            .map(|(i, line)| {
+                let guide = if i == 0 { first } else { " │  " };
+                v.ui.paint(Rule, guide) + &v.ui.paint(tone, line)
+            })
+            .collect::<Vec<_>>();
+        v.screen.notice(rows.join("\n"));
+        if matches!(tone, Error) {
+            v.screen.append("\n");
+        }
+    });
+}
 
 pub fn shell_command(command: &str, key: Option<&str>) {
     with(|v| {
@@ -446,7 +474,8 @@ pub fn session_status(info: &crate::session::Info, cfg: &crate::config::Config) 
     with(|v| {
         v.image_limit = cfg.image_limit;
         if let Some(goal) = &mut v.goal {
-            goal.cost = info.run_cost.usd();
+            goal.cost = info.cost_usd;
+            goal.requests = info.turns;
         }
         v.info = Some(info.clone());
         v.connection = Some(crate::ui::Status::new(cfg, &v.project));
@@ -927,6 +956,29 @@ pub fn failed(ui: Ui, err: &anyhow::Error) {
     });
 }
 
+// Scroll single-line inputs horizontally without splitting the glyph at either edge.
+fn field(prefix: &str, before: &str, tail: &str, width: usize) -> (String, usize) {
+    let prefix = if prefix.width() + 3 <= width {
+        prefix
+    } else {
+        ""
+    };
+    let room = width.saturating_sub(prefix.width() + 1);
+    let mut used = 0;
+    let start = before
+        .grapheme_indices(true)
+        .rev()
+        .take_while(|(_, g)| {
+            used += g.width();
+            used <= room
+        })
+        .last()
+        .map_or(before.len(), |p| p.0);
+    let visible = &before[start..];
+    let x = prefix.width() + visible.width();
+    (fit(&format!("{prefix}{visible}{tail}"), width - 1), x)
+}
+
 #[derive(Default)]
 struct Editor {
     draft: Draft,
@@ -1346,11 +1398,21 @@ impl View {
         }
         if self.cancel.is_some() {
             if self.local {
-                self.flash(if self.goal.is_some() {
-                    "Goal running · Esc to interrupt"
+                if let Some(goal) = &self.goal {
+                    if self.editor.draft.images().next().is_some() {
+                        self.flash("Goal guidance accepts text only");
+                    } else {
+                        match goal.submit(&self.editor.draft.expanded()) {
+                            Ok(()) => {
+                                self.editor.take();
+                                self.flash("Goal control queued");
+                            }
+                            Err(e) => self.flash(&single(&e.to_string())),
+                        }
+                    }
                 } else {
-                    "Local command running · Esc to cancel"
-                });
+                    self.flash("Local command running · Esc to cancel");
+                }
                 return;
             }
             let task = self.editor.draft.text.trim_end();
@@ -1564,8 +1626,9 @@ impl View {
                 Key::Char('n') if self.screen.navigating => self.screen.find_step(true),
                 Key::Char('N') if self.screen.navigating => self.screen.find_step(false),
                 Key::Backspace => {
-                    self.screen.navigating = false;
-                    query.pop();
+                    if let Some((start, _)) = query.grapheme_indices(true).next_back() {
+                        query.truncate(start);
+                    }
                     self.screen.query_changed();
                 }
                 Key::Char(c) if !ctrl && !c.is_control() => {
@@ -2112,28 +2175,17 @@ impl View {
             return p.draw(ui, &mut self.screen, width, height);
         }
         if let Some(query) = &self.screen.find {
-            let scope = if self.screen.user_only {
-                "Your messages"
+            let prefix = if self.screen.user_only {
+                " ⌕ Your messages: "
             } else {
-                "Search"
+                " ⌕ Search: "
             };
-            let search = fit(&format!(" ⌕ {scope}: {query}"), width - 1);
-            let x = search.width();
+            let (search, x) = field(prefix, query, "", width);
             let mut rows = vec![rule.clone(), search, rule];
             if let Some(goal) = &self.goal {
                 rows.push(goal.bar(ui, width));
             }
-            rows.push(
-                self.footer
-                    .layout(
-                        ui,
-                        width,
-                        busy,
-                        Some("Tab your messages · Type to find · Esc close"),
-                        false,
-                    )
-                    .0,
-            );
+            rows.push(self.screen.search_footer(&self.footer, width));
             return self
                 .screen
                 .draw(rows, 1, x, width, height, Some(&self.footer));

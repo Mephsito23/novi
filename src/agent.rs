@@ -1,6 +1,7 @@
 //! One task loop shared by interactive, print, ACP and controller sessions.
 mod budget;
 mod context;
+pub(crate) mod goal;
 mod input;
 mod interactive;
 mod output;
@@ -23,6 +24,7 @@ use std::{collections::HashSet, time::Instant};
 
 pub struct Agent {
     pub model: Model,
+    pub(crate) goal: Option<Box<goal::Goal>>,
     initial_context: Option<String>,
     warned: bool,
     title_candidate: bool,
@@ -119,6 +121,7 @@ impl Agent {
         events::session(&session, &model, resumed)?;
         let mut agent = Self {
             model,
+            goal: None,
             initial_context,
             run_remaining: max_turns,
             warned: false,
@@ -143,16 +146,7 @@ impl Agent {
     }
 
     pub async fn submit(&mut self, input: TaskInput<'_>) -> Result<()> {
-        self.submit_limited(input, self.run_remaining).await
-    }
-
-    // A caller may narrow a single submission, never grant more steps or mutate session settings.
-    pub(crate) async fn submit_limited(
-        &mut self,
-        input: TaskInput<'_>,
-        max_steps: usize,
-    ) -> Result<()> {
-        let steps = max_steps.min(self.run_remaining);
+        let steps = self.run_remaining;
         ensure!(steps > 0, Limit::Turns(self.max_turns));
         self.turn_started = Some(Instant::now());
         self.session.info.status = Some("running".into());
@@ -162,11 +156,9 @@ impl Agent {
             events::stage("starting_hooks")?;
         }
         self.refresh_status();
-        if !crate::policy::text_only() {
-            self.session
-                .notify_start(Some(&self.model.config.hooks))
-                .await?;
-        }
+        self.session
+            .notify_start(Some(&self.model.config.hooks))
+            .await?;
         let result = tui::during(
             self.ask,
             self.model.config.key.clone(),
@@ -194,7 +186,7 @@ impl Agent {
         };
         let ok = matches!(status, "done" | "replied");
         let hooks = &self.model.config.hooks.post_turn;
-        if !crate::policy::text_only() && !hooks.is_empty() {
+        if !hooks.is_empty() {
             events::stage("finishing_hooks")?;
             let payload = json!({
                 "event":"post_turn", "session":self.session.info.id, "cwd":self.session.info.cwd,
@@ -224,11 +216,17 @@ impl Agent {
             .progress_updates
             .unwrap_or_default()
             .then(|| progress::Progress::new(started));
-        while remaining > 0 {
+        // A pause or steering command may arrive during the last tool batch.
+        // Commit it before reporting exhaustion, without buying another call.
+        while remaining > 0 || self.goal.is_some() {
             events::boundary().await?;
+            if self.goal.is_some() {
+                Box::pin(self.goal_boundary(&mut remaining)).await?;
+                ensure!(remaining > 0, Limit::Turns(self.max_turns));
+            }
             self.check_budget()?;
             // Follow-ups belong at a step boundary, never inside a tool batch or forced retry.
-            if remaining < steps && requests.accepts_followups() {
+            if self.goal.is_none() && remaining < steps && requests.accepts_followups() {
                 self.receive_followups()?;
             }
             self.prepare_context().await?;
@@ -250,9 +248,19 @@ impl Agent {
                     self.acknowledge_steering(&steered);
                 }
                 empty += 1;
-                ensure!(empty < 3, "model returned 3 empty responses");
-                if remaining > 0 {
-                    output::empty_retry(self.ui, empty).await?;
+                if let Some(goal) = &self.goal {
+                    if remaining > 0 {
+                        tokio::select! {
+                            biased;
+                            pending = goal.wait_for_control() => pending?,
+                            retry = output::empty_retry(self.ui, empty, empty - 1 + remaining) => retry?,
+                        }
+                    }
+                } else {
+                    ensure!(empty < 3, "model returned 3 empty responses");
+                    if remaining > 0 {
+                        output::empty_retry(self.ui, empty, 2).await?;
+                    }
                 }
                 continue;
             }
@@ -260,12 +268,17 @@ impl Agent {
             if let Some(p) = &mut progress {
                 p.observe(&turn.reply);
             }
-            if !done {
+            if !done || self.goal.is_some() {
                 output.intermediate(&turn.reply)?;
             }
             let tools = !turn.calls.is_empty();
-            if tools {
-                Box::pin(self.run_tools(&mut turn, cache, &steered, &mut remaining)).await?;
+            let signal = if tools {
+                Box::pin(self.run_tools(&mut turn, cache, &steered, &mut remaining)).await?
+            } else {
+                None
+            };
+            if done && self.goal.is_some() {
+                turn.items.push(message("developer", goal::CONTINUE));
             }
             if turn.incomplete {
                 turn.items.push(message(
@@ -281,6 +294,13 @@ impl Agent {
             self.estimate_context(true, true)?;
             if tools {
                 self.session.finish_tools()?;
+            }
+            if self.goal.is_some() {
+                output.finish(self, None, &status, started)?;
+                if Box::pin(self.goal_step(signal, done, &mut remaining)).await? {
+                    return Ok(());
+                }
+                continue;
             }
             output.finish(self, done.then_some(turn.reply.as_str()), &status, started)?;
             if done {

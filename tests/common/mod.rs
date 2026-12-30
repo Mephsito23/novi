@@ -49,6 +49,18 @@ pub async fn run(dir: &Path, args: &[&str], responses: Vec<Value>) -> (Output, V
     run_with(dir, args, responses, |_| {}).await
 }
 
+// Each current-thread test owns one endpoint across child process restarts.
+pub fn listener() -> TcpListener {
+    thread_local! {
+        static SERVER: std::net::TcpListener = {
+            let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            socket.set_nonblocking(true).unwrap();
+            socket
+        };
+    }
+    TcpListener::from_std(SERVER.with(|s| s.try_clone().unwrap())).unwrap()
+}
+
 // Keep listening until the process exits. Extra requests fail immediately, and
 // an early exit reports the child's stderr instead of waiting on accept().
 pub async fn run_with(
@@ -57,15 +69,7 @@ pub async fn run_with(
     responses: Vec<Value>,
     configure: impl FnOnce(&mut Command),
 ) -> (Output, Vec<Value>) {
-    // Each current-thread test owns one endpoint across child process restarts.
-    thread_local! {
-        static SERVER: std::net::TcpListener = {
-            let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            socket.set_nonblocking(true).unwrap();
-            socket
-        };
-    }
-    let listener = TcpListener::from_std(SERVER.with(|s| s.try_clone().unwrap())).unwrap();
+    let listener = listener();
     let mut child = Command::new(env!("CARGO_BIN_EXE_novi"));
     child
         .current_dir(dir)
@@ -152,12 +156,20 @@ pub async fn run_with(
 }
 
 pub async fn read_request(socket: &mut tokio::net::TcpStream, auth: Option<&str>) -> Value {
+    read_request_at(socket, auth, "responses").await
+}
+
+pub async fn read_request_at(
+    socket: &mut tokio::net::TcpStream,
+    auth: Option<&str>,
+    endpoint: &str,
+) -> Value {
     let mut socket = BufReader::new(socket);
     let mut headers = String::new();
     while !headers.ends_with("\r\n\r\n") {
         assert_ne!(socket.read_line(&mut headers).await.unwrap(), 0);
     }
-    assert!(headers.starts_with("POST /v1/responses "));
+    assert!(headers.starts_with(&format!("POST /v1/{endpoint} ")));
     let header = |name: &str| {
         headers
             .lines()

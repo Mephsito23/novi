@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 828" width="1200" height="828" role="img" aria-labelledby="title desc">
+  <title id="title">Novi Goal v2 · 单会话执行与反馈控制</title>
+  <desc id="desc">用户和工程系统经控制收件箱纠偏，普通 Agent 在同一个 Session 中循环。完成申请经过固定检查、可选只读审查和外部验收，失败反馈回原会话。运行时负责权限、预算、恢复与最终提交。</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 8 4 0 8Z" fill="#324963"/></marker>
+    <marker id="back" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 8 4 0 8Z" fill="#914c10"/></marker>
+    <style>
+      text{font-family:system-ui,'PingFang SC','Microsoft YaHei',sans-serif;fill:#182e47;font-size:18px}
+      .title{font-size:32px;font-weight:720}.sub{font-size:17px;fill:#455e78}.label{font-size:15px;font-weight:650;letter-spacing:1.2px;fill:#455e78}
+      .heading{font-size:22px;font-weight:700}.center{text-anchor:middle}.green{fill:#006557}.amber{fill:#884407}.white{fill:#fff}
+      .flow,.feedback{stroke:#324963;stroke-width:2.3;fill:none;marker-end:url(#arrow)}.feedback{stroke:#914c10;marker-end:url(#back)}
+    </style>
+  </defs>
+  <rect width="1200" height="828" rx="20" fill="#f6f8fb"/>
+  <text x="44" y="58" class="title">Goal v2 · 一个目标，一个执行会话</text>
+  <text x="1156" y="55" text-anchor="end" class="label">NOVI  /  架构提案</text>
+  <rect x="44" y="94" width="1112" height="80" rx="13" fill="#1e3852"/>
+  <text x="68" y="127" class="heading white">用户 / 工程系统</text>
+  <text x="68" y="154" class="sub white">CLI · TUI · JSONL</text>
+  <text x="600" y="141" class="center white">定义目标、授权范围与成功条件</text>
+  <text x="1132" y="141" text-anchor="end" class="white">消费事件、回执与最终结果</text>
+  <path d="M103 174V252" class="flow"/><text x="120" y="220" class="sub">目标 / 控制</text>
+  <path d="M600 256V178" class="flow"/><text x="617" y="220" class="sub">执行事件</text>
+  <path d="M1096 256V178" class="flow"/><text x="1077" y="220" text-anchor="end" class="sub">验收状态</text>
+  <rect x="44" y="256" width="288" height="252" rx="14" fill="#fff" stroke="#b6c8da" stroke-width="1.5"/>
+  <text x="68" y="292" class="label">01  /  CONTROL</text>
+  <text x="68" y="331" class="heading">目标与控制收件箱</text>
+  <text x="68" y="373">原始目标 · 有效指导</text>
+  <text x="68" y="407">纠偏 · 暂停 · 恢复 · 取消</text>
+  <text x="68" y="441">指令去重与持久回执</text>
+  <text x="68" y="483" class="sub">可选：请求独立审查</text>
+  <path d="M332 391H428" class="flow"/><text x="382" y="374" class="sub center">边界生效</text>
+  <rect x="432" y="256" width="336" height="252" rx="14" fill="#e0f5f0" stroke="#268375" stroke-width="2"/>
+  <text x="456" y="292" class="label green">02  /  AGENT</text>
+  <text x="456" y="331" class="heading green">普通 Agent · 单 Session</text>
+  <text x="456" y="373">请求前重申目标，检查控制</text>
+  <text x="456" y="407">工具逐个执行，结果先保存</text>
+  <text x="456" y="441">普通文本 → 提醒并继续</text>
+  <text x="456" y="483" class="sub green">blocked → 保存并等用户介入</text>
+  <path d="M768 391H864" class="flow"/><text x="818" y="374" class="sub center">完成申请</text>
+  <rect x="868" y="256" width="288" height="252" rx="14" fill="#fff" stroke="#b6c8da" stroke-width="1.5"/>
+  <text x="892" y="292" class="label">03  /  ACCEPTANCE</text>
+  <text x="892" y="331" class="heading">按约定验收</text>
+  <text x="892" y="373">用户固定检查（可选）</text>
+  <text x="892" y="407">独立只读审查（可选）</text>
+  <text x="892" y="441">外部版本验收（可选）</text>
+  <text x="892" y="483" class="sub">锁内复查控制 → 提交完成</text>
+  <path d="M1012 508V575H600V512" class="feedback"/>
+  <text x="806" y="556" class="center amber">失败或纠偏 → 原会话重新决策</text>
+  <path d="M188 508V575H476V512" class="flow" stroke-dasharray="5 5"/>
+  <text x="303" y="556" class="center sub">可选只读审查反馈</text>
+  <rect x="44" y="612" width="1112" height="78" rx="12" fill="#e3ebf5"/>
+  <text x="68" y="659" class="heading">运行时边界</text>
+  <text x="270" y="658">Policy 授权</text><text x="468" y="658">累计预算</text><text x="646" y="658">中断与恢复</text><text x="846" y="658">结果未知时核对，不重放</text>
+  <rect x="44" y="704" width="544" height="90" rx="12" fill="#fff" stroke="#c9d6e5"/>
+  <rect x="612" y="704" width="544" height="90" rx="12" fill="#fff" stroke="#c9d6e5"/>
+  <text x="68" y="740" class="heading">Goal 状态</text><text x="68" y="771" class="sub">目标、会话绑定、预算、控制与验收记录</text>
+  <text x="636" y="740" class="heading">Session 记录</text><text x="636" y="771" class="sub">可编辑上下文、历史、工具检查点与使用量</text>
+</svg>

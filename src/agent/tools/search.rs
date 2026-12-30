@@ -140,12 +140,17 @@ pub(super) fn run(
                 }
             };
             let mut ranges = Vec::new();
+            let mut hits = 0;
             match &query {
                 Query::Text(matcher, context, mode) => {
                     searcher.search_slice(
                         matcher,
                         content.as_bytes(),
                         UTF8(|number, _| {
+                            if *mode == Mode::Count {
+                                hits += 1;
+                                return Ok(true);
+                            }
                             let line = number as usize;
                             ranges.push((line.saturating_sub(*context).max(1), line + context));
                             Ok(*mode != Mode::Files && ranges.len() < limit - count)
@@ -160,16 +165,18 @@ pub(super) fn run(
                 }
                 Query::Paths => unreachable!(),
             }
-            if ranges.is_empty() {
-                continue;
-            }
-            count += ranges.len();
             match query {
-                Query::Text(_, _, Mode::Files) => files::line(&mut out, "", name),
-                Query::Text(_, _, Mode::Count) => {
-                    out.push_str(&format!("{name}: {}\n", ranges.len()))
+                Query::Text(_, _, Mode::Count) if hits > 0 => {
+                    count += 1;
+                    out.push_str(&format!("{name}: {hits}\n"));
+                }
+                _ if ranges.is_empty() => continue,
+                Query::Text(_, _, Mode::Files) => {
+                    count += 1;
+                    files::line(&mut out, "", name);
                 }
                 _ => {
+                    count += ranges.len();
                     files::line(&mut out, "", name);
                     // Merge overlapping context and nested AST matches without printing lines twice.
                     let mut lines = content.lines().enumerate().peekable();

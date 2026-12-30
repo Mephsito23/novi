@@ -893,6 +893,7 @@ impl Config {
         session: &crate::session::Session,
         model: Option<&str>,
     ) -> Result<Self> {
+        session.check_standalone()?;
         session.check_cwd()?;
         let saved = session.info.selection.as_ref();
         let (path, settings) = configured(saved)?;

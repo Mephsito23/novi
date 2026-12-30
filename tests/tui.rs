@@ -455,6 +455,12 @@ async fn session_start_hook_runs_before_input_and_only_once_per_session() {
     );
 }
 
+fn goal_signal(status: &str, summary: &str) -> serde_json::Value {
+    complete(vec![
+        serde_json::json!({"type":"function_call","call_id":"goal-call","name":"goal","arguments":serde_json::json!({"status":status,"summary":summary}).to_string()}),
+    ])
+}
+
 #[tokio::test]
 async fn goal_decline_then_confirm_and_return_to_original_chat() {
     let home = tempdir().unwrap();
@@ -470,24 +476,15 @@ async fn goal_decline_then_confirm_and_return_to_original_chat() {
             ("Run independent", "n\r"),
             ("cancelled", "/goal save result\r"),
             ("Run independent", "y\r"),
-            ("final milestone accepted", "continue original\r"),
+            ("result accepted", "continue original\r"),
             ("chat resumed", "\x04"),
         ],
     );
-    let long = format!("{}hidden-report-tail", "这是很长的规划摘要。".repeat(68));
-    let plan = serde_json::json!({"outcome":"plan","summary":long,"tasks":["save result"]});
     let replies = vec![
         complete(vec![text("first answer")]),
-        complete(vec![text(&plan.to_string())]),
         complete(vec![call("a", "echo ok > result")]),
         complete(vec![text("Saved result")]),
-        complete(vec![text(r#"{"outcome":"done","summary":"saved"}"#)]),
-        complete(vec![
-            serde_json::json!({"type":"function_call","name":"read","call_id":"r","arguments":"{\"path\":\"result\"}"}),
-        ]),
-        complete(vec![text(
-            r#"{"outcome":"approved","summary":"final milestone accepted"}"#,
-        )]),
+        goal_signal("completed", "result accepted"),
         complete(vec![text("chat resumed")]),
     ];
     let (o, r) = run_with(dir, &[], replies, |cmd| {
@@ -501,15 +498,10 @@ async fn goal_decline_then_confirm_and_return_to_original_chat() {
     assert!(o.status.success(), "{log}");
     let last = r.last().unwrap()["input"].to_string();
     assert!(last.contains("original task") && !last.contains("save result"));
-    assert!(common::first_task(&r[2]).contains("hidden-report-tail"));
-    assert!(r[4].get("tools").is_none());
-    assert!(r[4]["input"].to_string().contains("Reformat only"));
-    assert!(
-        !log.contains("hidden-report-tail"),
-        "intermediate report filled the log"
-    );
+    assert!(r[3]["input"].to_string().contains("Saved result"));
+    assert!(r[3]["input"].to_string().contains("save result"));
     assert!(!log.contains("Local command running"));
-    assert!(log.contains("1 milestone planned"));
+    assert!(log.contains("result accepted"));
     assert!(
         !last_screen(&log)
             .lines()
@@ -520,7 +512,45 @@ async fn goal_decline_then_confirm_and_return_to_original_chat() {
 }
 
 #[tokio::test]
-async fn goal_verify_wraps_full_milestone_and_report() {
+async fn goal_accepts_guidance_in_the_pinned_editor() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    let project = dir.join("project");
+    fs::create_dir(&project).unwrap();
+    let p = pty_rows(32);
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "/goal update\r"),
+            ("Run independent", "y\r"),
+            ("waiting-for-steer", "query only\r"),
+            ("result accepted", "\x04"),
+        ],
+    );
+    let wait = r#"echo waiting-for-steer; until test -f "$HOME"/.novi/goals/*/commands.json; do sleep 0.05; done"#;
+    let (out, requests) = run_with(
+        dir,
+        &[],
+        vec![
+            complete(vec![call("wait", wait), call("tail", "touch forbidden")]),
+            goal_signal("completed", "result accepted"),
+        ],
+        |cmd| {
+            cmd.current_dir(&project)
+                .env("TERM", "xterm")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success(), "{log}");
+    assert!(!project.join("forbidden").exists());
+    assert!(requests[1]["input"][0].to_string().contains("query only"));
+}
+
+#[tokio::test]
+async fn goal_shows_multiline_summary() {
     let home = tempdir().unwrap();
     let dir = home.path();
     let project = dir.join("project");
@@ -531,23 +561,13 @@ async fn goal_verify_wraps_full_milestone_and_report() {
         &[
             ("Ask novi anything", "/goal verify\r"),
             ("Run independent", "y\r"),
-            ("audit complete", "\x04"),
+            ("最后一项", "\x04"),
         ],
     );
-    let title = "P0.1 核实 Git 与工程基线。成功执行 git status --short --branch、git rev-parse HEAD、跟踪文件盘点、暂存及未暂存差异检查。\n补查未跟踪文件和测试清单。";
     let summary = "核验结果：已核对分支、提交、暂存和未暂存差异，并检查所有未跟踪文件。\n最后一项：未修改工作区。";
-    let plan = serde_json::json!({"outcome":"plan","summary":"inventory","tasks":[{"title":title,"kind":"verify"}]});
-    let done = serde_json::json!({"outcome":"done","summary":summary});
     let replies = vec![
-        complete(vec![text(&plan.to_string())]),
         complete(vec![call("inspect", "pwd")]),
-        complete(vec![text(&done.to_string())]),
-        complete(vec![
-            serde_json::json!({"type":"function_call","name":"glob","call_id":"audit","arguments":"{\"pattern\":\"*\"}"}),
-        ]),
-        complete(vec![text(
-            r#"{"outcome":"approved","summary":"audit complete"}"#,
-        )]),
+        goal_signal("completed", summary),
     ];
     let (out, _) = run_with(dir, &[], replies, |cmd| {
         cmd.current_dir(project)
@@ -558,18 +578,7 @@ async fn goal_verify_wraps_full_milestone_and_report() {
     .await;
     let frame = last_screen(&reader.join().unwrap());
     assert!(
-        out.status.success() && frame.contains("Verify #1"),
-        "{frame}"
-    );
-    let body: String = frame
-        .lines()
-        .filter_map(|line| line.strip_prefix(" │  "))
-        .collect();
-    for text in [title, summary] {
-        assert!(body.contains(&text.replace('\n', "")), "{frame}");
-    }
-    assert!(
-        frame.contains("│  补查未跟踪文件") && frame.contains("│  最后一项"),
+        out.status.success() && frame.contains("核验结果") && frame.contains("最后一项"),
         "{frame}"
     );
 }
@@ -587,15 +596,12 @@ async fn goal_status_shows_failed_controller_check_and_returns_to_chat() {
             "save",
             "--check",
             "echo check-failed; exit 1",
-            "--max-stagnation",
-            "1",
+            "--max-turns",
+            "2",
         ],
         vec![
-            complete(vec![text(
-                r#"{"outcome":"plan","summary":"plan","tasks":["save"]}"#,
-            )]),
             complete(vec![call("save", "echo ok > result")]),
-            complete(vec![text(r#"{"outcome":"done","summary":"saved"}"#)]),
+            goal_signal("completed", "saved"),
         ],
         |cmd| {
             cmd.current_dir(&project);
@@ -647,8 +653,12 @@ async fn goal_budget_limit_restores_normal_chat() {
     let dir = home.path();
     fs::create_dir(dir.join("project")).unwrap();
     fs::create_dir(dir.join(".novi")).unwrap();
-    fs::write(dir.join(".novi/config.json"), r#"{"max_cost_usd":0.01}"#).unwrap();
-    let p = pty_rows(24);
+    fs::write(
+        dir.join(".novi/config.json"),
+        r#"{"max_cost_usd":0.01,"hooks":{"post_turn":["true"]}}"#,
+    )
+    .unwrap();
+    let p = pty_size(38, 54);
     let reader = interact(
         p.master,
         &[
@@ -674,7 +684,23 @@ async fn goal_budget_limit_restores_normal_chat() {
     )
     .await;
     let log = reader.join().unwrap();
-    assert!(out.status.success() && log.contains("BudgetLimit"), "{log}");
+    let frame = last_screen(&log);
+    assert!(
+        out.status.success() && frame.contains("cost_limit"),
+        "{frame}"
+    );
+    let goal = frame.split_once("/goal test budget\n").unwrap().1;
+    let goal = goal.split_once("max_cost_usd").unwrap().0;
+    assert!(goal.starts_with(" ├─ Goal disables post_turn"), "{frame}");
+    assert!(goal.contains(" │  "), "{frame}");
+    assert!(goal.contains(" · Paused · "), "{frame}");
+    assert!(goal.contains(" ╰─ novi: "), "{frame}");
+    for line in goal.lines().filter(|line| !line.is_empty()) {
+        assert!(
+            line.starts_with(" │") || line.starts_with(" ├─ ") || line.starts_with(" ╰─ "),
+            "{frame}"
+        );
+    }
     assert_eq!(common::first_task(&r[1]), "new question");
     assert!(
         !last_screen(&log)
@@ -704,16 +730,7 @@ async fn goal_blocked_shows_one_actionable_notice_and_preserves_full_reason() {
         "P0-02 当前仓库没有可直接开发的正式前端。\n请确认交付目录。{}\n② 请确认接口来源。",
         "原工程仅作只读参考。".repeat(36)
     );
-    let blocked = serde_json::json!({"outcome":"blocked", "summary":reason});
-    let replies = vec![
-        complete(vec![text(
-            r#"{"outcome":"plan","summary":"plan","tasks":["confirm target"]}"#,
-        )]),
-        complete(vec![text(
-            r#"{"outcome":"blocked","summary":"need target"}"#,
-        )]),
-        complete(vec![text(&blocked.to_string())]),
-    ];
+    let replies = vec![goal_signal("blocked", &reason)];
     let (out, _) = run_with(dir, &[], replies, |cmd| {
         cmd.current_dir(project)
             .env("TERM", "xterm")
@@ -733,7 +750,7 @@ async fn goal_blocked_shows_one_actionable_notice_and_preserves_full_reason() {
     assert_eq!(body, reason.replace('\n', ""), "{frame}");
     assert_eq!(frame.matches("Goal blocked").count(), 1, "{frame}");
     assert!(
-        frame.contains("0/1 done") && frame.contains("3 sessions"),
+        frame.contains("1/1000 requests") && !frame.contains("sessions ·"),
         "{frame}"
     );
     assert!(
@@ -753,12 +770,12 @@ async fn goal_blocked_shows_one_actionable_notice_and_preserves_full_reason() {
         "{frame}"
     );
     assert_eq!(s["status"], "blocked");
-    assert_eq!(s["history"][2]["phase"], "replanner");
-    assert_eq!(s["history"][2]["summary"], reason);
+    assert_eq!(s["requests"], 1);
+    assert_eq!(s["summary"], reason);
 }
 
 #[tokio::test]
-async fn goal_blocked_before_planning_fits_a_small_terminal() {
+async fn goal_blocked_fits_a_small_terminal() {
     let home = tempdir().unwrap();
     let dir = home.path();
     let project = dir.join("project");
@@ -778,13 +795,7 @@ async fn goal_blocked_before_planning_fits_a_small_terminal() {
         "请确认交付范围。\n{}\n② 请确认接口来源。",
         "原工程仅作只读参考。".repeat(20)
     );
-    let blocked = serde_json::json!({"outcome":"blocked", "summary":reason});
-    let replies = vec![
-        complete(vec![text(
-            r#"{"outcome":"blocked","summary":"need scope"}"#,
-        )]),
-        complete(vec![text(&blocked.to_string())]),
-    ];
+    let replies = vec![goal_signal("blocked", &reason)];
     let (out, _) = run_with(dir, &[], replies, |cmd| {
         cmd.current_dir(project)
             .env("TERM", "xterm")
@@ -799,7 +810,7 @@ async fn goal_blocked_before_planning_fits_a_small_terminal() {
         "{frame}"
     );
     assert!(
-        log.contains("2 sessions ·") && !log.contains("0/0 done"),
+        log.contains("1/1000 requests") && !log.contains("0/0 done"),
         "{frame}"
     );
     assert!(log.contains("请确认交付范围。"), "{frame}");
@@ -811,7 +822,7 @@ async fn goal_blocked_before_planning_fits_a_small_terminal() {
 }
 
 #[tokio::test]
-async fn goal_escape_interrupts_worker_and_restores_input() {
+async fn goal_escape_interrupts_execution_and_restores_input() {
     let home = tempdir().unwrap();
     let dir = home.path();
     let project = dir.join("project");
@@ -829,9 +840,6 @@ async fn goal_escape_interrupts_worker_and_restores_input() {
         ],
     );
     let replies = vec![
-        complete(vec![text(
-            r#"{"outcome":"plan","summary":"plan","tasks":["do work"]}"#,
-        )]),
         complete(vec![
             serde_json::json!({"type":"function_call","name":"write","call_id":"save","arguments":"{\"path\":\"result\",\"content\":\"ok\"}"}),
             call("wait", "sleep 30"),
@@ -847,7 +855,7 @@ async fn goal_escape_interrupts_worker_and_restores_input() {
     .await;
     let log = reader.join().unwrap();
     assert!(o.status.success(), "{log}");
-    assert_eq!(common::first_task(&r[2]), "new question");
+    assert_eq!(common::first_task(&r[1]), "new question");
     let at = log.find("End for latest").unwrap();
     let viewed = last_screen(&log[..at + log[at..].find("\x1b[?2026l").unwrap()]);
     let bar = viewed
@@ -857,15 +865,12 @@ async fn goal_escape_interrupts_worker_and_restores_input() {
         .find(|line| line.contains("Goal"))
         .unwrap_or_else(|| panic!("missing pinned goal status: {viewed}"));
     assert!(
-        bar.contains("Worker #1")
-            && bar.contains("0/1 done")
-            && bar.contains("2/32")
-            && bar.contains("$0.02"),
+        bar.contains("Running") && bar.contains("1/1000 requests") && bar.contains("$0.01"),
         "{viewed}"
     );
     assert!(!viewed.contains("enter queues") && !viewed.contains("Local command running"));
     assert!(
-        viewed.contains("do work") && viewed.contains("Esc to interrupt"),
+        viewed.contains("long task") && viewed.contains("Esc to interrupt"),
         "{viewed}"
     );
     assert_eq!(viewed.matches("$0.").count(), 1, "{viewed}");
@@ -882,10 +887,11 @@ async fn goal_escape_interrupts_worker_and_restores_input() {
         .find_map(|e| fs::read(e.path().join("state.json")).ok())
         .unwrap();
     let s = serde_json::from_slice::<serde_json::Value>(&state).unwrap();
-    assert_eq!(s["status"], "interrupted");
+    assert_eq!(s["status"], "paused");
+    assert_eq!(s["needs_ack"], true);
     assert_eq!(
-        s["history"][1]["evidence"]["changed"],
-        serde_json::json!(["result"])
+        fs::read_to_string(dir.join("project/result")).unwrap(),
+        "ok"
     );
 }
 
@@ -5367,6 +5373,32 @@ async fn ctrl_f_can_limit_matches_to_framed_user_messages() {
             .filter(|row| row.contains("定位问题"))
             .all(|row| !row.contains(";48;"))
     );
+}
+
+#[tokio::test]
+async fn ctrl_f_keeps_the_caret_visible_in_small_terminals() {
+    for height in [12, 2] {
+        let home = tempdir().unwrap();
+        let p = pty_size(height, 32);
+        let reader = interact(
+            p.master,
+            &[(
+                "Ask novi anything",
+                "\x06abcdefghijklmnopqrstuv中文👩‍💻\x7f\x03\x04",
+            )],
+        );
+        let (out, _) = run_with(home.path(), &[], vec![], |cmd| {
+            cmd.env("TERM", "xterm")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        })
+        .await;
+        let log = reader.join().unwrap();
+        assert!(out.status.success());
+        assert!(log.contains("uv中文👩‍💻"), "{log:?}");
+        let (_, after_backspace) = log.rsplit_once("Search: ").unwrap();
+        assert!(after_backspace.contains("uv中文\x1b"));
+    }
 }
 
 #[tokio::test]

@@ -192,7 +192,7 @@ impl Group {
             return result;
         }
         let first_running = self.running && self.calls.len() == 1;
-        let mut counts = [0; 10];
+        let mut counts = [0; 13];
         let (mut added, mut removed) = (0usize, 0usize);
         let mut complete = true;
         let mut has_error = false;
@@ -221,15 +221,15 @@ impl Group {
             let running = self.running && latest;
             let interrupted =
                 output.starts_with("[interrupted;") || output.starts_with("[stopped;");
-            let ok = output
-                .lines()
-                .next_back()
-                .is_some_and(|s| s.starts_with("[exit 0,"));
+            let status = output.lines().next_back().unwrap_or_default();
+            let ok = status.starts_with("[exit 0,");
+            let ran = display.name == "bash"
+                && (status.starts_with("[exit ") || status.starts_with("[killed after "));
             let (body, time) = split_exit(output);
             let lines = body.lines();
             let changed = ok && matches!(display.name, "edit" | "write");
             // Once the group has history, only committed calls belong in the summary.
-            if first_running || (!running && (ok || display.name == "bash")) {
+            if first_running || (!running && (ok || ran)) {
                 let (kind, n) = classify(display);
                 counts[kind] += n;
             }
@@ -360,6 +360,9 @@ impl Group {
             ("wrote", "writing", "file", "files"),
             ("viewed", "viewing", "image", "images"),
             ("ran", "running", "command", "commands"),
+            ("created", "creating", "directory", "directories"),
+            ("moved", "moving", "path", "paths"),
+            ("deleted", "deleting", "path", "paths"),
         ]) {
             if n == 0 {
                 continue;
@@ -416,6 +419,9 @@ fn classify(display: &ToolDisplay) -> (usize, usize) {
         "edit" => 6,
         "write" => 7,
         "view_image" => 8,
+        "mkdir" => 10,
+        "move" => 11,
+        "delete" => 12,
         _ => 9,
     };
     if display.name != "bash" {
@@ -465,6 +471,9 @@ mod tests {
         for (name, activity, summary) in [
             ("read", "Reading file", "Read 1 file"),
             ("write", "Writing file", "Wrote 1 file"),
+            ("mkdir", "Creating directory", "Created 1 directory"),
+            ("move", "Moving path", "Moved 1 path"),
+            ("delete", "Deleting path", "Deleted 1 path"),
             ("edit", "Editing file", "Edited 1 file"),
             ("search", "Searching text", "Searched for 1 pattern"),
             (
@@ -573,6 +582,19 @@ mod tests {
         assert!(matches!(diff.tone("\\ No newline at end of file"), Dim));
         assert!(matches!(diff.tone("+++new"), Success));
         assert!(matches!(diff.tone("+ log"), Dim));
+    }
+    #[test]
+    fn rejected_bash_is_not_counted_as_a_run() {
+        let mut group = Group::default();
+        group.push(bash("first"), "[exit 1, 0s]", None);
+        group.push(
+            bash("second"),
+            "tool denied by policy; nothing was run",
+            None,
+        );
+        let summary = group.render(plain(), 80);
+        assert!(summary.contains("Ran 1 command"), "{summary}");
+        assert!(summary.contains("tool denied by policy"));
     }
     #[test]
     fn failed_native_write_never_claims_it_wrote_a_file() {

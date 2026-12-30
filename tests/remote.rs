@@ -336,6 +336,11 @@ async fn ssh_without_remote_novi_uses_python_without_installing_anything() {
             json!({"path":"a 'file'", "content":"$(touch injected)"}),
         ),
         tool("e", "search", json!({"pattern":"second"})),
+        tool(
+            "counts",
+            "search",
+            json!({"pattern":"\\S","mode":"count","path":"demo.py","limit":1}),
+        ),
         tool("f", "glob", json!({"pattern":"**/*.py"})),
         tool("g", "read", json!({"path":".env"})),
         tool(
@@ -378,10 +383,11 @@ async fn ssh_without_remote_novi_uses_python_without_installing_anything() {
         (1, "def first"),
         (2, "+def second"),
         (4, "def second"),
-        (5, "demo.py"),
-        (6, "excluded path"),
-        (7, "exit 1"),
-        (9, "file changed"),
+        (5, "demo.py: 2"),
+        (6, "demo.py"),
+        (7, "excluded path"),
+        (8, "exit 1"),
+        (10, "file changed"),
     ] {
         assert!(outputs[i].contains(needle), "{outputs:?}");
     }

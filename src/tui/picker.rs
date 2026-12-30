@@ -261,24 +261,12 @@ impl Picker {
                 s.to_owned()
             }
         };
-        let mut before = mask(&self.query.text[..self.query.pos]);
-        let room = w.saturating_sub(prefix.width() + 1);
-        if before.width() > room {
-            let mut width = 0;
-            let start = before
-                .grapheme_indices(true)
-                .rev()
-                .take_while(|(_, g)| {
-                    width += g.width();
-                    width <= room
-                })
-                .last()
-                .map_or(before.len(), |p| p.0);
-            before.drain(..start);
-        }
-        let x = prefix.width() + before.width();
-        let tail = mask(&self.query.text[self.query.pos..]);
-        (fit(&format!("{prefix}{before}{tail}"), w - 1), x)
+        field(
+            prefix,
+            &mask(&self.query.text[..self.query.pos]),
+            &mask(&self.query.text[self.query.pos..]),
+            w,
+        )
     }
 
     fn model_lines(&self, ui: Ui, w: usize, h: usize) -> (Vec<String>, usize) {

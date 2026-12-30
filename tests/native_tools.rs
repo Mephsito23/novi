@@ -162,6 +162,27 @@ async fn searches_share_filters_and_ast_ignores_comments() {
     assert!(!results.join("").contains("skip.rs"), "{results:?}");
 }
 
+#[test]
+fn count_limit_bounds_files_not_their_line_counts() {
+    let home = tempdir().unwrap();
+    for file in ["a.txt", "b.txt", "c.txt"] {
+        fs::write(home.path().join(file), "hit hit\nother\nhit\nhit").unwrap();
+    }
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_novi"))
+        .env_clear()
+        .env("HOME", home.path())
+        .current_dir(home.path())
+        .args(["tool", "search", "hit", "--mode", "count", "--limit", "2"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "a.txt: 3\nb.txt: 3\n"
+    );
+    assert_eq!(out.stderr, b"[result limit reached]\n");
+}
+
 #[tokio::test]
 async fn ordered_read_edit_and_write_guard_user_changes() {
     let home = tempdir().unwrap();

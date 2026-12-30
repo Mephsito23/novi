@@ -63,7 +63,13 @@ impl Output {
         Ok(())
     }
     pub fn complete(&self, model: &Model, turn: &Turn) -> io::Result<()> {
-        events::requested(turn.calls.len());
+        // Goal signals are lifecycle decisions, not skipped workspace tools.
+        events::requested(
+            turn.calls
+                .iter()
+                .filter(|&&i| model.goal_anchor.is_none() || turn.items[i]["name"] != "goal")
+                .count(),
+        );
         let safe = || model.redact(bash::redact_output(&turn.reply));
         if crate::acp::active() {
             crate::acp::complete_text(&safe())?;
@@ -105,17 +111,19 @@ impl Output {
     }
 }
 
-pub(super) async fn empty_retry(ui: Ui, attempt: usize) -> Result<()> {
+pub(super) async fn empty_retry(ui: Ui, attempt: usize, limit: usize) -> Result<()> {
+    let delay = Duration::from_millis(200 << attempt.saturating_sub(2).min(5));
+    let wait = delay.as_secs_f64();
     events::emit(
-        json!({"type":"retry","reason":"the model sent an empty reply","status":null,"wait_s":0.2,"attempt":attempt,"max_retries":2,"layer":"empty"}),
+        json!({"type":"retry","reason":"the model sent an empty reply","status":null,"wait_s":wait,"attempt":attempt,"max_retries":limit,"layer":"empty"}),
     )?;
-    let note = format!("Empty reply · retry {attempt}/2 in 0.2s");
+    let note = format!("Empty reply · retry {attempt}/{limit} in {wait}s");
     if tui::active() {
         tui::retry(note);
     } else {
         ui.notice(&note);
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(delay).await;
     Ok(())
 }
 

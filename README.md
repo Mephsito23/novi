@@ -266,7 +266,7 @@ For example, try this prompt in the novi repository.
 
 | Tool | What it does |
 | --- | --- |
-| `search` | Searches for regular expressions or literal text using ripgrep's Rust libraries. Supports file filters, surrounding context, file names, and counts of matching lines. |
+| `search` | Searches for regular expressions or literal text using ripgrep's Rust libraries. Supports file filters, surrounding context, file names, and counts of matching lines. In `count` mode, `limit` caps the number of files, not the count within each file. |
 | `glob` | Matches file names or paths against patterns such as `**/*.rs` using `globset`. |
 | `ast_search` | Matches code structure with ast-grep. For example, the Rust pattern `$X.unwrap()` skips calls inside comments. |
 | `symbols` | Uses Tree-sitter to list declarations, nesting, and line ranges in one file. `offset` starts at 1 and `limit` defaults to 200. |
@@ -345,29 +345,25 @@ Configure your model and credentials in the terminal first. In an Agent Client P
 
 ## Long-running goals
 
-Use `novi goal` for a local foreground task that needs multiple sessions. A read-only planner creates milestones, workers take them one at a time, and a fresh read-only reviewer can reopen work. A normal reply is not a completion signal. Supply explicit acceptance criteria and an optional repeatable `--check` for deterministic verification after each milestone and before final approval.
+`novi goal` runs one local foreground agent in its own persistent session. The agent plans and verifies its own work. Text is progress, not a stop signal. A `goal` call either requests completion or reports a blocker requiring your input. A failed `--check` goes back to the same agent. Without a check, completion is a model claim, not proof that tests passed.
 
 ```sh
 novi goal 'Split the parser without changing the public API; keep all tests passing' \
   --policy "$HOME/worker.json" --check 'cargo test' --max-cost-usd 10
 novi goal status ID --json
+novi goal steer ID 'Keep the public API unchanged' --command-id api-1
+novi goal review ID --command-id review-1
 novi goal pause ID
 novi goal resume ID --policy "$HOME/worker.json" --check 'cargo test'
 ```
 
-Keep `NOVI_HOME` outside the workspace. For example, `worker.json` can contain `{"tools":{"read":"allow","glob":"allow","search":"allow","edit":"allow","write":"allow","bash":"allow"},"bash_commands":["cargo test"]}`. Checks run unsandboxed and may execute project scripts. `novi goal` and `/goal TEXT` allow all tools by default for change tasks. Use them only in trusted projects. To restrict tools, pass `--policy FILE` on both start and resume. `/goal status ID` and `/goal resume ID` work from a local terminal. Goal sessions start without the chat transcript. The foreground process must stay open; a pause takes effect at a session boundary. After an interruption inspect partial changes before using `resume ID --ack-interrupted`.
+Keep `NOVI_HOME` outside the workspace. Example `worker.json`: `{"tools":{"read":"allow","glob":"allow","search":"allow","edit":"allow","write":"allow","bash":"allow"},"bash_commands":["cargo test"]}`. All tools run automatically by default. Bash and checks are **not sandboxed**. Use only trusted projects and repeatable checks. Goal disables `post_turn` hooks. Resume from the same directory and connection with the same project trust, policy file and exact check. Inspect partial effects before `resume ID --ack-interrupted`.
 
-Each milestone has a stable ID. For change tasks, `done` requires recorded file changes. If the goal was already met, `already_satisfied` instead requires no recorded changes for this milestone, a successful native read-only inspection in this session and no unresolved tool failures. The optional `--check` and independent final review still apply. Final approval must be a standalone JSON object, optionally enclosed in a Markdown code fence. Quoted examples in prose require clarification before acceptance.
+In chat, use `/goal TEXT`, `/goal status ID` or `/goal resume ID`. During a goal, type guidance directly, use `/goal pause` or `/goal review`, or press Esc to interrupt. From another terminal, `steer` or `pause` takes effect before the next operation, including within a tool batch. `cancel` interrupts active work. `--review-every N` and `--final-review` enable independent, tool-free reviews that share the budget. They can advise or pause, never approve a goal. For JSONL control, receipts and retry semantics see the [automation guide](docs/automation.md).
 
-Analysis tasks are read-only. Command verification (`verify`) requires a successful authorized Bash command, not an edit. To convert only a blocked analysis milestone, review its scope first, then add `--verify-analysis` to `novi goal resume ID` with the original check and a suitable policy. Bash is **not** sandboxed. Native `read` tracks each attempted path separately. A successful read cannot hide another file’s failure in the same batch. Missing files are recorded without counting as successful evidence or blocking acceptance on their own. In `verify`, a successful corrected or alternative inline Node/Python probe of the same targets can resolve a recognized probe error, including in a later session of that milestone. For a broken inline probe in a compound command, a read-only Replanner can compare the failure with later successful commands and confirm that split checks cover all requirements. Other unresolved failures require a successful retry or a passing controller check. Bash changes are estimated from project file metadata when `glob` is allowed. This does not replace tests.
+`novi goal rm ID --yes` moves an inactive goal and its session to the trash together. To restore both, run `novi sessions restore SID` from the original working directory with the returned session ID.
 
-When a planner, worker or reviewer reports a blocker, an independent read-only **Replanner** session examines the goal, evidence and remaining work. It can propose another approach, move independent work forward, add prerequisites or ask the user to intervene. Deferred milestones keep their original checks and failure evidence. Repeated blockers on the same phase or milestone without progress count toward `--max-stagnation`. Replanning counts toward the session, time and cost limits. Permission restrictions, interruptions and configured limits still apply.
-
-External tools can inspect the latest checkpoint with `novi goal supervisor status ID --json`, request a read-only assessment with `novi goal supervisor review ID --request-id audit-1 --json`, or submit feedback with `novi goal supervisor steer ID 'Prioritize the UI' --request-id ticket-42 --json`. Poll `status ID --request-id ticket-42 --json` under the same `goal supervisor` prefix. Requests are processed at session boundaries, not by the submitting process. See the [automation guide](docs/automation.md) for receipts and retries.
-
-During `/goal`, the footer pins the current phase, milestone progress and session number/limit, with cumulative cost and goal ID when space allows. The plan summary has a one-line preview. Milestone instructions, acceptance results, retry reasons and blocked reports wrap in full in the log. Use Page Up to read earlier lines and End to return to the bottom. Revisit the report with `/goal status ID` and use `/goal resume ID` once the issue is resolved. Use `novi goal status ID --json` in another terminal for full records or `novi goal pause ID` to pause. Esc interrupts immediately.
-
-Defaults: 32 sessions, 7200 active seconds, 3 consecutive stalled attempts or 3 reopenings of a milestone. Goal sessions require at least two model steps. A hard exit can charge up to five extra seconds for an unfinished interval. Use `--max-iterations`, `--max-runtime`, `--max-stagnation` and per-session `--max-turns` to tune them. Time, session count and optional goal cost limits carry across resumes; raise total limits explicitly. Unknown spending blocks further requests under a cost limit. A final request can exceed the cap. Checkpoints in `$NOVI_HOME/goals/ID/state.json` contain sensitive goal text and reports. See [automation](docs/automation.md) for recovery and permissions.
+`--max-turns` (default 1000 or `NOVI_MAX_TURNS`), `--max-runtime` (7200 seconds) and `--max-cost-usd` are totals across resumes. Unknown spending blocks further requests under a cost limit. Tool errors, repeated failed checks and replies without valid actions return to the same session within these limits. If Bash times out or returns no exit code, Novi skips the remaining calls in that batch and asks the agent to inspect partial effects before proceeding. It never automatically replays the command. The former milestone workflow, role reports, supervisor subcommand and per-session limits have been removed.
 
 ## Scripting
 

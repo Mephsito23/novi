@@ -18,6 +18,8 @@ use tempfile::NamedTempFile;
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Info {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
     pub cwd: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<crate::remote::Workspace>,
@@ -168,6 +170,7 @@ impl Info {
         let now = Utc::now();
         Ok(Self {
             id,
+            goal_id: None,
             cwd: Some(env::current_dir()?),
             remote: None,
             acp_mcp_names: Default::default(),
@@ -511,6 +514,15 @@ fn find(id: &str, trash: bool) -> Result<PathBuf> {
     Ok(first)
 }
 
+pub(crate) fn goal_info(id: &str) -> Result<Info> {
+    let dir = root(false)?.join(id);
+    ensure!(
+        valid_id(id) && dir.symlink_metadata()?.is_dir(),
+        "invalid goal session"
+    );
+    Info::load(&dir)
+}
+
 // Keep the on-disk metadata portable. Only the CLI view includes a local path.
 pub fn metadata(info: &Info, trash: bool) -> Result<Value> {
     let mut value = serde_json::to_value(info)?;
@@ -688,11 +700,58 @@ pub(crate) fn try_lock(dir: &Path) -> Result<Option<File>> {
     }
 }
 
+// The session moves first on removal and last on restore. While the records
+// are split, the goal cannot run and GC must keep the session.
+pub(crate) fn trash_goal(goal: &Path, id: &str, sid: &str) -> Result<()> {
+    let source = root(false)?.join(sid);
+    let target = root(true)?.join(sid);
+    let staged = !source.try_exists()?;
+    let dir = if staged { &target } else { &source };
+    ensure!(dir.symlink_metadata()?.is_dir(), "invalid goal session");
+    let _guard = lock(dir)?;
+    let info = Info::load(dir)?;
+    ensure!(
+        info.id == sid && info.goal_id.as_deref() == Some(id),
+        "goal session mismatch"
+    );
+    write(&dir.join("trashed_at"), Utc::now().to_rfc3339().as_bytes())?;
+    if !staged {
+        move_dir(&source, &target)?;
+    }
+    if let Err(e) = move_dir(goal, &target.join(id)) {
+        move_dir(&target, &source).context("partial removal; retry goal rm")?;
+        return Err(e);
+    }
+    Ok(())
+}
+
 pub fn restore(id: &str) -> Result<()> {
     let source = find(id, true)?;
     let _guard = lock(&source)?;
     let info = Info::load(&source)?;
-    move_dir(&source, &root(false)?.join(info.id))
+    let target = root(false)?.join(&info.id);
+    if let Some(id) = &info.goal_id {
+        ensure!(
+            valid_id(id) && !target.try_exists()?,
+            "invalid goal or session already exists"
+        );
+        let archived = source.join(id);
+        let active = crate::agent::goal::root()?.join(id);
+        let dir = if archived.try_exists()? {
+            &archived
+        } else {
+            &active
+        };
+        ensure!(dir.symlink_metadata()?.is_dir(), "invalid goal directory");
+        let _goal = lock(dir)?;
+        let state = crate::agent::goal::State::load(dir)?;
+        ensure!(state.session_id == info.id, "goal session mismatch");
+        if dir == &archived {
+            move_dir(&archived, &active)?;
+        }
+        return move_dir(&source, &target).context("partial restore; retry sessions restore");
+    }
+    move_dir(&source, &target)
 }
 
 fn move_dir(source: &Path, target: &Path) -> Result<()> {
@@ -789,6 +848,7 @@ impl Session {
         skip_busy: bool,
     ) -> Result<(Option<Self>, bool)> {
         let mut rows = list(false, false)?;
+        rows.retain(|row| row.goal_id.is_none());
         if interactive {
             rows.retain(|row| row.interactive != Some(false));
         }
@@ -836,11 +896,19 @@ impl Session {
     }
 
     pub fn trash(&self) -> Result<()> {
+        self.check_standalone()?;
         write(
             &self.transcript.dir.join("trashed_at"),
             Utc::now().to_rfc3339().as_bytes(),
         )?;
         move_dir(&self.transcript.dir, &root(true)?.join(&self.info.id))
+    }
+
+    pub fn check_standalone(&self) -> Result<()> {
+        if let Some(id) = &self.info.goal_id {
+            anyhow::bail!("session belongs to goal {id}; use novi goal resume {id}");
+        }
+        Ok(())
     }
 
     pub fn check_cwd(&self) -> Result<()> {
@@ -872,6 +940,7 @@ impl Session {
     }
 
     pub fn fork(&self, config: Option<&crate::config::Config>) -> Result<Self> {
+        self.check_standalone()?;
         let mut branch = Self::reserve(false)?;
         branch.info = Info {
             id: branch.info.id,
@@ -1591,7 +1660,11 @@ pub fn gc(days: u32, apply: bool) -> Result<()> {
             }
             let Ok(info) = Info::load(&dir) else { continue };
             if trash {
-                if !old(&dir.join("trashed_at")) {
+                if !old(&dir.join("trashed_at"))
+                    || info.goal_id.as_ref().is_some_and(|id| {
+                        !valid_id(id) || !dir.join(id).symlink_metadata().is_ok_and(|m| m.is_dir())
+                    })
+                {
                     continue;
                 }
                 println!("trash/{}", info.id);

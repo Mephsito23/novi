@@ -343,9 +343,6 @@ pub(crate) struct Output {
     notes: String,
     image: Option<String>,
     versions: Versions,
-    // In-process observers pair outcomes with the already redacted arguments by index.
-    #[serde(skip)]
-    reads: Vec<&'static str>,
     #[serde(skip)]
     change: Option<files::Change>,
 }
@@ -563,6 +560,12 @@ pub(crate) async fn worker(raw: &str, image_limit: usize, versions: Versions) ->
     native(request, image_limit, Default::default(), &versions).await
 }
 
+#[derive(Default)]
+struct ToolCompletion {
+    post_hook: Option<Value>,
+    unknown: bool,
+}
+
 impl Agent {
     pub(super) async fn run_tools(
         &mut self,
@@ -570,18 +573,39 @@ impl Agent {
         mut cache: Option<Cache>,
         steered: &[usize],
         remaining: &mut usize,
-    ) -> Result<()> {
-        ensure!(!crate::policy::text_only(), Denied::Policy);
+    ) -> Result<Option<super::goal::Signal>> {
+        let signal = self
+            .goal
+            .as_ref()
+            .and_then(|goal| goal.signal(turn, &self.model));
         self.session.checkpoint(&turn.items, &[], None)?;
         self.acknowledge_steering(steered);
+        if let Some(signal) = signal {
+            return Ok(Some(signal));
+        }
         let mut images = Vec::new();
-        for &index in &turn.calls {
+        let mut warning = None;
+        for (pos, &index) in turn.calls.iter().enumerate() {
+            if let Some(goal) = &self.goal
+                && (warning.is_some() || goal.pending()?)
+            {
+                let reason = if warning.is_some() {
+                    "[not run; previous Bash outcome unknown]"
+                } else {
+                    "[not run; goal control pending]"
+                };
+                for &i in &turn.calls[pos..] {
+                    turn.items.push(json!({"type":"function_call_output","call_id":turn.items[i]["call_id"],"output":reason}));
+                }
+                self.session.checkpoint(&turn.items, &images, None)?;
+                break;
+            }
             let call = &turn.items[index];
             events::boundary().await?;
             events::tool_start(call, &self.model)?;
             events::boundary().await?;
             let display = ToolDisplay::new(call, self.model.config.key.as_deref());
-            let mut post_hook = None;
+            let mut completion = ToolCompletion::default();
             let output = self
                 .invoke(
                     call,
@@ -589,10 +613,18 @@ impl Agent {
                     (&mut cache, remaining),
                     &mut images,
                     &turn.items,
-                    &mut post_hook,
+                    &mut completion,
                 )
                 .await?;
             let output = self.model.redact(output);
+            if self.goal.is_some() && completion.unknown {
+                use crate::style::{fit, single};
+                let command = fit(&single(&display.command), 120);
+                let detail = fit(&single(output.lines().last().unwrap_or_default()), 160);
+                warning = Some(format!(
+                    "Goal continues · Bash outcome unknown · {command} · {detail}"
+                ));
+            }
             if crate::tui::active() {
                 crate::tui::tool(display, &output);
             } else {
@@ -617,7 +649,7 @@ impl Agent {
             // a completed side effect into an unknown one on resume.
             self.session.checkpoint(&turn.items, &images, None)?;
             let delivery = events::tool_end(&output);
-            if let Some(payload) = post_hook {
+            if let Some(payload) = completion.post_hook {
                 crate::extensions::notify(&self.model.config.hooks.post_bash, payload).await;
             }
             delivery?;
@@ -625,7 +657,14 @@ impl Agent {
         // Keep all tool results adjacent, including for Chat and Anthropic.
         turn.items
             .extend(images.into_iter().map(crate::session::image_message));
-        Ok(())
+        if let Some(warning) = warning {
+            crate::tui::notice(&warning, crate::style::Tone::Warn);
+            turn.items.push(crate::transcript::message(
+                "developer",
+                "[harness] Bash outcome unknown. Inspect partial effects and continue safely. Do not assume success and do not replay the command.",
+            ));
+        }
+        Ok(None)
     }
 
     async fn invoke(
@@ -635,7 +674,7 @@ impl Agent {
         cache: (&mut Option<Cache>, &mut usize),
         images: &mut Vec<(String, String)>,
         batch: &[Value],
-        post_hook: &mut Option<Value>,
+        completion: &mut ToolCompletion,
     ) -> Result<String> {
         let name = call["name"].as_str().unwrap_or_default();
         if definition(name).is_none() {
@@ -649,13 +688,19 @@ impl Agent {
             Ok(request) if raw.trim_start().starts_with('{') => request,
             _ => return Ok(format!("{name}: invalid arguments; nothing was run")),
         };
-        ensure!(
-            crate::policy::allows(name)
-                && request.write_path().is_none_or(crate::policy::writable)
-                && !matches!(&request,Request::Move{to,..} if !crate::policy::writable(to))
-                && !matches!(&request,Request::Bash{command,..} if !crate::policy::command_allowed(command)),
-            Denied::Policy
-        );
+        if !crate::policy::allows(name)
+            || request
+                .write_path()
+                .is_some_and(|path| !crate::policy::writable(path))
+            || matches!(&request,Request::Move{to,..} if !crate::policy::writable(to))
+            || matches!(&request,Request::Bash{command,..} if !crate::policy::command_allowed(command))
+        {
+            if self.goal.is_some() {
+                events::tool_denied();
+                return Ok(Denied::Policy.to_string());
+            }
+            return Err(Denied::Policy.into());
+        }
         let (command, timeout) = match &request {
             Request::Bash {
                 command, timeout_s, ..
@@ -735,8 +780,15 @@ impl Agent {
             }
         }
         // Only this call can have side effects if the batch is interrupted.
-        self.session
-            .checkpoint(batch, images, call["call_id"].as_str())?;
+        {
+            let guard = self.goal.as_ref().map(|goal| goal.admit()).transpose()?;
+            if matches!(guard, Some(None)) {
+                events::tool_cancelled();
+                return Ok("[not run; goal control pending]".into());
+            }
+            self.session
+                .checkpoint(batch, images, call["call_id"].as_str())?;
+        }
         events::tool_executing();
         let mut change = match &request {
             Request::Mkdir { .. } => Some("directories_created"),
@@ -780,15 +832,19 @@ impl Agent {
                 .await
             {
                 Ok((text, code, timed_out)) => {
+                    completion.unknown = timed_out || code.is_none();
                     if timed_out {
                         events::tool_timeout();
                     }
                     (text, code)
                 }
-                Err(e) => (
-                    format!("bash: {e}; check for partial effects before retrying"),
-                    None,
-                ),
+                Err(e) => {
+                    completion.unknown = true;
+                    (
+                        format!("bash: {e}; check for partial effects before retrying"),
+                        None,
+                    )
+                }
             }
         } else {
             let run = async {
@@ -844,7 +900,6 @@ impl Agent {
                     {
                         change = None;
                     }
-                    events::read_results(&result.reads);
                     self.versions.extend(result.versions);
                     if let Some(url) = result.image {
                         images.push((
@@ -857,12 +912,8 @@ impl Agent {
                     }
                     (result.text, 0)
                 }
-                Err(err) => {
-                    if let Some(failure) = err.downcast_ref::<files::ReadFailure>() {
-                        events::read_results(&failure.outcomes);
-                    }
-                    (format!("{name}: {err:#}"), 1)
-                }
+                // Local native timeouts happen before plan.commit(), so no change was applied.
+                Err(err) => (format!("{name}: {err:#}"), 1),
             };
             let safe = bash::redact_output(&text);
             (
@@ -880,7 +931,7 @@ impl Agent {
             payload["status"] = json!(output.lines().last());
             payload["exit_code"] = json!(exit_code);
             payload["duration_s"] = json!(started.elapsed().as_secs_f64());
-            *post_hook = Some(payload);
+            completion.post_hook = Some(payload);
         }
         Ok(output)
     }

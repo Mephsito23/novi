@@ -2,41 +2,49 @@
 
 工作台在目标工程目录启动一个 `novi -p` 子进程。把任务交给 Novi，工作台负责持有执行权、保存事件、核对 Git 变更和独立验收。每个工作树同一时间只分配一个写入任务。Novi 的锁针对会话，同一目录可以有多个不同会话。
 
-## 外部监督接口（Supervisor CLI，schema 1）
+## 单会话 Goal（本地前台）
 
-工作台可用 `novi capabilities --json` 检查 `features.goal_supervisor`。在目标的原工作目录、同一个 `NOVI_HOME` 运行以下命令。需要运行 Goal 的进程也使用支持此接口的版本。命令无需模型凭据，不启动或恢复 Goal，也不直接编辑 `state.json`。
+`novi capabilities --json` 的 `features.goal_controls` 列出支持的操作。以下是 Goal 的接口；后文 `-p` 的追加消息和进程内回执规则不适用于 Goal。
 
 ```sh
-novi goal supervisor status "$ID" --json
-novi goal supervisor review "$ID" --request-id audit-01 --json
-printf '%s' '优先完成客户查询，保留原验收要求。' | \
-  novi goal supervisor steer "$ID" --request-id ticket-42 --stdin --json
-novi goal supervisor status "$ID" --request-id ticket-42 --json
+novi goal '完成客户查询，保留原接口' --check 'cargo test' --policy "$NOVI_HOME/worker.json" --json --control
+# 另一终端，在同一目录、同一 NOVI_HOME 下：
+novi goal status "$ID" --json
+novi goal steer "$ID" '优先补订单号测试' --command-id ticket-42 --json
+novi goal status "$ID" --command-id ticket-42 --json
+novi goal review "$ID" --command-id audit-01 --json
+novi goal pause "$ID"
+novi goal resume "$ID" --command-id online-1
+novi goal cancel "$ID"
 ```
 
-- `status` 返回 `schema`、`id`、目标 `status`、`goal`、带 ID 的 `pending` 和 `done`、`sessions`、`max_iterations`、`cost_usd`、最近四轮的 `recent` 及所有回执 `requests`。更早的证据可从 `goal status ID --json` 获取。指定 `--request-id` 时只返回基本标识、目标状态与单条 `request`。未知 ID 报错。
-- `review` 请求独立审查；`steer` 接受一条建议（位置参数或 `--stdin`，UTF-8，最多 8192 字节）。调用方生成每个目标内唯一的 `--request-id`（1–96 个 ASCII 字母、数字、点、下划线或连字符）。同 ID、同类型及相同规范化内容的重试返回同一请求的最新回执；冲突报错。每个目标最多保存 1024 条请求。不要在消息或 ID 中传递凭据；本地收件箱和审查记录按敏感数据管理。
-- 成功退出码 0，`--json` 时 stdout 为单行 JSON；失败非零，诊断在 stderr。投递成功只表示已收件，**不表示已执行纠偏**。目标状态与请求状态分开。首次回执示例：`{"schema":1,"id":"AbCd123456","status":"running","request":{"request_id":"ticket-42","kind":"steer","status":"queued"}}`。
-- 轮询 `request.status`：`queued` 等待处理，`evaluating` 正在评估，`decided` 已保存判断，并附 `session`、`decision`、`summary` 和 `ready`。`continue` 沿用方向，`guide` 给出后续指导，`schedule` 先执行所选待办 ID，`blocked` 需要人工介入。后续会话持续携带最近一次 `guide` 或 `schedule` 的摘要。完成情况仍需检查实际工作与验收证据。
-- 运行进程在会话和检查结束后的安全边界按入队顺序启动独立只读 Supervisor，每次计入正常预算。暂停、阻塞、预算耗尽或中断时请求保留，正常恢复条件不变。中断前未形成决策的请求恢复后可重新评估。终审期间收到请求时先处理再重新终审；已完成目标拒绝新请求。外部反馈是建议，不是授权，不能批准完成、跳过暂缓项、修改原始目标或放宽工具策略。不要把本地 CLI 直接暴露给不可信调用方。
+`--json` 执行流沿用 schema 2，绑定会话后增加 `goal_id`。除通用模型和工具事件外，还会看到 `goal_check_start / goal_check`、`goal_review_start / goal_review`、`goal_status` 和 `control_ack`。检查 `result.goal_status == "completed"` 和进程退出码 0，不能把正文当成成功。非 JSON 模式只把最终完成摘要写入 stdout。控制子命令只投递或查询，不调用模型。
 
-## 多会话目标（本地前台）
+`--control` 需要 `--json`，目标在命令行给出，stdin 每行一条 JSON，不发 task 帧。示例：
 
-如需 Novi 自己调度多个会话，使用 `novi goal '目标及验收标准' [--policy FILE] [--check '固定检查']`。它不是 `-p --json` 事件流。stderr 提示目标 ID、阶段和执行进度；仅全部验收通过后将审查摘要写入 stdout 并以零退出。用 `novi goal status ID --json` 查看最近检查点，`history` 关联各阶段的独立会话 ID、任务、摘要和检查结果。`cost_usd` 为已知累计美元或 `null`，运行中只反映已保存的进度。`novi capabilities --json` 的 `features.goals` 表示支持此入口。
+```jsonl
+{"type":"status"}
+{"type":"steer","command_id":"s1","text":"不要扩展到结算模块"}
+{"type":"review","command_id":"r1"}
+{"type":"pause","command_id":"p1"}
+{"type":"resume","command_id":"p2"}
+{"type":"cancel","command_id":"c1"}
+```
 
-- `pending` 和 `done` 仍是标题列表；`milestones` 包含稳定的 `id`、`kind`、变更标记和退回次数。审查可以引用完成项的 ID 改名退回，退回后移回待办，需要重新验收。旧版纯标题检查点按修改任务读取。`history` 将模型摘要 `summary` 与控制器验收错误 `check_error`、实际检查结果 `check_passed` 分开记录。`evidence` 包含成功/失败计数、最多 64 个变更路径、最近 12 个操作及未解决的失败。每个新会话获取成功的规划基线、有限长度的决策及失败摘要和最近四轮记录。新会话的首次检查点保留继承的失败。检查点按操作保存全部未解决项，传给模型时每条历史记录最多展示 16 项，其余数量记作 `more_failures`。
-- 规划、分析类里程碑和审查仅允许策略内的只读原生工具，关闭会话钩子。修改类里程碑默认可自动执行全部工具。使用 `--policy FILE` 时，策略必须至少允许一个只读工具，并允许指定的 `--check` 命令（如有）。检查超时为 600 秒。控制器直接执行这条用户命令，不接受模型生成的检查命令，也不经过 Agent 工具钩子；请只使用可信、无破坏性、可重复的检查。修改任务报告 `done` 必须有本里程碑内的变更证据；原生操作取工具事件，Bash 在允许 `glob` 时比对可发现文件的大小和修改时间，跳过隐藏文件、被 `.gitignore` 排除的文件和常见构建目录。Bash 已返回退出码后，即使后续模型请求失败，控制器也会比较快照并保存已发现的变更。强制终止进程可能来不及比较。元数据变化不能证明代码正确，只有 Bash 写权限却不允许 `glob` 的策略请改用原生写操作。未传 `--check` 时不保证测试通过。
-- 仅修改类里程碑可报告 `already_satisfied`，表示需求原本就已满足。要求该里程碑没有变更记录、本次执行会话有成功的原生只读工具调用（`evidence.inspected`），且没有未解决的失败。单独的 Bash 成功或 `--check` 通过不能替代这些条件。仍执行指定的 `--check` 并由独立审查会话决定最终是否批准；可在 `history[].outcome` 区分这一结果与 `done`。
-- 原生 `read` 按实际尝试的路径记录结果。部分成功的批次在 `evidence.succeeded` 和 `evidence.failed` 各计一次。受限、二进制或超限文件会留下未解决记录，成功重读对应路径后清除，可以单独重读。`missing_reads` 记录最多 16 条文件缺失信息。这些探测不计为成功证据，也不会作为 `unresolved` 强制重试。任务仍需其他成功证据，缺少必需输入时应报告 `blocked`。旧检查点中无路径、无错误类型的批量 `read` 标记，仅在只读分析已有一轮成功调用且无新增失败后停止继承，历史记录保留。
-- `verify` 支持在同一里程碑中修正或替换探测脚本。自动匹配仅识别独立的 Node/Python 内联脚本因调用、类型或语法错误而退出 1 的情况。控制器从脚本语法树提取明确的文件、程序名称，或带执行权限检查的软件包清单；后续探测必须覆盖原目标、实际执行且退出 0。报告 `done` 时若未记录工作区改动且指定的 `--check` 没有失败，`evidence.reverified` 记录原失败和替代命令的指纹对应关系，保留 `failed` 计数和原始历史。跨会话时从原会话日志核对失败命令及结果，新会话仍须实际复验。不会重放原命令。无法确认目标、原始记录不可用、测试断言失败等情况仍需成功重试对应操作或通过授权检查。目标匹配不能证明任意脚本语义等价，关键验收请指定 `--check`。
-- `verify` 中无法自动拆解的 Node/Python 内联诊断（如 `set -eu` 下的脚本及后续命令）出现可识别的脚本错误时，若没有指定 `--check`、未记录工作区变更、未解决项都是此类失败且失败后有本轮实际退出 0 的命令，`done` 会进入 `disputed`，由紧接着的只读 Replanner 独立核对。模型必须检查所有子命令（包括提前退出未执行的部分），成功使用原生只读检查，并以 `reverified` 引用足以覆盖原要求的成功命令编号。`history[].citations` 保存对应命令指纹，原失败不改写。复核上下文最多含 4 条失败、8 条后续成功，命令最多 4096 字节，输出片段最多 2048；检查点不保存这些命令和输出正文。暂停或更换进程后不能凭上次的成功直接通过。若一轮成功核查仍只继承旧失败且停滞预算有余，Replanner 可提出新方案或调度独立工作；缺少复核证据时不能免除失败。最终仍须独立终审。
-- 终审 `approved` 和 `replanner` 决策必须是单独的 JSON 对象，可以使用完整的 Markdown JSON 代码围栏。带有额外说明的批准报告须先修正格式，以免把示例或引用当成最终决定。其他报告允许单个 JSON 对象外带代码围栏或说明。报告格式不合要求时，控制器先保存原会话的脱敏回答摘要和解析原因；若预算允许，在同一会话请求一次纯文本格式修正，不执行工具或钩子。这步计入 `--max-turns`、时间和费用，不占新会话。修正结果仍须通过证据和验收检查；仍无效时计一次停滞。有效的 `blocked` 报告不触发格式修正。
-- 规划、执行或终审报告 `blocked` 时，控制器保存现场，启动独立的只读 `replanner` 会话。即使还没有计划或只剩一个任务，也由模型结合原始目标、规划基线、待办和已完成项、历史决策、阻塞报告及工具证据判断。它可以只读检查项目，不能执行 Bash、修改文件或批准整个目标。旧版因 `blocked` 报告停止的目标在普通恢复时也先走这一步。
-- `replanner` 可用 `resume` 给原阶段新的解决方案，或用 `blocked` 说明必须人工介入的原因和恢复条件。有待办时还可用 `schedule` 按 `ready` 中的 ID 顺序先执行选定工作，或用 `prepare` 在当前项前插入同类型或只读分析类前置任务。未选任务保留，暂缓不算完成；`milestones[].deferred_at` 是原阻塞会话序号（从 1 开始）。再次排到暂缓项时，决策会话会重新拿到原报告。恢复执行时，若该里程碑上一次未完成的同类会话已不在最近四轮内，控制器会另附其摘要和受限的工具证据。重排不会清除未解决失败、改变里程碑类型或跳过 `--check` 与终审。
-- 需要 Git、Node 或测试命令的核查可规划为 `verify`，工具仅限策略允许的原生只读工具与 Bash。必须有本次会话的成功 Bash 证据，不能用文件读取代替；不要求文件改动。Bash 可以写文件，**不是只读沙箱**，建议用 `--policy FILE` 的 `bash_commands` 精确限定命令。使用 `novi goal status ID --json` 查看 `history` 最近阶段及 `milestones` 中当前待办的 `kind`。仅当状态为 `blocked` 且首项待办为 `analysis` 时，可用 `novi goal resume ID --verify-analysis --policy FILE` 显式将这一项改为 `verify`；如有 `--check` 须原样重传。普通恢复不改变任务类型，规划和最终审查始终不能直接调用 Bash。新版检查点含 `verify` 时请使用新版 Novi 恢复。
-- 每次规划、执行、阻塞决策和审查都计入 `--max-iterations`。`--max-turns`（或 `NOVI_MAX_TURNS`）至少为 2。步数耗尽时下一会话继承工作记录，产生变更且没有未解决失败的重试不算停滞。首次阻塞允许独立决策；在取得进展前，同一阶段或里程碑再次阻塞会计入停滞，换方案或重排本身不算进展。无效报告、无进展重试或检查失败也计入连续停滞次数；同一 ID 的退回次数单独受 `--max-stagnation` 限制。暂停不清零，人工处理 `blocked` 后恢复才重置。达到 `--max-stagnation` 或需要用户决策时 `blocked`，处理阻塞后手动恢复。达到总会话数或费用限制时 `budget_limit`。`--max-cost-usd` 限制整个目标；配置中的 `max_cost_usd` 仍按单个会话执行。
-- 从另一终端执行 `novi goal pause ID` 请求在当前会话及检查后暂停，查询 `paused` 确认；如果已结束以最终状态为准。`novi goal resume ID` 在原目录、原连接开始新会话。恢复时不继承工具策略，需要限制工具时请重新传入 `--policy FILE`。原有 `--check` 必须逐字重传。需要覆盖默认模型或信任项目指令时重新指定 `--model`、`--trust-project`。恢复时的预算参数指定新的**总额**，不清零。
-- Ctrl-C、SIGTERM（Unix）、总时限或工具结果未知会中断。收到 `interrupted` 先检查工作树、关联会话和外部操作，确定可继续后才在恢复命令追加 `--ack-interrupted`。`runtime.json` 每 5 秒预留下一时间片，正常停止按实耗结算，硬退出时按最后预留值计算，不计离线时间。旧检查点无预留记录且异常退出时视为用完时限。硬退出时历史费用可能无法确认，启用费用上限的目标无法继续；总时限中断还需提高 `--max-runtime`。不会自动撤销已写入的文件。
+- 指令使用目标内唯一的 `command_id`（1–96 个 ASCII 字母、数字、点、下划线或连字符）；CLI 可省略并自动生成。相同 ID 和内容返回已知回执，冲突拒绝。每个目标的 `steer` 和 `review` 合计最多 1024 条，单条指导最多 8192 字节，累计最多 32768 字节。`pause`、`resume` 和 `cancel` 独立于此限额，同一种状态变更一次只接受一条待处理指令。不要传入凭据。`queued` 表示已保存，`applied` 表示已写入指导、保存状态或完成审查决策，**不保证模型已按建议完成修改**。无效指令收到 `rejected` 或 CLI 非零退出。Goal 会拒绝格式错误、非 UTF-8 或超过 256 KiB 的单行并继续处理下一行。
+- `steer` 或 `pause` 会唤醒网络错误或空响应后的重试等待。执行中的操作不会撤销，尚未开始的同批调用标为未执行。已接收控制会使在途完成申请失效。已完成目标不再接收新指令。`cancel` 尝试中断在途操作，不回滚文件。
+- 保持控制通道打开，等 `paused` 后再发 `resume`。跨终端在线恢复使用 `--command-id`。每条在线恢复指令只对应入队时的暂停，执行时已过期则返回 `expired`。未启用双向控制或暂停时遇到 EOF，前台执行保存暂停状态并非零退出。离线恢复使用 `novi goal resume ID`（不带 `--command-id`），重传原 `--check`、`--policy` 与项目信任设置。`steer` 和 `review` 也可在离线时投递。
+- `goal status ID --json` 提供 `id`、`session_id`、`status`、`reason`、`requests`、`elapsed`、`cost_usd`、`check_passed`、`summary` 和 `receipts` 等检查点字段。`blocked` 表示模型明确请求用户介入；`paused` 需查看原因。`needs_ack` 为真时，检查工作树和外部副作用后才能添加 `--ack-interrupted`。只能通过 Goal 入口恢复绑定会话。
+
+用 `novi goal rm ID --yes --json` 将已停止的目标和专属会话一起移入回收站。命令返回 `session_id`，可在原工作目录用 `novi sessions restore SID` 一起还原。在线暂停仍占用执行锁，需先断开控制通道并等待前台退出。移动中断后可重试原命令。回收站受 `novi gc` 的清理规则约束。
+
+### 验收与预算
+
+- `--check` 在每次有效完成申请时执行用户原样指定的 Bash 命令，最长 600 秒且受剩余总时限约束。`worker.json` 必须允许该命令，例如 `{"tools":{"read":"allow","edit":"allow","bash":"allow"},"bash_commands":["cargo test"]}`。命令不经过工具钩子，Goal 禁用 `post_turn`。Bash **没有沙箱**，只用可信且可重复执行的检查。未指定检查时不保证测试通过。
+- 工具出错或被策略拒绝时，原会话收到失败或未执行结果。Bash 超时、执行异常或无退出码时，保留真实结果，跳过同批后续调用，提示模型核对部分改动后继续。运行时不自动重放命令。进程被强制中断后仍须核对现场再恢复。
+- `--check` 失败、超时或执行异常都会拒绝本次完成申请并反馈原会话。`goal_check` 事件在结果未知时返回 `passed: false` 和 `exit_code: null`。只有新的完成申请才会再次检查。检查失败、无有效动作或空响应即使连续出现 3 次也会在预算内继续。连续收到空响应时，重试间隔会逐步延长。
+- `--final-review` 要求完成前进行独立审查；`--review-every N` 按主步骤周期触发。审查没有工具，仅接收目标、指导、近期活动和检查摘要，返回继续、纠偏或暂停。周期审查失败会告警。强制终审不可用时拒绝当前完成申请并反馈原会话。重复纠偏不触发暂停，审查明确返回 `pause` 时仍会暂停。审查共享目标预算，`--max-reviews` 默认总额 10 次，恢复时可提高。开启强制终审后为其预留一次审查名额。若恢复时新增终审要求，已排队的审查不能占用该名额；名额不足时保留队列并暂停，可调高 `--max-reviews` 后恢复。周期审查还会为下一次主请求和所需终审留出请求次数。
+- `--max-turns` 默认使用 `NOVI_MAX_TURNS` 或 1000，包含重试、压缩、缓存续期和审查。`--max-runtime` 默认 7200 秒，在线暂停计时、离线不计时；硬退出按预留时间片计，可能多计 5 秒。`--max-cost-usd` 与配置上限取更严格者。恢复时只能调整总额，已用量不清零。费用未知时有费用上限的目标不能继续；最后一次请求可能超过上限。
 - `NOVI_HOME` 使用工程外独占目录。锁仅在同一 `NOVI_HOME` 内协调同项目的长任务，普通会话或外部进程不会被阻止。不要并发写入。状态文件含任务和工作摘要，不要接受来自仓库的替代文件。没有后台守护进程。
 
 ## 首次接入

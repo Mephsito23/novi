@@ -266,7 +266,7 @@ novi 内置 11 个在进程内运行的工具，无需另装 `rg`、`fd` 或 `as
 
 | 工具 | 用法 |
 | --- | --- |
-| `search` | 使用 ripgrep 的 Rust 库搜索正则或字面量。支持文件过滤、上下文、文件名和匹配行计数 |
+| `search` | 使用 ripgrep 的 Rust 库搜索正则或字面量。支持文件过滤、上下文、文件名和匹配行计数。`count` 模式下，`limit` 限制返回的文件数，不截断单个文件的匹配行数 |
 | `glob` | 用 `globset` 匹配文件名或路径，支持 `**/*.rs` 等模式 |
 | `ast_search` | 用 ast-grep 匹配代码结构，例如 Rust 的 `$X.unwrap()`，不匹配注释中的同名调用 |
 | `symbols` | 用 Tree-sitter 列出单个文件的声明名称、层级及起止行号。`offset` 从第 1 个符号开始，`limit` 默认 200 |
@@ -345,29 +345,25 @@ novi mcp tools demo  # 查看工具列表，将 demo 换成已配置的服务名
 
 ## 长任务模式
 
-`novi goal` 在本地前台持续运行。只读规划会话先拆分里程碑，执行会话逐项完成，最后由全新的只读会话审查，可退回补做。普通回复不代表整体完成。建议在目标里写清兼容性和验收标准，并用 `--check` 指定可重复执行的检查，每个里程碑和最终批准前都会执行。
+`novi goal` 用一个独立的本地前台会话持续推进目标。模型自主规划并验证，普通文本只表示进度。模型单独调用 `goal` 申请完成或说明需要用户介入的阻碍。用户指定的 `--check` 失败后，原会话继续修复。未指定检查时，完成声明不代表测试通过。
 
 ```sh
 novi goal '拆分解析模块，保持公共 API 兼容，所有测试通过' \
   --policy "$HOME/worker.json" --check 'cargo test' --max-cost-usd 10
 novi goal status ID --json
+novi goal steer ID '保持公共 API 不变' --command-id api-1
+novi goal review ID --command-id review-1
 novi goal pause ID
 novi goal resume ID --policy "$HOME/worker.json" --check 'cargo test'
 ```
 
-`NOVI_HOME` 必须在工作目录外。`worker.json` 示例：`{"tools":{"read":"allow","glob":"allow","search":"allow","edit":"allow","write":"allow","bash":"allow"},"bash_commands":["cargo test"]}`。检查没有沙箱，可能运行项目脚本。`novi goal` 和 `/goal 目标描述` 默认允许修改任务自动执行所有工具，仅用于可信项目。需要限制工具时，启动和恢复都要传入 `--policy FILE`。本地终端也可用 `/goal status ID`、`/goal resume ID`。长任务不继承聊天记录。保持前台进程运行，暂停在会话边界生效。中断后先核对已产生的改动，再用 `resume ID --ack-interrupted`。
+`NOVI_HOME` 必须在工作目录外。`worker.json` 示例：`{"tools":{"read":"allow","glob":"allow","search":"allow","edit":"allow","write":"allow","bash":"allow"},"bash_commands":["cargo test"]}`。默认自动执行所有工具，Bash 和验收命令**没有沙箱**，只用于可信项目，检查必须可重复运行。Goal 禁用 `post_turn` 钩子。恢复时使用相同的目录、连接、项目信任、策略文件和原样的验收命令。中断后核对已产生的改动再用 `resume ID --ack-interrupted`。
 
-里程碑由控制器分配 ID。修改类里程碑报告 `done` 必须有文件变更记录。若目标原本就已满足，可以报告 `already_satisfied`：本里程碑没有变更记录，本次会话有成功的原生只读检查，且没有未解决的工具失败。仍须通过用户指定的 `--check`（如有）和独立终审。终审批准必须使用独立的 JSON 对象，可加完整的 Markdown 代码围栏。正文中引用的批准示例需要先澄清，不能直接通过验收。
+聊天中使用 `/goal 目标描述`、`/goal status ID`、`/goal resume ID`。运行时输入普通文字即可纠偏，`/goal pause` 暂停，`/goal review` 请求审查，Esc 中断。在另一终端发出 `steer` 或 `pause`，下一次操作前生效，包括同批工具之间。`cancel` 中断执行。`--review-every N` 和 `--final-review` 可启用共享预算的独立审查，审查不能执行工具或批准目标。JSONL 双向控制及回执见[自动化调用指南](docs/automation.md)。
 
-分析类里程碑只允许只读工具。命令验证类（`verify`）必须成功执行授权的 Bash 命令，不要求修改文件。如当前分析任务因需要命令而阻塞，先核对任务范围，再在 `novi goal resume ID` 后追加 `--verify-analysis`，并提供合适的策略和原验收命令。Bash **没有沙箱**。原生 `read` 按实际尝试的路径记录结果，同批次中的成功读取不会掩盖其他文件的失败。缺失路径会单独记录，不计为成功，也不会单独阻止验收。`verify` 中可识别的 Node/Python 内联探测脚本出错后，同一里程碑中成功复验相同目标的修正脚本或替代探测可以解除该失败，包括在后续会话中复验。复合命令中的探测脚本出错后，若拆分复验无法自动匹配，独立只读 Replanner 可核对原始失败与后续实际成功的命令，并在覆盖全部要求时确认复验。其他未解决的工具失败需要成功重试或通过控制器检查。允许 `glob` 时，Bash 的变更根据项目文件元数据估算，不能替代测试。
+`novi goal rm ID --yes` 将已停止的目标和专属会话一起移入回收站。使用返回的会话 ID 在原工作目录执行 `novi sessions restore SID` 可一起还原。
 
-规划、执行或终审会话报告阻塞时，独立的只读 **Replanner** 会话会结合原始目标、执行证据和剩余任务，判断是换方案继续、先做独立工作、补充前置任务，还是请用户介入。暂缓项保留原验收条件和失败证据。同一阶段或里程碑无进展地再次阻塞，会计入 `--max-stagnation`。决策会话计入会话数、时间和费用，不能绕过权限、中断或配置的上限。
-
-外部系统可用 `novi goal supervisor status ID --json` 读取监督上下文，`novi goal supervisor review ID --request-id audit-1 --json` 请求独立审查，或 `novi goal supervisor steer ID '优先推进客户查询' --request-id ticket-42 --json` 提交纠偏建议。运行中的目标在会话边界处理请求；用 `novi goal supervisor status ID --request-id ticket-42 --json` 查询单条回执。详见[自动化调用指南](docs/automation.md)。
-
-交互执行 `/goal` 时，底栏固定显示阶段、里程碑进度、当前会话序号与上限，空间足够时还显示累计费用和目标 ID。规划摘要只显示一行预览。日志中的里程碑要求、验收结果、重试原因和阻塞报告会完整换行显示。超出一屏可用 Page Up 向上翻阅、End 返回底部。用 `/goal status ID` 重新查看，解决阻塞后用 `/goal resume ID` 继续。在另一终端用 `novi goal status ID --json` 查看完整记录，或用 `novi goal pause ID` 请求暂停；Esc 会立即中断。
-
-默认最多 32 个会话、7200 秒运行时间、连续 3 次无进展或同一里程碑被退回 3 次。长任务每个会话至少需要 2 个模型步骤。进程被强制结束时按最后预留的时间片保守计时，可能多计最多 5 秒。可用 `--max-iterations`、`--max-runtime`、`--max-stagnation` 及单会话 `--max-turns` 调整。恢复沿用已消耗的时间、会话数和费用，增加额度需显式提高总上限。启用费用上限时，费用未知会阻止继续请求；最后一次请求可能超出额度。`$NOVI_HOME/goals/ID/state.json` 保存目标和工作记录，按敏感数据管理。详见[自动化调用指南](docs/automation.md)。
+`--max-turns`（默认 1000 或 `NOVI_MAX_TURNS`）、`--max-runtime`（默认 7200 秒）和 `--max-cost-usd` 按整个目标累计，跨进程恢复不清零。费用未知且有上限时停止请求。在预算内，工具出错、连续验收失败或连续无有效动作时，原会话继续推进。Bash 超时或没有返回退出码时，Novi 跳过同批剩余调用，提示模型核对已产生的改动后继续，不自动重放命令。原里程碑编排、角色报告、监督子命令和按会话计步的方式已移除。
 
 ## 脚本调用
 

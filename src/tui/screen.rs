@@ -569,7 +569,7 @@ impl Screen {
             partial: String::new(),
             rows: VecDeque::new(),
             width: 0,
-            tool_width: crate::style::size().0,
+            tool_width: crate::style::size().0.max(5),
             offset: 0,
             reading_window: false,
             last: Vec::new(),
@@ -760,8 +760,12 @@ impl Screen {
         self.ui = ui;
         if self.light != ui.light() {
             self.light = ui.light();
-            for line in &mut self.log {
-                crate::style::recolor(line, self.light);
+            for (i, line) in self.log.iter_mut().enumerate() {
+                if let Some(Message::Reply(raw)) = self.messages.get(&i) {
+                    *line = crate::markdown::render(ui, raw, self.tool_width);
+                } else {
+                    crate::style::recolor(line, self.light);
+                }
             }
             // Syntax colors come from the active highlighter theme, not Ui::paint.
             for g in self
@@ -864,15 +868,7 @@ impl Screen {
             "{}\n",
             self.ui.paint(crate::style::Tone::Rule, " │")
         ));
-        let rendered = crate::markdown::render(
-            self.ui,
-            &raw,
-            if self.width == 0 {
-                crate::style::size().0
-            } else {
-                self.width
-            },
-        );
+        let rendered = crate::markdown::render(self.ui, &raw, self.tool_width);
         self.push(rendered, Some(Message::Reply(raw)));
         self.trim_log();
     }
@@ -1056,6 +1052,25 @@ impl Screen {
         self.width = 0;
         self.dirty = true;
         out.flush()
+    }
+    pub fn search_footer(&self, footer: &crate::ui::Footer, width: usize) -> String {
+        let empty = self.find.as_deref().is_none_or(str::is_empty);
+        let notice = if empty && !self.user_only {
+            "Tab your messages · Type to find · Esc close".into()
+        } else {
+            let tab = if self.user_only {
+                "all"
+            } else {
+                "your messages"
+            };
+            let unit = if empty { "messages" } else { "matches" };
+            format!(
+                "{} of {} {unit} · Tab {tab} · ↑ older · ↓ newer · Esc close",
+                self.matches.saturating_sub(self.hit),
+                self.matches
+            )
+        };
+        footer.layout(self.ui, width, false, Some(&notice), false).0
     }
     pub fn find_step(&mut self, older: bool) {
         self.navigating = true;
@@ -1468,6 +1483,7 @@ impl Screen {
         search_footer: Option<&crate::ui::Footer>,
     ) -> io::Result<()> {
         let height = height.max(1);
+        let search_footer = search_footer.filter(|_| editor.len() <= height);
         if editor.len() > height {
             let skip = (y + 1).saturating_sub(height);
             editor.drain(..skip);
@@ -1513,9 +1529,12 @@ impl Screen {
             }
             if self.width != width {
                 self.width = width;
-                for (&at, message) in &self.messages {
-                    if let Message::Reply(raw) = message {
-                        self.log[at] = crate::markdown::render(self.ui, raw, width);
+                // Tool toggles invalidate row positions, not Markdown or syntax highlighting.
+                if self.tool_width != width {
+                    for (&at, message) in &self.messages {
+                        if let Message::Reply(raw) = message {
+                            self.log[at] = crate::markdown::render(self.ui, raw, width);
+                        }
                     }
                 }
                 self.rows.clear();
@@ -1680,22 +1699,7 @@ impl Screen {
                     self.anchor_hit = None;
                 }
                 if let (Some(footer), Some(hint)) = (search_footer, editor.last_mut()) {
-                    let tab = if self.user_only {
-                        "all"
-                    } else {
-                        "your messages"
-                    };
-                    let unit = if query.is_empty() {
-                        "messages"
-                    } else {
-                        "matches"
-                    };
-                    let notice = format!(
-                        "{} of {} {unit} · Tab {tab} · ↑ older · ↓ newer · Esc close",
-                        self.matches.saturating_sub(self.hit),
-                        self.matches
-                    );
-                    *hint = footer.layout(self.ui, width, false, Some(&notice), false).0;
+                    *hint = self.search_footer(footer, width);
                 }
             }
             self.offset = self.offset.min(len.saturating_sub(available));

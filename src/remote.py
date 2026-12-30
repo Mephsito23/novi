@@ -259,8 +259,10 @@ def search(tool, args):
                 if not regex.search(body):
                     continue
                 hits += 1
+                if mode == 'count':
+                    continue
                 count += 1
-                if hits == 1 and mode != 'count':
+                if hits == 1:
                     result += str(path) + '\n'
                 if mode == 'files':
                     break
@@ -271,6 +273,7 @@ def search(tool, args):
                 if count >= limit or len(result) >= 80000:
                     break
             if hits and mode == 'count':
+                count += 1
                 result += f'{path}: {hits}\n'
         if count >= limit or len(result) >= 80000:
             return result[:80000] + '\n[result limit reached]\n'

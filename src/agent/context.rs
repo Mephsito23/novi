@@ -103,6 +103,19 @@ impl Agent {
         }
     }
 
+    fn context_key(&self) -> std::borrow::Cow<'_, str> {
+        match &self.model.goal_anchor {
+            Some(anchor) => format!(
+                "{}\n{}\n{}",
+                self.model.instructions,
+                super::goal::spec(),
+                anchor
+            )
+            .into(),
+            None => self.model.instructions.as_str().into(),
+        }
+    }
+
     pub(super) fn record_context(
         &mut self,
         used: u64,
@@ -123,7 +136,7 @@ impl Agent {
         self.session.info.compaction_usage = (used > 0).then(|| {
             compaction::Usage::new(
                 &self.model.config.model,
-                &self.model.instructions,
+                &self.context_key(),
                 replacement.unwrap_or_else(|| self.session.transcript.items()),
                 used,
             )
@@ -147,7 +160,7 @@ impl Agent {
                 "≈{}",
                 compaction::context_tokens(
                     &self.model.config.model,
-                    &self.model.instructions,
+                    &self.context_key(),
                     &items,
                     None
                 )
@@ -166,7 +179,7 @@ impl Agent {
     fn context_tokens(&self) -> u64 {
         compaction::context_tokens(
             &self.model.config.model,
-            &self.model.instructions,
+            &self.context_key(),
             self.session.transcript.items(),
             self.session.info.compaction_usage.as_ref(),
         )
@@ -221,13 +234,27 @@ impl Agent {
         let mut parts = Vec::new();
         let mut prompts = plan.prompts.into_iter();
         while let Some(prompt) = prompts.next() {
+            if let Some(goal) = &self.goal
+                && goal.pending()?
+            {
+                events::compaction_end(Some("goal control pending"))?;
+                return Ok(None);
+            }
             self.check_budget()?;
             let cap = prompt.cap(self.model.config.context_window);
             *remaining -= 1;
+            if self.goal.is_some() {
+                self.session.info.turns = self.session.info.turns.saturating_add(1);
+            }
             self.model.config.authorize().await?;
             let extra = (*remaining).saturating_sub(prompts.len() + 1);
             let mut retries_left = extra;
-            let request = self.model.summarize(prompt.input, cap, &mut retries_left);
+            let request = self.session.info.request_with_retries(
+                &self.session.transcript.dir,
+                self.goal.as_deref(),
+                &mut retries_left,
+                async |budget| self.model.summarize(prompt.input, cap, budget).await,
+            );
             let result = self
                 .ui
                 .activity(if interactive {
@@ -235,13 +262,16 @@ impl Agent {
                 } else {
                     "Compacting context"
                 })
-                .wait(
-                    self.session
-                        .info
-                        .during_request(&self.session.transcript.dir, request),
-                )
+                .wait(request)
                 .await;
             *remaining -= extra - retries_left;
+            if result
+                .as_ref()
+                .is_err_and(|e| e.is::<crate::model::RetryDeferred>())
+            {
+                events::compaction_end(Some("goal control pending"))?;
+                return Ok(None);
+            }
             if let Ok(response) = &result {
                 self.account(&response.usage);
                 self.session.save_info()?;
@@ -299,7 +329,7 @@ impl Agent {
         let archive = self.session.transcript.archive()?;
         let after = compaction::context_tokens(
             &self.model.config.model,
-            &self.model.instructions,
+            &self.context_key(),
             &replacement,
             None,
         );

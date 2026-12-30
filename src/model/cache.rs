@@ -90,6 +90,9 @@ impl Cache {
             }
             cache.since = Instant::now();
             *remaining -= 1;
+            if session.info.goal_id.is_some() {
+                session.info.turns = session.info.turns.saturating_add(1);
+            }
             let refreshed = tokio::select! {biased;
                 result=&mut command=>{*slot=None;return result},
                 usage=session.info.during_request(&session.transcript.dir, cache.refresh(model))=>usage

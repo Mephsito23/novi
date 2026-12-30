@@ -106,7 +106,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Run a persistent, multi-session goal or inspect a checkpoint
+    /// Run a persistent single-session goal, inspect progress or send controls
     Goal(goal::Options),
     /// List or manage saved sessions locally, without calling a model
     Sessions(Sessions),
@@ -1113,7 +1113,8 @@ pub async fn run() -> Result<()> {
         .args_conflicts_with_subcommands(print)
         .get_matches();
     let mut args = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
-    let json = args.command.is_none() && args.print && args.task_json;
+    let goal_stream = matches!(&args.command,Some(Command::Goal(g)) if g.stream());
+    let json = goal_stream || args.command.is_none() && args.print && args.task_json;
     // The task stream and sessions check have their own terminal error records.
     let query_json = matches!(
         &args.command,
@@ -1138,6 +1139,11 @@ pub async fn run() -> Result<()> {
     let mut options = std::mem::take(&mut args.automation);
     let task_frame = options.control && (args.task.is_empty() || args.task == ["-"]);
     options.task_frame = task_frame;
+    if let Some(Command::Goal(g)) = &args.command
+        && goal_stream
+    {
+        options.control = g.control;
+    }
     let handle_term = print
         || matches!(args.command, Some(Command::Goal(_)))
         || (args.command.is_none() && !io::stdin().is_terminal());
@@ -1208,7 +1214,7 @@ async fn execute(args: Cli) -> Result<()> {
                     "features":{"non_interactive":true,"resume":true,"fork":true,"streaming":true,
                                 "acp":true,"tool_permissions":true,"tool_output_streaming":true,
                                 "graceful_sigterm":cfg!(unix),"events":true,"control":true,"heartbeat":true,"run_limits":true,
-                                "control_ack":true,"goals":true,"goal_supervisor":true,"event_log_limits":true,"text_replace":true},
+                                "control_ack":true,"goals":true,"goal_trash":true,"goal_controls":["status","steer","review","pause","resume","cancel"],"event_log_limits":true,"text_replace":true},
                     "tools":crate::agent::tools::specs().as_array().into_iter().flatten().map(|v|&v["name"]).collect::<Vec<_>>()
                 })
             ),
@@ -1677,10 +1683,7 @@ async fn conversation(
                 {
                     return Err(err);
                 }
-                tui::line!(
-                    "{}",
-                    ui.paint(crate::style::Tone::Error, &clean(&format!("novi: {err:#}")))
-                );
+                tui::notice(&format!("novi: {err:#}"), crate::style::Tone::Error);
             }
         } else {
             let task = expanded.as_deref().unwrap_or_else(|| literal_task(task));

@@ -1,7 +1,9 @@
 //! One `-p --json` invocation. Only the outer driver writes the terminal result,
 //! after the agent has saved the session and run its completion hooks.
 use super::automation;
-pub(crate) use super::automation::{activity, applied, boundary, phase, queued, run_id, stage};
+pub(crate) use super::automation::{
+    activity, applied, boundary, control_open, phase, queued, run_id, stage,
+};
 pub(crate) fn failure_phase(phase: &'static str) {
     let _ = OUTPUT.try_with(|o| o.borrow_mut().result["phase"] = phase.into());
 }
@@ -26,24 +28,6 @@ struct Output {
 }
 tokio::task_local! { static OUTPUT: RefCell<Output>; }
 
-// In-process consumers receive the same redacted events without opening stdout.
-type Observer = Box<dyn Fn(&Value) -> io::Result<()>>;
-tokio::task_local! { static CAPTURE: Observer; }
-pub(super) async fn capture(
-    observe: impl Fn(&Value) -> io::Result<()> + 'static,
-    task: impl Future<Output = Result<()>>,
-) -> Result<Value> {
-    CAPTURE
-        .scope(
-            Box::new(observe),
-            OUTPUT.scope(RefCell::default(), async {
-                task.await?;
-                Ok(OUTPUT.with(|o| o.take().result))
-            }),
-        )
-        .await
-}
-
 pub fn active() -> bool {
     OUTPUT.try_with(|_| ()).is_ok()
 }
@@ -56,9 +40,6 @@ pub fn reasoning() -> bool {
 fn write(event: &Value) -> io::Result<()> {
     if crate::acp::active() {
         return crate::acp::event(event);
-    }
-    if let Ok(delivery) = CAPTURE.try_with(|observe| observe(event)) {
-        return delivery;
     }
     automation::write(event)
 }
@@ -171,7 +152,7 @@ pub fn session(session: &Session, model: &Model, resumed: bool) -> Result<()> {
     if !active() {
         return Ok(());
     }
-    if CAPTURE.try_with(|_| ()).is_err() {
+    if !crate::acp::active() {
         automation::bind(session)?;
     }
     let reasoning = crate::config::thinking()? != "off";
@@ -232,6 +213,19 @@ pub fn usage(info: &Info) {
         out.result["run_usage"] = delta;
         out.result["session_usage"] = total;
     });
+}
+pub fn goal_result(s: &crate::agent::goal::State) -> io::Result<()> {
+    OUTPUT.with(|o| {
+        let mut out = o.borrow_mut();
+        out.result["goal_status"] = json!(s.status);
+        out.result["goal_reason"] = json!(s.reason);
+        out.result["check_passed"] = json!(s.check_passed);
+        out.result["summary"] = json!(s.summary);
+        out.result["status"] = json!("done");
+    });
+    emit(
+        json!({"type":"goal_status","status":s.status,"reason":s.reason,"requests":s.requests,"cost_usd":s.cost_usd}),
+    )
 }
 pub fn answer(text: String) {
     OUTPUT.with(|o| {
@@ -316,10 +310,8 @@ fn update_tool(f: impl FnOnce(&mut Value)) {
         }
     });
 }
-pub fn read_results(outcomes: &[&str]) {
-    if !outcomes.is_empty() && CAPTURE.try_with(|_| ()).is_ok() {
-        update_tool(|t| t["read_results"] = json!(outcomes));
-    }
+pub fn tool_cancelled() {
+    update_tool(|t| t["status"] = "cancelled".into());
 }
 pub fn tool_denied() {
     update_tool(|t| t["status"] = "denied".into());

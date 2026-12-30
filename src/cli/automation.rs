@@ -46,6 +46,7 @@ struct Run {
     options: Options,
     seq: u64,
     session: Option<String>,
+    goal: Option<String>,
     dir: Option<PathBuf>,
     log: Option<EventLog>,
     pipe: super::pipe::Pipe,
@@ -76,6 +77,7 @@ impl Run {
             options,
             seq: 0,
             session: None,
+            goal: None,
             dir: None,
             log: None,
             pipe: super::pipe::Pipe::open()?,
@@ -206,6 +208,9 @@ impl Run {
         event["run_id"] = json!(self.id);
         event["request_id"] = json!(self.options.request_id);
         event["session_id"] = json!(self.session);
+        if let Some(id) = &self.goal {
+            event["goal_id"] = json!(id);
+        }
         event["timestamp"] = json!(chrono::Utc::now());
         let terminal = event["type"] == "result";
         let mut line = format!("{event}\n").into_bytes();
@@ -249,6 +254,7 @@ pub(super) fn bind(session: &session::Session) -> Result<()> {
         let mut r = r.borrow_mut();
         let dir = &session.transcript.dir;
         r.session = Some(session.info.id.clone());
+        r.goal = session.info.goal_id.clone();
         r.dir = Some(dir.clone());
         r.bound.notify_one();
         if r.options.record_events {
@@ -355,11 +361,34 @@ pub(super) async fn first_task() -> Result<String> {
     RUN.with(|r| r.borrow_mut().first.take())
         .context("invalid control: missing task")
 }
+pub(crate) fn control_open() -> bool {
+    RUN.try_with(|r| r.borrow().options.control)
+        .unwrap_or(false)
+}
 fn control(line: &str) -> Result<()> {
-    let v: Value = serde_json::from_str(line).context("invalid control")?;
-    let action = v["type"].as_str().context("invalid control")?;
+    let parsed = serde_json::from_str::<Value>(line);
     RUN.with(|r| -> Result<()> {
         let mut r = r.borrow_mut();
+        if r.goal.is_some() && !parsed.as_ref().is_ok_and(|v| v["type"].is_string()) {
+            let id = parsed.as_ref().ok().and_then(|v| v["command_id"].as_str());
+            return Ok(r.write(json!({"type":"control_ack","action":null,"command_id":id,
+                "status":"rejected","reason":"INVALID_CONTROL"}))?);
+        }
+        let v = parsed.context("invalid control")?;
+        let action = v["type"].as_str().context("invalid control")?;
+        if let Some(goal) = &r.goal {
+            let id = v["command_id"].as_str();
+            let ack = if action == "status" {
+                json!({"type":"control_ack","status":"applied","action":action,"command_id":id,
+                    "snapshot":crate::agent::goal::inspect(goal)?})
+            } else {
+                let result = serde_json::from_str(line).map_err(anyhow::Error::from)
+                    .and_then(|cmd| crate::agent::goal::deliver(goal,cmd));
+                result.unwrap_or_else(|e| json!({"type":"control_ack","status":"rejected",
+                    "action":action,"command_id":id,"reason":e.to_string()}))
+            };
+            return Ok(r.write(ack)?);
+        }
         if r.options.task_frame && action != "cancel" {
             ensure!(action == "task", "invalid control: expected task frame");
             let text = v["text"]
@@ -436,14 +465,26 @@ fn controls() -> mpsc::Receiver<io::Result<String>> {
     std::thread::spawn(move || {
         let mut input = io::stdin().lock();
         loop {
-            let mut line = String::new();
-            let msg = match input.by_ref().take(262145).read_line(&mut line) {
+            let mut line = Vec::new();
+            let mut drain = false;
+            let msg = match input.by_ref().take(262145).read_until(b'\n', &mut line) {
                 Ok(0) => break,
-                Ok(n) if n <= 262144 => Ok(line),
-                Ok(_) => Err(io::Error::other("control exceeds 256 KiB")),
+                Ok(n) if n <= 262144 => String::from_utf8(line)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+                Ok(_) => {
+                    drain = !line.ends_with(b"\n");
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "control exceeds 256 KiB",
+                    ))
+                }
                 Err(e) => Err(e),
             };
             if tx.blocking_send(msg).is_err() {
+                break;
+            }
+            if drain && let Err(e) = input.skip_until(b'\n') {
+                let _ = tx.blocking_send(Err(e));
                 break;
             }
         }
@@ -485,9 +526,11 @@ async fn monitor(task: impl Future<Output = Result<()>>) -> Result<()> {
         tokio::select! {
             _ = tick.tick() => RUN.with(|r|r.borrow_mut().tick(&mut beat))?,
             line = next_control(&mut input) => match line {
+                Some(Err(e)) if e.kind() == io::ErrorKind::InvalidData && RUN.with(|r|r.borrow().goal.is_some()) => control("")?,
                 Some(line)=>control(&line.context("invalid control")?)?,
                 None=>{
                     input=None;
+                    RUN.with(|r|r.borrow_mut().options.control=false);
                     ensure!(!RUN.with(|r|r.borrow().options.task_frame),"invalid control: expected task frame");
                     if RUN.with(|r|r.borrow().paused){return Err(io::Error::new(io::ErrorKind::Interrupted,"controller disconnected during pause").into());}
                 }

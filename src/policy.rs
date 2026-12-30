@@ -39,6 +39,7 @@ struct Files {
     readonly: Vec<String>,
 }
 struct Policy {
+    digest: String,
     path: std::path::PathBuf,
     extensions: Extensions,
     bash_commands: Option<Vec<String>>,
@@ -66,8 +67,9 @@ fn compile(patterns: Vec<String>, deny: bool) -> Result<GlobSet> {
     Ok(builder.build()?)
 }
 pub fn load(path: &Path) -> Result<()> {
-    let rules: Rules =
-        serde_json::from_slice(&crate::session::read(path)?.context("missing policy file")?)?;
+    use sha2::{Digest, Sha256};
+    let bytes = crate::session::read(path)?.context("missing policy file")?;
+    let rules: Rules = serde_json::from_slice(&bytes)?;
     for name in rules.tools.keys() {
         ensure!(
             crate::agent::tools::definition(name).is_some(),
@@ -93,6 +95,7 @@ pub fn load(path: &Path) -> Result<()> {
     ensure!(
         POLICY
             .set(Policy {
+                digest: format!("{:x}", Sha256::digest(bytes)),
                 path: path.canonicalize()?,
                 tools: rules.tools,
                 extensions: rules.extensions,
@@ -104,39 +107,13 @@ pub fn load(path: &Path) -> Result<()> {
     );
     Ok(())
 }
-// A planner/reviewer may only narrow the caller's policy. Check both advertised
-// tools and actual invocations, before the native tool leaves this task.
-pub(crate) const READ_TOOLS: &[&str] = &[
-    "read",
-    "glob",
-    "search",
-    "symbols",
-    "ast_search",
-    "view_image",
-];
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Scope {
-    ReadOnly,
-    Verify,
-    NoTools,
-}
-tokio::task_local! { pub(crate) static SCOPE: Scope; }
 pub fn active() -> bool {
-    SCOPE.try_with(|_| ()).is_ok() || POLICY.get().is_some()
+    POLICY.get().is_some()
 }
-pub(crate) fn text_only() -> bool {
-    matches!(SCOPE.try_with(|s| *s), Ok(Scope::NoTools))
+pub(crate) fn binding() -> Option<(&'static Path, &'static str)> {
+    POLICY.get().map(|p| (p.path.as_path(), p.digest.as_str()))
 }
 pub fn allows(name: &str) -> bool {
-    let permitted = match SCOPE.try_with(|s| *s) {
-        Ok(Scope::NoTools) => false,
-        Ok(Scope::ReadOnly) => READ_TOOLS.contains(&name),
-        Ok(Scope::Verify) => READ_TOOLS.contains(&name) || name == "bash",
-        Err(_) => true,
-    };
-    if !permitted {
-        return false;
-    }
     POLICY
         .get()
         .is_none_or(|p| p.tools.get(name) == Some(&Access::Allow))
