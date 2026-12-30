@@ -1,0 +1,4 @@
+/novi-bin/pkg/
+/novi-bin/src/
+/novi-bin/*.tar.*
+/novi-bin/*.log

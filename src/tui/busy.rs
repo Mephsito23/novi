@@ -20,7 +20,7 @@ pub(super) fn preview(text: &str, replace_last: bool, clear: bool) -> bool {
 // Finish an already authorized command even if the final model event arrives
 // first. Console::send drains shared results before deciding whether to stop.
 pub async fn during(
-    yes: bool,
+    ask: bool,
     key: Option<String>,
     output_limit: usize,
     turn: impl Future<Output = Result<()>>,
@@ -37,7 +37,7 @@ pub async fn during(
             task=rx.recv()=>task.context("command channel closed")?,
             result=&mut turn=>break result,
         };
-        let mut action = Box::pin(run(task, yes, key.as_deref(), output_limit));
+        let mut action = Box::pin(run(task, ask, key.as_deref(), output_limit));
         tokio::select! {
             biased;
             _=&mut action=>{},
@@ -51,8 +51,8 @@ pub async fn during(
     with(|v| v.side = None);
     result
 }
-async fn run(task: String, yes: bool, key: Option<&str>, output_limit: usize) {
-    let result = dispatch(&task, yes, key, output_limit).await;
+async fn run(task: String, ask: bool, key: Option<&str>, output_limit: usize) {
+    let result = dispatch(&task, ask, key, output_limit).await;
     with(|v| {
         v.screen.side_output = Default::default();
         v.side_stop = None;
@@ -61,7 +61,7 @@ async fn run(task: String, yes: bool, key: Option<&str>, output_limit: usize) {
         line!("  {}", single(&format!("{err:#}")));
     }
 }
-async fn dispatch(task: &str, yes: bool, key: Option<&str>, output_limit: usize) -> Result<()> {
+async fn dispatch(task: &str, ask: bool, key: Option<&str>, output_limit: usize) -> Result<()> {
     let (name, arg) = task.split_once(char::is_whitespace).unwrap_or((task, ""));
     let arg = arg.trim();
     match name {
@@ -120,7 +120,7 @@ async fn dispatch(task: &str, yes: bool, key: Option<&str>, output_limit: usize)
             let cmd = task[if private { 2 } else { 1 }..].trim();
             ensure!(!cmd.is_empty(), "expected a shell command");
             ensure!(
-                yes || crate::bash::confirm(cmd, 120, !private, remote).await?,
+                !ask || crate::bash::confirm(cmd, 120, !private, remote).await?,
                 "Bash denied; command not run"
             );
             let (tx, rx) = oneshot::channel();

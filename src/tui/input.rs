@@ -40,6 +40,22 @@ pub(super) fn tab(width: usize) -> &'static str {
     &"    "[..width.min(4)]
 }
 impl Draft {
+    pub(crate) fn submission<'a>(&'a self, text: &'a str) -> crate::agent::TaskInput<'a> {
+        let images: Vec<_> = self.images().zip(self.image_names()).collect();
+        let history = if self.queued || !images.is_empty() {
+            self.history_text()
+        } else {
+            String::new()
+        };
+        crate::agent::TaskInput {
+            text,
+            images,
+            history,
+            skill_refs: &self.skill_refs,
+            queued: self.queued,
+            shared_shell: self.shared_shell,
+        }
+    }
     pub fn shared(text: String) -> Self {
         Self {
             shared_shell: true,

@@ -10,7 +10,7 @@ async fn ordered_calls_edit_context_and_finish_only_on_text() {
     let edit = r#"printf '{"items":[{"role":"user","content":"short"}]}' > "$NOVI_SESSION/transcript.json"; printf ok > marker"#;
     let (out, req) = run(
         dir.path(),
-        &["--yes", "task"],
+        &["task"],
         vec![
             complete(vec![
                 text("working"),
@@ -65,7 +65,7 @@ async fn rollback_does_not_repeat_tool() {
         r#"echo '{"items":[{"bad":true}]}' > "$NOVI_SESSION/transcript.json"; echo run >> marker"#;
     let (out, req) = run(
         dir.path(),
-        &["--yes", "task"],
+        &["task"],
         vec![
             complete(vec![call("one", edit)]),
             json!({"error":{"message":"bad history"}}),
@@ -84,11 +84,11 @@ async fn rollback_does_not_repeat_tool() {
 }
 
 #[tokio::test]
-async fn unapproved_noninteractive_command_never_runs() {
+async fn ask_without_a_terminal_never_runs_a_command() {
     let dir = tempfile::tempdir().unwrap();
     let (out, _) = run(
         dir.path(),
-        &["task"],
+        &["--ask", "task"],
         vec![complete(vec![call("a", "touch marker")])],
     )
     .await;
@@ -107,7 +107,7 @@ async fn incomplete_and_malformed_calls_never_run() {
     bad["arguments"] = json!("{invalid");
     let (out, req) = run(
         dir.path(),
-        &["--yes", "task"],
+        &["task"],
         vec![incomplete, complete(vec![bad]), complete(vec![text("ok")])],
     )
     .await;
@@ -133,7 +133,7 @@ async fn timeout_and_output_limits_are_visible_to_model() {
     slow["arguments"] = json!(json!({"command":"sleep 30", "timeout_s":1}).to_string());
     let (out, req) = run(
         dir.path(),
-        &["--yes", "task"],
+        &["task"],
         vec![
             complete(vec![slow, call("big", "printf '%080000d' 0")]),
             complete(vec![text("ok")]),
@@ -154,7 +154,7 @@ async fn timeout_and_output_limits_are_visible_to_model() {
 async fn duplicate_call_id_cannot_replay_an_operation() {
     let dir = tempfile::tempdir().unwrap();
     let step = complete(vec![call("same", "echo once >> marker")]);
-    let (out, _) = run(dir.path(), &["--yes", "task"], vec![step.clone(), step]).await;
+    let (out, _) = run(dir.path(), &["task"], vec![step.clone(), step]).await;
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("duplicate call_id"));
     assert_eq!(
@@ -170,7 +170,7 @@ async fn malformed_edit_keeps_prior_context_and_hides_secret_output() {
     let command = r#"echo broken > "$NOVI_SESSION/transcript.json"; cat settings"#;
     let (out, req) = run(
         dir.path(),
-        &["--yes", "task"],
+        &["task"],
         vec![
             complete(vec![call("a", command)]),
             complete(vec![text("ok")]),
@@ -202,7 +202,7 @@ async fn runtime_parity_progress_cache_and_unicode_output() {
         })
         .collect();
     replies.push(complete(vec![text("finished")]));
-    let (out, r) = run(d, &["--yes", "task"], replies).await;
+    let (out, r) = run(d, &["task"], replies).await;
     assert!(
         out.status.success(),
         "{}",
@@ -236,12 +236,7 @@ async fn runtime_parity_budget_stops_next_request() {
         r#"{"max_cost_usd":0.01,"progress_updates":false,"prompt_cache_key":false}"#,
     )
     .unwrap();
-    let (out, r) = run(
-        d,
-        &["--yes", "task"],
-        vec![complete(vec![call("a", "echo ok")])],
-    )
-    .await;
+    let (out, r) = run(d, &["task"], vec![complete(vec![call("a", "echo ok")])]).await;
     assert_eq!(r.len(), 1);
     assert!(r[0].get("prompt_cache_key").is_none());
     assert!(
@@ -311,7 +306,7 @@ async fn short_output_limit_preserves_status_and_locates_redacted_capture() {
     .unwrap();
     let (out, req) = run(
         dir,
-        &["--yes", "test"],
+        &["test"],
         vec![
             complete(vec![
                 call(
@@ -358,7 +353,7 @@ async fn resuming_a_pending_edit_does_not_acknowledge_it_twice() {
     let edit = r#"echo '{"items":[]}' > "$NOVI_SESSION/transcript.json""#;
     let (out, _) = common::run_with(
         dir,
-        &["--yes", "start"],
+        &["start"],
         vec![complete(vec![call("edit", edit)])],
         |cmd| {
             cmd.env("NOVI_MAX_TURNS", "1");

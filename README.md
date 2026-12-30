@@ -39,6 +39,19 @@ novi --version
 
 To upgrade, run `brew update && brew upgrade mephsito23/novi/novi`.
 
+### Arch Linux (AUR recipe)
+
+The [`novi-bin` recipe](aur/novi-bin/PKGBUILD) uses prebuilt GitHub Releases for Arch Linux (x86_64) and Arch Linux ARM (aarch64). No Rust toolchain is required. From the repository root:
+
+```sh
+sudo pacman -Syu --needed base-devel
+cd aur/novi-bin
+makepkg -si
+novi --version
+```
+
+Run `makepkg` as a regular user. It verifies SHA-256 checksums and installs `/usr/bin/novi` through pacman. Update the checkout and rebuild to upgrade, or run `sudo pacman -R novi-bin` to uninstall. This works before [AUR publication](aur/README.md). Once published, `yay -S novi-bin` or `paru -S novi-bin` also works.
+
 ### Direct download (macOS, Linux)
 
 Choose the `macos-universal`, `linux-x86_64`, or `linux-arm64` archive from [GitHub Releases](https://github.com/Mephsito23/novi/releases). Compare `shasum -a 256 filename.tar.gz` with the matching entry in that release's `SHA256SUMS`. Extract the archive, run `./novi --version`, and put `novi` in a directory on your `PATH`. Linux binaries are built on Ubuntu 24.04 and require Bash, OpenSSL 3, and the D-Bus runtime libraries.
@@ -51,6 +64,7 @@ Building from source requires Git, [Rust 1.95 or later and Cargo](https://www.ru
 | --- | --- |
 | macOS | Run `xcode-select --install` to install the Command Line Tools. |
 | Ubuntu / Debian | Run `sudo apt install git build-essential bash pkg-config libssl-dev libdbus-1-dev`. |
+| Arch Linux | Run `sudo pacman -Syu --needed base-devel git rust openssl dbus`. |
 | Windows | Install Visual Studio Build Tools with the Desktop development with C++ workload and [Git for Windows](https://gitforwindows.org/). |
 
 ```sh
@@ -71,15 +85,15 @@ To upgrade, update the checkout and rerun `cargo install --path . --locked`.
 Start novi in your project's root directory. This example uses the novi repository. Substitute your project's file names and test command.
 
 ```sh
-novi --ask
+novi
 ```
 
 1. Type `/login` inside novi. Choose ChatGPT, GitHub Copilot, an API provider, or a custom gateway and follow the prompts. Skip this step if you already have a working connection.
 2. Type `/model` to check or select a model. Then send a message such as “Read `AGENTS.md` and tell me how to run the tests. Don't run any commands yet.”
-3. Review the tool requests and approve just the reads you need. Once you have an answer, try “Run `cargo test --locked --test compaction` and explain how these tests check what happens to long conversations.” Check the Bash command before approving it.
-4. Type `/exit` to quit. On leaving full-screen mode, novi prints only the session save notice, not the conversation or tool output. Run `novi --ask -c` in the same directory to resume with approvals enabled.
+3. Press Ctrl+O to inspect tool output. Once you have an answer, try “Run `cargo test --locked --test compaction` and explain how these tests check what happens to long conversations.”
+4. Type `/exit` to quit. On leaving full-screen mode, novi prints only the session save notice, not the conversation or tool output. Run `novi -c` in the same directory to resume.
 
-> **Bash runs without a sandbox.** Interactive sessions run tools automatically by default. Include `--ask` each time you start novi to approve each call. Pressing Esc stops the task but leaves any changes in place.
+> **Bash runs without a sandbox.** novi runs tools automatically by default, including file writes and shell commands. Use trusted tasks only. Start an interactive session with `novi --ask` to approve each call. Pressing Esc stops the task but leaves any changes in place.
 
 ## Model configuration
 
@@ -151,10 +165,10 @@ You can also use `/remote ssh user@host -p 2202 -i ~/.ssh/id_ed25519 -J bastion`
 
 ```sh
 novi --ask --remote dev --remote-dir /srv/app
-novi -p --yes --remote 'user@host -p 2202' --remote-dir /srv/app 'Investigate test failures'
+novi -p --remote 'user@host -p 2202' --remote-dir /srv/app 'Investigate test failures'
 ```
 
-- Local session metadata records the SSH options, key path if specified, and remote directory, not the private key. `/new` and `/fork` inherit the active workspace. Interactive `/resume` and `-c` restore the selected session's workspace. Non-interactive SSH runs, including resumes, require explicit `--remote` and `--yes`. Missing SSH options or a failed connection check leave no new `--fork` session. ACP cannot load SSH-enabled sessions.
+- Local session metadata records the SSH options, key path if specified, and remote directory, not the private key. `/new` and `/fork` inherit the active workspace. Interactive `/resume` and `-c` restore the selected session's workspace. Non-interactive SSH runs, including resumes, require an explicit `--remote HOST`. Missing SSH options or a failed connection check leave no new `--fork` session. ACP cannot load SSH-enabled sessions.
 - Each operation uses a separate SSH invocation and returns output on completion. A failure never replays the operation or falls back to local tools. Failed switches leave the previous workspace selected. Check `/remote status` before proceeding and inspect for partial changes after disconnects or cancellations.
 - `--ask`, version checks and timeouts still apply. Bash is unsandboxed. Model requests, sessions, attachments, `@` completion, skills, MCP configuration and hooks stay local. `read` resolves registered `SKILL.md` references locally by exact absolute path. Read remote project files in a separate call. Remote Bash has no local `$NOVI_SESSION`. Switching does not clear existing conversation history; use `/new` when changing projects.
 
@@ -164,7 +178,7 @@ Replies stream in the main conversation, not inside tool previews. New text appe
 
 The interactive view formats headings, emphasis, links, quotes, task lists, tables, and code blocks as the reply arrives. `-p` also formats replies in a color terminal, aligning tables once the column widths are known. Redirected output, pipes, and `--json` retain the original Markdown.
 
-The terminal renders flowcharts, class, sequence, state and entity-relationship diagrams, mind maps and pie charts in `mermaid` fences. States appear as rows of transitions with their conditions. Pie charts appear as horizontal percentage bars. Simple flowcharts and class diagrams can also start with a standalone header such as `flowchart TD` or `classDiagram` without a fence. If a diagram is too large, too wide or cannot be laid out reliably (such as a cyclic class diagram), novi shows the source. Use `/copy code` to copy the original fenced source.
+The terminal renders flowcharts, class, sequence, state and entity-relationship diagrams, mind maps and pie charts in `mermaid` fences. States appear as rows of transitions with their conditions. Pie charts appear as horizontal percentage bars. Flowcharts (including `subgraph` groups), class diagrams and simple sequence diagrams can also start with a standalone header such as `flowchart TD`, `classDiagram` or `sequenceDiagram` without a fence. For top-down workflows with a clear main path, novi draws decision diamonds with Unicode Braille dots, keeps labels as text and routes branches and loops along the sides. Task names can wrap inside boxes. When the connections do not fit, long workflows can appear as a single column of numbered steps. `▸` jumps ahead and `↶` returns to the indicated step. When a flowchart is too wide or an arrow connects to a group, novi can list edges under nested group headings. Arrows use the group titles and duplicate labels include their IDs. Simple sequence diagrams can show messages beside the lifelines, with `↻─` and `↻┄` for solid and dashed self-messages. If a diagram is too large, still too wide or cannot be laid out reliably (such as a cyclic class diagram or a wide sequence diagram with notes), novi shows the source. Use `/copy code` to copy the original fenced source.
 
 ### Project instructions and command templates
 
@@ -327,7 +341,33 @@ Configure your model and credentials in the terminal first. In an Agent Client P
 - For idle sessions, use `session/set_model` with `sessionId` and `modelId`, or `session/close` with `sessionId` to release the lock while retaining local history.
 - After `initialize`, use `session/new` or restore history with `session/load` and a full `sessionId`. Use the absolute launch directory for `cwd`. One connection supports up to 64 open sessions with concurrent prompts across sessions. Start a separate process for each project.
 - `session/prompt` accepts text, images, embedded resources and resource links. Each prompt can include up to eight PNG, JPEG, GIF or WebP images. Links are passed as text. `session/update` streams replies, visible reasoning summaries and tool status. `session/cancel` interrupts the current prompt in the specified session. Cancellation during a model request can leave the cost unknown. With `max_cost_usd` set, Novi then blocks further model requests in that session.
-- Tools are disabled by default. Use `novi acp --yes` only with trusted clients and projects. This grants access to file writes, unsandboxed Bash and client-supplied MCP servers. On macOS and Linux, pass `mcpServers` on session creation or load for stdio and Streamable HTTP. The URL restrictions above apply. Environment values and headers are passed literally. Novi redacts header values and credentials from results. Ordinary environment values such as `LOG_LEVEL=info` leave tool names and schema identifiers intact. Only server names are saved in session settings. Supply connection details again on load. Omitting the list or passing `[]` removes previous client servers on successful load. A failed load keeps the open session and its connections.
+- `novi acp` runs tools automatically by default, including file writes and unsandboxed Bash. Use only trusted clients and projects. Use `novi acp --policy FILE` to restrict tools and reject client-supplied MCP servers. On macOS and Linux, pass `mcpServers` on session creation or load for stdio and Streamable HTTP. The URL restrictions above apply. Environment values and headers are passed literally. Novi redacts header values and credentials from results. Ordinary environment values such as `LOG_LEVEL=info` leave tool names and schema identifiers intact. Only server names are saved in session settings. Supply connection details again on load. Omitting the list or passing `[]` removes previous client servers on successful load. A failed load keeps the open session and its connections.
+
+## Long-running goals
+
+Use `novi goal` for a local foreground task that needs multiple sessions. A read-only planner creates milestones, workers take them one at a time, and a fresh read-only reviewer can reopen work. A normal reply is not a completion signal. Supply explicit acceptance criteria and an optional repeatable `--check` for deterministic verification after each milestone and before final approval.
+
+```sh
+novi goal 'Split the parser without changing the public API; keep all tests passing' \
+  --policy "$HOME/worker.json" --check 'cargo test' --max-cost-usd 10
+novi goal status ID --json
+novi goal pause ID
+novi goal resume ID --policy "$HOME/worker.json" --check 'cargo test'
+```
+
+Keep `NOVI_HOME` outside the workspace. For example, `worker.json` can contain `{"tools":{"read":"allow","glob":"allow","search":"allow","edit":"allow","write":"allow","bash":"allow"},"bash_commands":["cargo test"]}`. Checks run unsandboxed and may execute project scripts. `novi goal` and `/goal TEXT` allow all tools by default for change tasks. Use them only in trusted projects. To restrict tools, pass `--policy FILE` on both start and resume. `/goal status ID` and `/goal resume ID` work from a local terminal. Goal sessions start without the chat transcript. The foreground process must stay open; a pause takes effect at a session boundary. After an interruption inspect partial changes before using `resume ID --ack-interrupted`.
+
+Each milestone has a stable ID. For change tasks, `done` requires recorded file changes. If the goal was already met, `already_satisfied` instead requires no recorded changes for this milestone, a successful native read-only inspection in this session and no unresolved tool failures. The optional `--check` and independent final review still apply. Final approval must be a standalone JSON object, optionally enclosed in a Markdown code fence. Quoted examples in prose require clarification before acceptance.
+
+Analysis tasks are read-only. Command verification (`verify`) requires a successful authorized Bash command, not an edit. To convert only a blocked analysis milestone, review its scope first, then add `--verify-analysis` to `novi goal resume ID` with the original check and a suitable policy. Bash is **not** sandboxed. Native `read` tracks each attempted path separately. A successful read cannot hide another file’s failure in the same batch. Missing files are recorded without counting as successful evidence or blocking acceptance on their own. In `verify`, a successful corrected or alternative inline Node/Python probe of the same targets can resolve a recognized probe error, including in a later session of that milestone. For a broken inline probe in a compound command, a read-only Replanner can compare the failure with later successful commands and confirm that split checks cover all requirements. Other unresolved failures require a successful retry or a passing controller check. Bash changes are estimated from project file metadata when `glob` is allowed. This does not replace tests.
+
+When a planner, worker or reviewer reports a blocker, an independent read-only **Replanner** session examines the goal, evidence and remaining work. It can propose another approach, move independent work forward, add prerequisites or ask the user to intervene. Deferred milestones keep their original checks and failure evidence. Repeated blockers on the same phase or milestone without progress count toward `--max-stagnation`. Replanning counts toward the session, time and cost limits. Permission restrictions, interruptions and configured limits still apply.
+
+External tools can inspect the latest checkpoint with `novi goal supervisor status ID --json`, request a read-only assessment with `novi goal supervisor review ID --request-id audit-1 --json`, or submit feedback with `novi goal supervisor steer ID 'Prioritize the UI' --request-id ticket-42 --json`. Poll `status ID --request-id ticket-42 --json` under the same `goal supervisor` prefix. Requests are processed at session boundaries, not by the submitting process. See the [automation guide](docs/automation.md) for receipts and retries.
+
+During `/goal`, the footer pins the current phase, milestone progress and session number/limit, with cumulative cost and goal ID when space allows. The plan summary has a one-line preview. Milestone instructions, acceptance results, retry reasons and blocked reports wrap in full in the log. Use Page Up to read earlier lines and End to return to the bottom. Revisit the report with `/goal status ID` and use `/goal resume ID` once the issue is resolved. Use `novi goal status ID --json` in another terminal for full records or `novi goal pause ID` to pause. Esc interrupts immediately.
+
+Defaults: 32 sessions, 7200 active seconds, 3 consecutive stalled attempts or 3 reopenings of a milestone. Goal sessions require at least two model steps. A hard exit can charge up to five extra seconds for an unfinished interval. Use `--max-iterations`, `--max-runtime`, `--max-stagnation` and per-session `--max-turns` to tune them. Time, session count and optional goal cost limits carry across resumes; raise total limits explicitly. Unknown spending blocks further requests under a cost limit. A final request can exceed the cap. Checkpoints in `$NOVI_HOME/goals/ID/state.json` contain sensitive goal text and reports. See [automation](docs/automation.md) for recovery and permissions.
 
 ## Scripting
 
@@ -348,7 +388,7 @@ Drain stdout continuously. With `--control`, match `control_ack` by `command_id`
 
 Use `novi capabilities --json` to probe the binary. Set `NOVI_HOME` to a private absolute directory. For local tasks, both `novi -p` and `novi acp` accept `--policy FILE`. A minimal policy such as `{"tools":{"read":"allow","search":"allow"}}` denies unlisted tools. Native `mkdir`, `move` and `delete` work without Bash. See the [automation guide](docs/automation.md) (Chinese) for file rules, stdin controls, limits, shutdown and event replay.
 
-With `-p` or piped input, novi disables all tools by default, including read-only tools. Use `--policy FILE` for limited local access. Passing `--yes` grants all tools including file writes and unsandboxed Bash.
+**Upgrading scripts** — Remove `--yes` from existing commands. With `-p` or piped input, novi now runs tools automatically by default, including file writes and unsandboxed Bash. If a script relied on tools being disabled, use `-p --policy FILE` with `{"tools":{}}`.
 
 Run `novi --help` for more options. See [AGENTS.md](AGENTS.md) for development and testing instructions and [Offline benchmarks](benchmarks/README.md) for a comparison with FreeHand using a local mock server. Both guides are in Chinese.
 
@@ -372,7 +412,7 @@ version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packag
 
 Only new `vX.Y.Z` tags start Release. Preflight checks the version and default branch history once. It reuses successful PR checks only for the exact tested merge commit. Otherwise it runs formatting, Clippy and Linux x86_64 tests before starting the three builds. The macOS build also runs tests. Each build verifies its binary version.
 
-`publish` creates the GitHub Release with archives and checksums. The separate `homebrew` job verifies the published files and [updates the formula](scripts/publish-release.sh). If the formula push fails, resolve the branch restrictions or conflicts and rerun just `homebrew` in Actions. No rebuild or republishing is needed.
+`publish` creates the GitHub Release with archives and checksums. The separate `homebrew` job verifies the published files and [updates both the Homebrew formula and the Arch recipe](scripts/publish-release.sh) in this repository. [Publishing to the AUR](aur/README.md) is a separate maintainer step. If the recipe push fails, resolve the branch restrictions or conflicts and rerun just `homebrew` in Actions. No rebuild or republishing is needed.
 
 Before the next release, run `git pull --ff-only` to pick up the formula update. Reruns use the original tagged commit. If that commit has the wrong version, correct the version and use a new tag. Leave existing tags in place.
 

@@ -149,8 +149,6 @@ def trial(server, app, binary, case):
         base = f'http://127.0.0.1:{server.server_port}/v1'
         cmd = [binary, '--provider', 'openai-chat', '--model', 'gpt-4o', '--api-key-env', 'BENCH_KEY',
                '--api-base', base, '-p', 'Run the benchmark.']
-        if steps and app == 'novi':
-            cmd.insert(1, '--yes')
         history = ()
         if case in ('resume', 'compact'):
             config = home / ('.' + app) / 'config.json'

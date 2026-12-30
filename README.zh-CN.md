@@ -39,6 +39,19 @@ novi --version
 
 升级时运行 `brew update && brew upgrade mephsito23/novi/novi`。
 
+### Arch Linux（AUR 配方）
+
+[`novi-bin`](aur/novi-bin/PKGBUILD) 使用 GitHub Releases 的预编译包，支持 Arch Linux（x86_64）和 Arch Linux ARM（aarch64），无需安装 Rust。在本仓库根目录执行：
+
+```sh
+sudo pacman -Syu --needed base-devel
+cd aur/novi-bin
+makepkg -si
+novi --version
+```
+
+用普通用户运行 `makepkg`，它会校验 SHA-256 并通过 pacman 安装 `/usr/bin/novi`。更新仓库后可重新打包升级，卸载用 `sudo pacman -R novi-bin`。此方法不依赖 AUR 上架；[发布到 AUR](aur/README.md) 后也可使用 `yay -S novi-bin` 或 `paru -S novi-bin`。
+
 ### 直接下载（macOS、Linux）
 
 在 [GitHub Releases](https://github.com/Mephsito23/novi/releases) 选择 `macos-universal`、`linux-x86_64` 或 `linux-arm64` 的 `.tar.gz` 文件。下载同一版本的 `SHA256SUMS`，用 `shasum -a 256 文件名` 对照校验值。解压后运行 `./novi --version`，再将 `novi` 放入 `PATH` 中的目录。Linux 包在 Ubuntu 24.04 上构建，需要 Bash、OpenSSL 3 和 D-Bus 运行库。
@@ -51,6 +64,7 @@ novi --version
 | --- | --- |
 | macOS | 运行 `xcode-select --install` 安装命令行开发工具 |
 | Ubuntu / Debian | 运行 `sudo apt install git build-essential bash pkg-config libssl-dev libdbus-1-dev` |
+| Arch Linux | 运行 `sudo pacman -Syu --needed base-devel git rust openssl dbus` |
 | Windows | 安装 Visual Studio Build Tools 的“使用 C++ 的桌面开发”工作负载和 [Git for Windows](https://gitforwindows.org/) |
 
 ```sh
@@ -71,15 +85,15 @@ novi --version
 在终端进入项目根目录，再启动 novi。以下示例使用 novi 仓库，换成自己的项目时请相应替换文件名和测试命令。
 
 ```sh
-novi --ask
+novi
 ```
 
 1. 在 novi 的输入框中输入 `/login`，选择 ChatGPT、GitHub Copilot、API 服务或自定义网关，按提示完成连接。已有可用连接时可跳过这一步。
 2. 输入 `/model` 查看或选择模型，然后发送第一条消息，例如「阅读 `AGENTS.md`，告诉我怎么运行测试，先不要执行命令」。
-3. 核对工具请求，只批准需要的读取操作。看完答复后，可以追问「运行 `cargo test --locked --test compaction`，解释这些测试如何检查长对话的压缩行为」。批准 Bash 命令前请检查具体内容。
-4. 输入 `/exit` 退出。全屏模式退出后，终端只显示会话保存提示，不回放对话或工具输出。下次在同一目录运行 `novi --ask -c`，即可继续对话并保持逐条确认。
+3. 按 Ctrl+O 查看工具输出。看完答复后，可以追问「运行 `cargo test --locked --test compaction`，解释这些测试如何检查长对话的压缩行为」。
+4. 输入 `/exit` 退出。全屏模式退出后，终端只显示会话保存提示，不回放对话或工具输出。下次在同一目录运行 `novi -c`，即可继续对话。
 
-> **Bash 没有沙箱。** 交互终端默认自动执行工具。想逐条确认，每次启动时都要加 `--ask`。按 Esc 停止任务不会撤销已产生的改动。
+> **Bash 没有沙箱。** novi 默认自动执行工具，包括写入文件和运行命令。请只处理可信任务。需要逐条确认时，用 `novi --ask` 启动交互会话。按 Esc 停止任务不会撤销已产生的改动。
 
 ## 模型配置
 
@@ -151,10 +165,10 @@ novi --ask --trust-project  # 加载项目指令和命令模板，逐条确认�
 
 ```sh
 novi --ask --remote dev --remote-dir /srv/app
-novi -p --yes --remote 'user@host -p 2202' --remote-dir /srv/app '检查测试失败原因'
+novi -p --remote 'user@host -p 2202' --remote-dir /srv/app '检查测试失败原因'
 ```
 
-- 工作区随会话保存在本机，包含连接参数、密钥路径（如指定）和远端目录，不保存密钥内容。`/new`、`/fork` 继承当前远端，交互式 `/resume` 和 `-c` 恢复对应会话的工作区。非交互调用和恢复远端会话需显式传入 `--remote` 和 `--yes`。缺少 SSH 参数或连接检查失败时，`--fork` 不会创建新会话。ACP 不加载已启用 SSH 的会话。
+- 工作区随会话保存在本机，包含连接参数、密钥路径（如指定）和远端目录，不保存密钥内容。`/new`、`/fork` 继承当前远端，交互式 `/resume` 和 `-c` 恢复对应会话的工作区。非交互调用和恢复远端会话需显式传入 `--remote HOST`。缺少 SSH 参数或连接检查失败时，`--fork` 不会创建新会话。ACP 不加载已启用 SSH 的会话。
 - 每次操作单独调用 SSH，远端命令结束后返回输出。失败不自动重放，也不回退到本地。连接或切目录失败时保留原工作区，继续操作前请核对 `/remote status`。断线或取消后请先检查是否已产生改动。
 - `--ask`、文件版本检查和超时仍然生效。Bash 仍无沙箱。模型请求、会话、附件、`@` 补全、技能、MCP 配置和钩子在本机。`read` 会按完整绝对路径在本地读取已登记的 `SKILL.md` 引用，请与远端项目文件分开调用。远端 Bash 不提供本地 `$NOVI_SESSION`。切换不会清除已有对话，跨项目时建议用 `/new`。
 
@@ -164,7 +178,7 @@ novi -p --yes --remote 'user@host -p 2202' --remote-dir /srv/app '检查测试�
 
 交互界面会在回复生成时排版标题、强调、链接、引用、任务列表、表格和代码块。`-p` 直接输出到彩色终端时也会排版，表格在列宽确定后对齐。重定向到文件、管道或使用 `--json` 时，回复保留 Markdown 原文。
 
-终端支持 `mermaid` 代码块中的流程图、类图、时序图、状态图、实体关系图、思维导图和饼图。状态图按行列出转换和条件，饼图用横向百分比条显示。简单的流程图和类图也可以直接以 `flowchart TD` 或 `classDiagram` 等独立一行的声明开头。图太大、超出终端宽度或无法可靠排版时（如带环的类图），会保留源码。用 `/copy code` 可复制代码块原文。
+终端支持 `mermaid` 代码块中的流程图、类图、时序图、状态图、实体关系图、思维导图和饼图。状态图按行列出转换和条件，饼图用横向百分比条显示。流程图（含 `subgraph` 分组）、类图和简单时序图也可以直接以 `flowchart TD`、`classDiagram` 或 `sequenceDiagram` 等独立一行的声明开头。对于主线清晰的自上而下流程，novi 用盲文点阵（Braille）绘制判断菱形，保留原生文字，在两侧标出分支和回线。窄屏下，任务名可以在框内换行。连线放不下时，较长的流程可以按单列步骤显示，`▸` 指向后续步骤，`↶` 指向返回的步骤编号。流程图过宽或箭头连接到分组时，novi 可以按嵌套层级列出连线，用分组标题标明连线端点，并为重名节点附上 ID。简单时序图会把消息放在生命线右侧，用 `↻─` 和 `↻┄` 区分实线和虚线自调用。图太大、仍然过宽或无法可靠排版时（如带环的类图、窄屏下带注释的时序图），会保留源码。用 `/copy code` 可复制代码块原文。
 
 ### 项目指令与命令模板
 
@@ -327,7 +341,33 @@ novi mcp tools demo  # 查看工具列表，将 demo 换成已配置的服务名
 - 对空闲会话，可通过 `session/set_model` 传入 `sessionId` 和 `modelId`，或用 `session/close` 传入 `sessionId` 释放会话锁，保留本地历史。
 - `initialize` 后使用 `session/new` 创建会话，或使用完整的 `sessionId` 和 `session/load` 恢复历史。`cwd` 必须是启动目录的绝对路径。每条连接最多打开 64 个会话，多个会话可并发运行。不同项目请分别启动进程。
 - `session/prompt` 支持文本、图片、内嵌资源和资源链接。每次最多 8 张 PNG、JPEG、GIF 或 WebP 图片。链接只作为文本传入。客户端通过 `session/update` 接收回复、可见的推理摘要和工具状态。`session/cancel` 只取消指定会话的当前请求。如果取消时模型请求尚未结束，费用可能无法确定。此时若设置了 `max_cost_usd`，Novi 会阻止该会话继续请求模型。
-- 默认禁止执行工具。仅对信任的客户端和项目使用 `novi acp --yes`，这会授权文件写入、无沙箱 Bash 和客户端提供的 MCP 服务。macOS 和 Linux 支持在创建或加载会话时传入 `mcpServers`，支持 stdio 和 Streamable HTTP，地址限制同上。环境变量值和请求头按原文传递。Novi 会对返回结果中的请求头值和凭据脱敏。普通环境设置（如 `LOG_LEVEL=info`）不会改写工具名和参数结构中的标识符。会话仅记录服务名，恢复时需重新提供连接配置。省略列表或传入 `[]` 会在加载成功后移除之前的客户端服务。加载失败时，已打开的会话和原有连接仍然保留。
+- `novi acp` 默认自动执行工具，包括文件写入和无沙箱 Bash。只连接可信客户端和项目。用 `novi acp --policy FILE` 限制工具并拒绝客户端提供的 MCP 服务。macOS 和 Linux 支持在创建或加载会话时传入 `mcpServers`，支持 stdio 和 Streamable HTTP，地址限制同上。环境变量值和请求头按原文传递。Novi 会对返回结果中的请求头值和凭据脱敏。普通环境设置（如 `LOG_LEVEL=info`）不会改写工具名和参数结构中的标识符。会话仅记录服务名，恢复时需重新提供连接配置。省略列表或传入 `[]` 会在加载成功后移除之前的客户端服务。加载失败时，已打开的会话和原有连接仍然保留。
+
+## 长任务模式
+
+`novi goal` 在本地前台持续运行。只读规划会话先拆分里程碑，执行会话逐项完成，最后由全新的只读会话审查，可退回补做。普通回复不代表整体完成。建议在目标里写清兼容性和验收标准，并用 `--check` 指定可重复执行的检查，每个里程碑和最终批准前都会执行。
+
+```sh
+novi goal '拆分解析模块，保持公共 API 兼容，所有测试通过' \
+  --policy "$HOME/worker.json" --check 'cargo test' --max-cost-usd 10
+novi goal status ID --json
+novi goal pause ID
+novi goal resume ID --policy "$HOME/worker.json" --check 'cargo test'
+```
+
+`NOVI_HOME` 必须在工作目录外。`worker.json` 示例：`{"tools":{"read":"allow","glob":"allow","search":"allow","edit":"allow","write":"allow","bash":"allow"},"bash_commands":["cargo test"]}`。检查没有沙箱，可能运行项目脚本。`novi goal` 和 `/goal 目标描述` 默认允许修改任务自动执行所有工具，仅用于可信项目。需要限制工具时，启动和恢复都要传入 `--policy FILE`。本地终端也可用 `/goal status ID`、`/goal resume ID`。长任务不继承聊天记录。保持前台进程运行，暂停在会话边界生效。中断后先核对已产生的改动，再用 `resume ID --ack-interrupted`。
+
+里程碑由控制器分配 ID。修改类里程碑报告 `done` 必须有文件变更记录。若目标原本就已满足，可以报告 `already_satisfied`：本里程碑没有变更记录，本次会话有成功的原生只读检查，且没有未解决的工具失败。仍须通过用户指定的 `--check`（如有）和独立终审。终审批准必须使用独立的 JSON 对象，可加完整的 Markdown 代码围栏。正文中引用的批准示例需要先澄清，不能直接通过验收。
+
+分析类里程碑只允许只读工具。命令验证类（`verify`）必须成功执行授权的 Bash 命令，不要求修改文件。如当前分析任务因需要命令而阻塞，先核对任务范围，再在 `novi goal resume ID` 后追加 `--verify-analysis`，并提供合适的策略和原验收命令。Bash **没有沙箱**。原生 `read` 按实际尝试的路径记录结果，同批次中的成功读取不会掩盖其他文件的失败。缺失路径会单独记录，不计为成功，也不会单独阻止验收。`verify` 中可识别的 Node/Python 内联探测脚本出错后，同一里程碑中成功复验相同目标的修正脚本或替代探测可以解除该失败，包括在后续会话中复验。复合命令中的探测脚本出错后，若拆分复验无法自动匹配，独立只读 Replanner 可核对原始失败与后续实际成功的命令，并在覆盖全部要求时确认复验。其他未解决的工具失败需要成功重试或通过控制器检查。允许 `glob` 时，Bash 的变更根据项目文件元数据估算，不能替代测试。
+
+规划、执行或终审会话报告阻塞时，独立的只读 **Replanner** 会话会结合原始目标、执行证据和剩余任务，判断是换方案继续、先做独立工作、补充前置任务，还是请用户介入。暂缓项保留原验收条件和失败证据。同一阶段或里程碑无进展地再次阻塞，会计入 `--max-stagnation`。决策会话计入会话数、时间和费用，不能绕过权限、中断或配置的上限。
+
+外部系统可用 `novi goal supervisor status ID --json` 读取监督上下文，`novi goal supervisor review ID --request-id audit-1 --json` 请求独立审查，或 `novi goal supervisor steer ID '优先推进客户查询' --request-id ticket-42 --json` 提交纠偏建议。运行中的目标在会话边界处理请求；用 `novi goal supervisor status ID --request-id ticket-42 --json` 查询单条回执。详见[自动化调用指南](docs/automation.md)。
+
+交互执行 `/goal` 时，底栏固定显示阶段、里程碑进度、当前会话序号与上限，空间足够时还显示累计费用和目标 ID。规划摘要只显示一行预览。日志中的里程碑要求、验收结果、重试原因和阻塞报告会完整换行显示。超出一屏可用 Page Up 向上翻阅、End 返回底部。用 `/goal status ID` 重新查看，解决阻塞后用 `/goal resume ID` 继续。在另一终端用 `novi goal status ID --json` 查看完整记录，或用 `novi goal pause ID` 请求暂停；Esc 会立即中断。
+
+默认最多 32 个会话、7200 秒运行时间、连续 3 次无进展或同一里程碑被退回 3 次。长任务每个会话至少需要 2 个模型步骤。进程被强制结束时按最后预留的时间片保守计时，可能多计最多 5 秒。可用 `--max-iterations`、`--max-runtime`、`--max-stagnation` 及单会话 `--max-turns` 调整。恢复沿用已消耗的时间、会话数和费用，增加额度需显式提高总上限。启用费用上限时，费用未知会阻止继续请求；最后一次请求可能超出额度。`$NOVI_HOME/goals/ID/state.json` 保存目标和工作记录，按敏感数据管理。详见[自动化调用指南](docs/automation.md)。
 
 ## 脚本调用
 
@@ -348,7 +388,7 @@ printf '解释 Rust 的 Result 类型\n' | novi -p - --json
 
 工作台可用 `novi capabilities --json` 预检，设置独立的 `NOVI_HOME`，再用 `--policy` 按工具授权。CLI 和 `novi acp --policy FILE` 都支持此策略。原生 `mkdir`、`move`、`delete` 支持在禁用 Bash 时管理项目文件。参见[自动化调用指南](docs/automation.md)，包含双向控制、超时、停止、恢复和事件补取示例。
 
-`-p` 或管道输入默认禁止执行工具，包括只读工具。本地任务可用 `-p --policy FILE` 按需授权。传入 `--yes` 会开放全部工具，包含写文件和执行无沙箱的 Bash 命令。
+**升级提示**　请从旧脚本中删除 `--yes`。`-p` 和管道输入现在默认自动执行工具，包括写文件和运行无沙箱 Bash。若原脚本依赖默认禁用工具的行为，请用 `-p --policy FILE` 加载 `{"tools":{}}`。
 
 更多选项见 `novi --help`。开发与测试见 [AGENTS.md](AGENTS.md)。使用本地模拟服务对比 novi 与 FreeHand 的方法见[离线基准测试](benchmarks/README.md)。
 
@@ -372,7 +412,7 @@ version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packag
 
 只有推送新的 `vX.Y.Z` 标签才会触发 Release。`preflight` 统一核对版本和默认分支历史。仅当发布提交与 PR 实际测试的合并提交完全一致且检查成功时复用结果，否则先运行格式检查、Clippy 和 Linux x86_64 测试。通过后才并行构建三个平台的安装包。macOS 另跑测试，每个平台都核对二进制版本。
 
-`publish` 创建包含安装包和校验值的 GitHub Release。独立的 `homebrew` 任务下载并校验已发布文件，再[更新配方](scripts/publish-release.sh)。如果配方推送失败，解决分支权限或冲突后，在 Actions 中单独重跑 `homebrew` 即可，不需要重新构建或发布。
+`publish` 创建包含安装包和校验值的 GitHub Release。独立的 `homebrew` 任务下载并校验已发布文件，再[更新本仓库的 Homebrew 和 Arch 配方](scripts/publish-release.sh)。[发布到 AUR](aur/README.md) 由维护者另行操作。如果配方推送失败，解决分支权限或冲突后，在 Actions 中单独重跑 `homebrew` 即可，不需要重新构建或发布。
 
 下次发布前先 `git pull --ff-only` 同步配方。重跑工作流仍会使用原标签的提交。若该提交的版本有误，请修正版本并使用新标签，保留原标签。
 

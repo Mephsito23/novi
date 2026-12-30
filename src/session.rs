@@ -666,7 +666,7 @@ fn lock(dir: &Path) -> Result<File> {
     ))
 }
 
-fn try_lock(dir: &Path) -> Result<Option<File>> {
+pub(crate) fn try_lock(dir: &Path) -> Result<Option<File>> {
     #[cfg(windows)]
     let file = crate::platform::private_file()
         .create(true)
@@ -1130,9 +1130,8 @@ impl Session {
 
     pub fn start(
         &mut self,
-        task: &str,
         service: &crate::model::Model,
-        draft: &crate::tui::Draft,
+        input: &crate::agent::TaskInput<'_>,
         context: Option<&str>,
         on_saved: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<()> {
@@ -1152,8 +1151,9 @@ impl Session {
             writeln!(file, "{}", serde_json::to_string(&self.info.aggregate())?)?;
         }
         self.info.cwd = Some(env::current_dir()?);
+        let task = service.redact(input.text.to_owned());
         if self.info.title.is_empty() {
-            self.info.title = title(task);
+            self.info.title = title(&task);
         }
         if !self.info.model.is_empty() && self.info.model != *model {
             self.transcript.drop_reasoning();
@@ -1161,21 +1161,21 @@ impl Session {
         }
         self.info.model = model.to_owned();
         self.info.remember(&service.config);
-        let mut item = message("user", task);
+        let mut item = message("user", &task);
         let parts = item["content"]
             .as_array_mut()
             .context("invalid user message")?;
-        for url in draft.images() {
+        for (url, _) in &input.images {
             let url = crate::tui::fit_image(url, service.config.image_limit)?;
             parts.push(json!({"type":"input_image","image_url":url}));
         }
-        let entry = if draft.queued || draft.shared_shell || draft.images().next().is_some() {
+        let entry = if input.queued || input.shared_shell || !input.images.is_empty() {
             let mut entry =
-                crate::attachments::journal(&self.transcript.dir, &item, draft, service)?;
-            if draft.shared_shell {
+                crate::attachments::journal(&self.transcript.dir, &item, input, service)?;
+            if input.shared_shell {
                 entry["input_history"] = json!("");
                 entry["source"] = json!("shell");
-            } else if draft.queued {
+            } else if input.queued {
                 entry["source"] = json!("queue");
             }
             Some(entry)

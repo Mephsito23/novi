@@ -6,6 +6,7 @@ pub use busy::during;
 mod editing;
 #[cfg(unix)]
 mod events;
+pub(crate) mod goal;
 mod meter;
 mod picker;
 pub use picker::secret;
@@ -40,6 +41,10 @@ const FPS: f64 = 60.;
 const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Show commands and shortcuts"),
     ("/new", "Start a fresh conversation"),
+    (
+        "/goal",
+        "Run a long task · Esc interrupts · status/pause from another terminal",
+    ),
     ("/sessions", "List sessions · --all for every folder"),
     ("/resume", "Choose a session or enter its ID"),
     ("/fork", "Continue in a copy"),
@@ -131,7 +136,7 @@ pub fn help(ui: Ui) {
         for &(cmd, about) in COMMANDS {
             let category = match cmd {
                 "/fork" | "/branch" | "/context" | "/copy" | "/thinking" | "/export"
-                | "/review" | "/init" => "Conversation",
+                | "/review" | "/init" | "/goal" => "Conversation",
                 "/sessions" | "/new" | "/clear" | "/resume" | "/status" | "/delete" | "/rename"
                 | "/exit" | "/quit" => "Session",
                 "/model" | "/effort" | "/usage" => "Model",
@@ -386,8 +391,14 @@ pub fn final_summary(items: &[serde_json::Value]) {
 pub fn take_summaries() -> Vec<String> {
     with(|v| std::mem::take(&mut v.summaries)).unwrap_or_default()
 }
-pub fn usage(footer: Footer) {
-    with(|v| v.footer = footer);
+pub fn usage(mut footer: Footer) {
+    with(|v| {
+        // The Goal row shows cumulative spend instead of a second, per-session price.
+        if v.goal.is_some() {
+            footer.cost = None;
+        }
+        v.footer = footer;
+    });
 }
 pub fn end_preview(keep: bool) {
     with(|v| v.screen.finish_preview(keep));
@@ -434,6 +445,9 @@ pub fn pending_session(info: &crate::session::Info, model: &str, effort: Option<
 pub fn session_status(info: &crate::session::Info, cfg: &crate::config::Config) {
     with(|v| {
         v.image_limit = cfg.image_limit;
+        if let Some(goal) = &mut v.goal {
+            goal.cost = info.run_cost.usd();
+        }
         v.info = Some(info.clone());
         v.connection = Some(crate::ui::Status::new(cfg, &v.project));
         v.server = cfg.endpoint.host_str().unwrap_or_default().to_string();
@@ -851,6 +865,9 @@ pub async fn work<T>(local: bool, f: impl Future<Output = Result<T>>) -> Result<
     with(|v| {
         refresh_footer();
         v.phase = "idle";
+        if v.goal.take().is_some() {
+            v.screen.bottom();
+        }
         v.screen.live_tool = Default::default();
         v.screen.dirty = true;
         v.steering = 0;
@@ -1070,6 +1087,7 @@ struct View {
     ui: Ui,
     editor: Editor,
     footer: Footer,
+    goal: Option<goal::Progress>,
     sessions: Option<Vec<crate::session::Info>>,
     rename_id: Option<String>,
     waiting: Option<oneshot::Sender<io::Result<Option<Draft>>>>,
@@ -1132,6 +1150,7 @@ impl View {
                 }
             },
             footer: Footer::idle(label),
+            goal: None,
             sessions: None,
             rename_id: None,
             waiting: None,
@@ -1327,7 +1346,11 @@ impl View {
         }
         if self.cancel.is_some() {
             if self.local {
-                self.flash("Local command running · Esc to cancel");
+                self.flash(if self.goal.is_some() {
+                    "Goal running · Esc to interrupt"
+                } else {
+                    "Local command running · Esc to cancel"
+                });
                 return;
             }
             let task = self.editor.draft.text.trim_end();
@@ -2096,27 +2119,24 @@ impl View {
             };
             let search = fit(&format!(" ⌕ {scope}: {query}"), width - 1);
             let x = search.width();
-            return self.screen.draw(
-                vec![
-                    rule.clone(),
-                    search,
-                    rule,
-                    self.footer
-                        .layout(
-                            ui,
-                            width,
-                            busy,
-                            Some("Tab your messages · Type to find · Esc close"),
-                            false,
-                        )
-                        .0,
-                ],
-                1,
-                x,
-                width,
-                height,
-                Some(&self.footer),
+            let mut rows = vec![rule.clone(), search, rule];
+            if let Some(goal) = &self.goal {
+                rows.push(goal.bar(ui, width));
+            }
+            rows.push(
+                self.footer
+                    .layout(
+                        ui,
+                        width,
+                        busy,
+                        Some("Tab your messages · Type to find · Esc close"),
+                        false,
+                    )
+                    .0,
             );
+            return self
+                .screen
+                .draw(rows, 1, x, width, height, Some(&self.footer));
         }
         let mut lines = Vec::new();
         if busy && height >= 6 && !showing {
@@ -2156,7 +2176,7 @@ impl View {
             if self.chars > 0 {
                 extra(&format!(" · ↓ ~{} tokens", self.chars.div_ceil(4)));
             }
-            if self.phase != "Stopping" {
+            if self.phase != "Stopping" && self.goal.is_none() {
                 extra(if self.side_stop.is_some() {
                     " · Esc stops local shell"
                 } else {
@@ -2245,7 +2265,7 @@ impl View {
                 lines.push(ui.paint(Accent, &fit(&format!(" ↳ {entry}{suffix}"), width)));
             }
         }
-        if busy && height > 10 && !showing {
+        if busy && height > 10 && !showing && self.goal.is_none() {
             lines.push(String::new());
         }
         if let Some(slam) = &self.slam {
@@ -2294,6 +2314,8 @@ impl View {
                     "Session number or ID"
                 } else if showing && !busy {
                     "Finishing display · type to skip animation"
+                } else if let Some(goal) = &self.goal {
+                    goal.hint(width - 4)
                 } else if busy && self.local {
                     "Local command running · Esc to cancel"
                 } else if busy {
@@ -2321,6 +2343,9 @@ impl View {
             }
         }
         lines.push(rule);
+        if let Some(goal) = &self.goal {
+            lines.push(goal.bar(ui, width));
+        }
         let count = choices
             .len()
             .min(height.saturating_sub(lines.len() + 2).min(8));
@@ -2456,6 +2481,7 @@ impl View {
                     &fit(&format!("   {}", hint.unwrap_or_default()), width),
                 )
             } else {
+                let hint = hint.or(self.goal.as_ref().map(|_| "Esc to interrupt"));
                 let (line, origin) = self.footer.layout(ui, width, busy, hint, showing);
                 if !showing {
                     self.bar_origin = origin;

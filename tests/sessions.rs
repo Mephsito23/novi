@@ -50,7 +50,7 @@ async fn resume_retains_history_totals_and_call_ids_between_processes() {
     let first = complete(vec![call("once", "echo executed >> marker")]);
     ok(run(
         dir,
-        &["--yes", "第一个问题\nextra"],
+        &["第一个问题\nextra"],
         vec![first.clone(), complete(vec![text("one")])],
     )
     .await
@@ -72,7 +72,7 @@ async fn resume_retains_history_totals_and_call_ids_between_processes() {
     assert_eq!(updated["input_tokens"], 90);
     assert_eq!(updated["output_tokens"], 15);
     assert_eq!(updated["created_at"], meta["created_at"]);
-    let (out, _) = run(dir, &["-c", "--yes", "repeat"], vec![first]).await;
+    let (out, _) = run(dir, &["-c", "repeat"], vec![first]).await;
     fails(out, "duplicate call_id");
     assert_eq!(
         fs::read_to_string(dir.join("marker")).unwrap(),
@@ -170,7 +170,7 @@ async fn fork_rename_export_trash_and_restore_preserve_source() {
     let edit = r#"echo '{"items":[]}' > "$NOVI_SESSION/transcript.json"; echo tool-output"#;
     ok(run(
         dir,
-        &["--yes", "original task"],
+        &["original task"],
         vec![
             complete(vec![call("edit", edit)]),
             complete(vec![text("original answer")]),
@@ -307,12 +307,7 @@ async fn interrupted_batch_preserves_completed_calls_and_never_runs_missing_ones
         .to_string(),
     )
     .unwrap();
-    let (out, req) = run(
-        dir,
-        &["-c", "--yes", "next"],
-        vec![complete(vec![text("ok")])],
-    )
-    .await;
+    let (out, req) = run(dir, &["-c", "next"], vec![complete(vec![text("ok")])]).await;
     ok(out);
     let input = req[0]["input"].as_array().unwrap();
     let outputs: Vec<_> = input
@@ -354,12 +349,7 @@ async fn recovery_only_appends_missing_journal_records() {
             writeln!(journal, "{item}").unwrap();
         }
         drop(journal);
-        let (out, req) = run(
-            dir,
-            &["-p", "-c", "--yes", "next"],
-            vec![complete(vec![text("ok")])],
-        )
-        .await;
+        let (out, req) = run(dir, &["-p", "-c", "next"], vec![complete(vec![text("ok")])]).await;
         ok(out);
         assert!(!dir.join("marker").exists());
         assert!(!path.with_file_name("pending.json").exists());
@@ -408,7 +398,7 @@ async fn recovery_after_last_good_write_does_not_duplicate_tools_on_rollback() {
     fs::write(path.with_file_name("last_good.json"), saved.to_string()).unwrap();
     let (out, requests) = run(
         dir,
-        &["-p", "-c", "--yes", "next"],
+        &["-p", "-c", "next"],
         vec![
             json!({"error":{"message":"rejected"}}),
             complete(vec![text("ok")]),
@@ -537,7 +527,7 @@ async fn edited_out_call_cannot_be_replayed_after_restarting() {
     );
     ok(run(
         dir,
-        &["--yes", "run"],
+        &["run"],
         vec![
             call_once.clone(),
             complete(vec![edit]),
@@ -546,7 +536,7 @@ async fn edited_out_call_cannot_be_replayed_after_restarting() {
     )
     .await
     .0);
-    let (out, _) = run(dir, &["--yes", "-c", "next"], vec![call_once]).await;
+    let (out, _) = run(dir, &["-c", "next"], vec![call_once]).await;
     fails(out, "duplicate call_id");
     assert_eq!(fs::read_to_string(dir.join("log")).unwrap(), "run\n");
 }
@@ -651,7 +641,7 @@ async fn resume_uses_saved_model_and_effort_unless_explicitly_overridden() {
 async fn html_renders_safe_markdown_and_collapsible_tools() {
     let tmp = tempdir().unwrap();
     let home = tmp.path();
-    ok(run(home, &["--yes","<script>"],vec![complete(vec![call("one", "echo 'tool <tag>'")]),complete(vec![text("**bold** <script>evil</script> [bad](javascript:evil) ![img](https://example.org/pixel)\n\n```rs\nx < y\n```")])]).await.0);
+    ok(run(home, &["<script>"],vec![complete(vec![call("one", "echo 'tool <tag>'")]),complete(vec![text("**bold** <script>evil</script> [bad](javascript:evil) ![img](https://example.org/pixel)\n\n```rs\nx < y\n```")])]).await.0);
     let html = ok(local(
         home,
         &[
@@ -759,7 +749,7 @@ async fn same_endpoint_accepts_secret_rotation_but_not_another_credential_source
         let args: &[&str] = if secret == "first-key" {
             &["start"]
         } else {
-            &["--yes", "-c", "again"]
+            &["-c", "again"]
         };
         let responses = if allowed {
             vec![complete(vec![text("ok")])]
@@ -855,7 +845,7 @@ async fn html_reads_safe_command_archive_and_falls_back_to_journal() {
     .unwrap();
     let (out, req) = run(
         dir,
-        &["--yes", "test"],
+        &["test"],
         vec![
             complete(vec![call("tool", "cat data")]),
             complete(vec![text("done")]),
@@ -989,7 +979,7 @@ async fn tool_stats_count_started_calls_and_bash_commands_without_copying_argume
     invalid["arguments"] = json!("{}");
     let (out, _) = run(
         d,
-        &["--yes", "-p", "test"],
+        &["-p", "test"],
         vec![
             complete(vec![
                 read,
@@ -1008,7 +998,7 @@ async fn tool_stats_count_started_calls_and_bash_commands_without_copying_argume
     );
     let (out, _) = run_with(
         d,
-        &["--yes", "-p", "-c", "again"],
+        &["-p", "-c", "again"],
         vec![
             complete(vec![call("b", "false")]),
             complete(vec![text("done")]),
@@ -1076,7 +1066,7 @@ async fn export_home_stats_and_no_overwrite() {
     let d = home.path();
     let (out, _) = run(
         d,
-        &["--yes", "-p", "test"],
+        &["-p", "test"],
         vec![
             complete(vec![call("a", "echo test")]),
             complete(vec![text("ok")]),

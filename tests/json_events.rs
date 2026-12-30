@@ -47,7 +47,7 @@ async fn session_stream_tool_and_resumed_usage() {
     ]);
     let mut second = complete(vec![text("done")]);
     second["usage"]["input_tokens_details"] = json!({"cached_tokens":12,"cache_write_tokens":4});
-    let (out, req) = run(d, &["-p", "--json", "--yes", "go"], vec![first, second]).await;
+    let (out, req) = run(d, &["-p", "--json", "go"], vec![first, second]).await;
     assert!(out.status.success(), "{out:?}");
     let events = rows(&out);
     let start = &events[0];
@@ -133,7 +133,7 @@ async fn denied_tool_ends_before_failure_without_execution() {
     let home = tempdir().unwrap();
     let (out, _) = run(
         home.path(),
-        ARGS,
+        &["-p", "--json", "--ask", "task"],
         vec![complete(vec![call("deny", "touch forbidden")])],
     )
     .await;
@@ -174,7 +174,7 @@ async fn retries_and_context_edit_are_structured() {
     );
     let (out, _) = run(
         home.path(),
-        &["--yes", "-p", "--json", "go"],
+        &["-p", "--json", "go"],
         vec![
             busy,
             complete(vec![]),
@@ -551,7 +551,7 @@ async fn edit_metadata_distinguishes_a_view_from_replacing_history() {
     fs::write(d.join("view.json"), items.to_string()).unwrap();
     let (out, _) = run(
         d,
-        &["-p", "--json", "--yes", "--resume", "view", "look"],
+        &["-p", "--json", "--resume", "view", "look"],
         vec![
             complete(vec![call(
                 "view",

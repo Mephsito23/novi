@@ -36,7 +36,7 @@ async fn tool_outcome_is_not_conversation_outcome() {
     let d = dir.path();
     let (out, _) = run(
         d,
-        &["-p", "--json", "--yes", "go"],
+        &["-p", "--json", "go"],
         vec![
             complete(vec![call("a", "echo compiling; exit 7")]),
             complete(vec![text("Failed check")]),
@@ -301,7 +301,7 @@ async fn moves_never_replace_and_deletes_require_current_read() {
     }
     let (out, _) = run(
         d,
-        &["--yes", "-p", "--json", "go"],
+        &["-p", "--json", "go"],
         vec![
             complete(vec![
                 native("0", "delete", json!({"path":"a"})),
@@ -363,7 +363,6 @@ async fn run_budget_and_usage_are_independent() {
             "--json",
             "--max-cost-usd",
             "0.01",
-            "--yes",
             "--resume",
             &id,
             "second",
@@ -444,7 +443,6 @@ async fn child_on(
         .args([
             "-p",
             "--json",
-            "--yes",
             if more.contains(&"--control") {
                 "-"
             } else {
@@ -661,7 +659,7 @@ async fn decimal_budget_stops_at_exact_limit() {
         .collect();
     let (out, _) = run(
         dir.path(),
-        &["-p", "--json", "--yes", "--max-cost-usd", "1", "task"],
+        &["-p", "--json", "--max-cost-usd", "1", "task"],
         responses,
     )
     .await;
@@ -972,7 +970,7 @@ async fn post_turn_does_not_replace_the_failure_phase() {
     .unwrap();
     let (out, _) = run(
         d,
-        &["-p", "--json", "task"],
+        &["-p", "--json", "--ask", "task"],
         vec![complete(vec![call("deny", "true")])],
     )
     .await;
@@ -987,7 +985,7 @@ async fn skipped_batch_calls_are_counted() {
     let dir = tempdir().unwrap();
     let (out, _) = run(
         dir.path(),
-        &["-p", "--json", "go"],
+        &["-p", "--json", "--ask", "go"],
         vec![complete(vec![
             call("a", "true"),
             call("b", "true"),

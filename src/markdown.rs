@@ -465,13 +465,16 @@ impl Blocks {
                 self.syntax = highlighter(ui, lang);
                 continue;
             }
-            if mermaid::header(trimmed) {
-                let end = i + lines[i..].iter().take_while(|s| mermaid::row(s)).count();
+            if let Some(mut diagram) = mermaid::header(trimmed) {
+                let mut end = i + lines[i..].iter().take_while(|s| diagram.row(s)).count();
+                let complete = !preview || end < lines.len() - usize::from(partial);
+                // Blank lines between diagram rows belong to the diagram, not its trailing gap.
+                while end > i && lines[end - 1].trim().is_empty() {
+                    end -= 1;
+                }
                 if end > i {
                     let source = &lines[i - 1..end];
-                    if (!preview || end < lines.len() - usize::from(partial))
-                        && let Some(rows) = mermaid::render(ui, source, width)
-                    {
+                    if complete && let Some(rows) = mermaid::render(ui, source, width) {
                         result.extend(rows);
                     } else {
                         result.extend(source.iter().map(|s| ui.paint(Code, s)));
@@ -599,6 +602,16 @@ pub(crate) struct Stream {
 }
 impl Stream {
     pub fn push(&mut self, ui: Ui, delta: &str, finish: bool) -> String {
+        self.push_with_size(ui, delta, finish, crate::style::size)
+    }
+
+    fn push_with_size(
+        &mut self,
+        ui: Ui,
+        delta: &str,
+        finish: bool,
+        size: impl FnOnce() -> (usize, usize),
+    ) -> String {
         let safe = self.filter.feed(delta);
         if !ui.live {
             return safe;
@@ -610,7 +623,7 @@ impl Stream {
         if !finish && mermaid::oversized(0, self.pending.len()) && !safe.contains('\n') {
             return String::new();
         }
-        let (width, height) = crate::style::size();
+        let (width, height) = size();
         let width = width.max(5);
         let mut end = self.pending.len();
         if !finish {
@@ -618,6 +631,7 @@ impl Stream {
             // A single delta can close a code fence and start a table.
             let mut code = self.blocks.code.as_deref();
             let mut diagram = false;
+            let mut bare = None;
             let (mut rows, mut bytes) = (0, 0);
             let mut stable = 0;
             let mut offset = 0;
@@ -635,17 +649,23 @@ impl Stream {
                     }
                 } else if let Some((marker, info)) = fence(trimmed) {
                     code = Some(marker);
+                    bare = None;
                     diagram = mermaid::fence(info);
                     rows = 0;
                     bytes = 0;
                 } else {
-                    if mermaid::header(trimmed) {
-                        diagram = true;
+                    if let Some(header) = mermaid::header(trimmed) {
+                        if bare.replace(header).is_some() {
+                            stable = offset - line.len();
+                        }
                         rows = 1;
                         bytes = trimmed.len();
-                    } else {
-                        diagram &= mermaid::row(trimmed);
+                    } else if let Some(current) = &mut bare
+                        && !current.row(trimmed)
+                    {
+                        bare = None;
                     }
+                    diagram = bare.is_some();
                     if !diagram && line.contains('|') {
                         continue;
                     }
@@ -832,6 +852,374 @@ mod tests {
     }
 
     #[test]
+    fn mermaid_long_workflow_keeps_branches_next_to_their_source() {
+        let ui = Ui::new(Default::default());
+        let source = "flowchart TD
+    A[用户设定目标] --> B[分析项目并制定计划]
+    B --> C[选择下一项任务]
+    C --> D[启动 Agent 会话]
+    D --> E[调用工具、修改代码、运行测试]
+    E --> F{本轮 Agent 结束？}
+    F -->|否| E
+    F -->|是| G[独立验证执行结果]
+    G --> H[保存进度和工作记录]
+    H --> I{整体目标是否达成？}
+    I -->|是| J[最终审查和验收]
+    I -->|否| K[调整计划]
+    J -->|通过| L[完成任务]
+    J -->|发现遗漏| K
+    K --> M{是否需要用户介入？}
+    M -->|否| C
+    M -->|是| N[暂停并等待用户]
+    N --> C";
+        let fenced = format!("```mermaid\n{source}\n```");
+        let mut live = ui;
+        live.live = true;
+        let diagram = clean(&render(live, source, 79));
+        let narrow = clean(&render(live, source, 44));
+        assert!(narrow.contains(|c| ('⠁'..='⣿').contains(&c)), "{narrow}");
+        assert!(narrow.lines().all(|s| s.width() <= 44));
+        assert!(narrow.contains("发现遗漏") && narrow.contains("修改代码、运行测试"));
+        assert_eq!(narrow, clean(&render(ui, &fenced, 44)));
+        assert!(diagram.contains(|c| ('⠁'..='⣿').contains(&c)), "{diagram}");
+        assert_eq!(diagram, clean(&render(ui, &fenced, 79)));
+        assert_eq!(diagram.matches(" 否 ").count(), 3);
+        assert_eq!(diagram.matches("▾ 是").count(), 3);
+        assert!(diagram.contains("发现遗漏") && diagram.contains("通过"));
+        assert_eq!(diagram.matches('▾').count(), 12);
+        assert_eq!(diagram.matches(['◂', '▸']).count(), 3);
+        for (title, arrow) in [
+            ("选择下一项任务", '▸'),
+            ("调用工具", '◂'),
+            ("调整计划", '◂'),
+        ] {
+            assert!(
+                diagram
+                    .lines()
+                    .any(|row| row.contains(title) && row.contains(arrow))
+            );
+        }
+        assert!(diagram.lines().all(|s| s.width() <= 79));
+        for columns in [41, 40] {
+            let styled = render(live, source, columns);
+            let out = clean(&styled);
+            assert_eq!(out, clean(&render(ui, &fenced, columns)));
+            assert!(out.lines().count() <= 34 && !out.contains("-->"), "{out}");
+            assert!(out.lines().all(|s| s.width() <= columns), "{out}");
+            assert!(styled.contains(&live.paint(Bold, "本轮 Agent 结束？")));
+            assert!(styled.contains(&live.paint(Accent, "↶ 05")));
+            for label in [
+                "05  ●  调用工具、修改代码、运行测试",
+                "06  ◇  本轮 Agent 结束？",
+                "├─ 否 ──↶ 05",
+                "├─ 否 ──▸ 12  调整计划",
+                "├─ 发现遗漏 ──▸ 12",
+                "▾  通过",
+                "11  ◉  完成任务",
+                "12  ●  调整计划",
+                "╰─↶ 03",
+            ] {
+                assert!(out.contains(label), "{out}");
+            }
+            assert_eq!(out.matches("↶ 03").count(), 2);
+            assert_eq!(out.matches("▾  是").count(), 3);
+        }
+        check_splits_at(
+            live,
+            source,
+            "I -->|否|",
+            (44, 12),
+            source.match_indices('\n').map(|(i, _)| i + 1),
+        );
+    }
+
+    #[test]
+    fn mermaid_braille_diamond_preserves_text_and_branch_labels() {
+        let ui = Ui::new(Default::default());
+        let source =
+            "flowchart TB\nA[执行任务] --> B{Agent 完成？}\nB -->|否| A\nB -->|是| C[保存结果]";
+        let out = clean(&render(ui, source, 48));
+        assert!(out.contains(|c| ('⠁'..='⣿').contains(&c)), "{out}");
+        assert!(out.contains("Agent 完成？") && out.contains("否") && out.contains("是"));
+        assert!(out.contains('◂') && out.contains("保存结果"));
+        assert!(out.lines().all(|s| s.width() <= 48));
+    }
+
+    #[test]
+    fn mermaid_bare_flow_stops_before_surrounding_text() {
+        let ui = Ui::new(Default::default());
+        let flow = "flowchart TB\nsubgraph S\nA --> B\nend";
+        let diagram = clean(&render(ui, flow, 80));
+        assert!(diagram.contains('▾'));
+        for text in [
+            "class Foo:\n    pass",
+            "end",
+            "run() returns **true**",
+            "普通段落",
+            "This step --> the next one",
+        ] {
+            let out = clean(&render(ui, &format!("{flow}\n\n{text}"), 80));
+            let tail = clean(&render(ui, text, 80)).replacen(" ├─ ", " │  ", 1);
+            assert_eq!(out, format!("{diagram}\n │  \n{tail}"), "{text}");
+        }
+        let out = clean(&render(ui, &format!("{flow}\nend\n**done**"), 80));
+        assert!(out.ends_with(" │  end\n │  done"), "{out}");
+    }
+
+    #[test]
+    fn mermaid_bare_sequence_keeps_later_messages() {
+        let ui = Ui::new(Default::default());
+        for body in [
+            "Note right of B: Validate request",
+            "alt ok\nB->>A: yes\nelse error\nB->>A: no\nend",
+            "loop retry\nB->>B: wait\nend",
+            "activate B\nB->>B: work\ndeactivate B",
+            "B->>A",
+            "B -->> A: received",
+            "\n%% internal message\nB->>A: ok",
+            "api-gateway->>A: update",
+            "par read\nA->>B: read\nand write\nA->>B: write\nend",
+        ] {
+            let source = format!("sequenceDiagram\nA->>B: Request\n{body}\nB-->>A: Response");
+            let out = clean(&render(ui, &source, 120));
+            let fenced = clean(&render(ui, &format!("```mermaid\n{source}\n```"), 120));
+            assert!(
+                fenced.contains("Response") && !fenced.contains("sequenceDiagram"),
+                "{fenced}"
+            );
+            assert_eq!(out, fenced, "{body}");
+        }
+        let unsupported = "sequenceDiagram\nA->>B: Request\ncreate participant C\nB->>C: Response";
+        let raw = clean(&render(ui, &format!("```text\n{unsupported}\n```"), 120));
+        assert_eq!(clean(&render(ui, unsupported, 120)), raw);
+    }
+
+    const GROUPED_FLOW: &str = r#"flowchart TB
+    subgraph Browser["浏览器 Browser"]
+        UI["页面"] --> API["API Client"]
+    end
+
+    subgraph Backend["后端"]
+        G["Gateway Service"]
+        A["Search Service"]
+        B["Report Service"]
+        C["History Service"]
+        D["Metrics Service"]
+        E["Export Service"]
+        F["Events Service"]
+    end
+
+    API --> G
+    G --> A
+    G --> B
+    G --> C
+    G --> D
+    G --> E
+    G --> F
+
+    A --> DB[("PostgreSQL")]
+    B --> DB"#;
+    const LONG_SEQUENCE: &str = "sequenceDiagram
+    participant P as 查询页面
+    participant C as API Client
+    participant G as Gateway
+
+    P->>C: fetchSearchResults(query)
+    C->>G: GET /api/search/results
+    G->>G: 参数校验
+    G-->>P: 更新页面状态";
+
+    #[test]
+    fn mermaid_compact_keeps_duplicate_nodes_distinct() {
+        let ui = Ui::new(Default::default());
+        let flow = GROUPED_FLOW
+            .replace("Search Service", "Worker")
+            .replace("Report Service", "Worker");
+        let out = clean(&render(ui, &flow, 48));
+        for id in ["A", "B"] {
+            assert!(
+                out.contains(&format!("Gateway Service ──▸ Worker ({id})")),
+                "{out}"
+            );
+            assert!(
+                out.contains(&format!("Worker ({id}) ──▸ PostgreSQL")),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn mermaid_compact_keeps_dashed_self_calls_distinct() {
+        let ui = Ui::new(Default::default());
+        let out = clean(&render(
+            ui,
+            &format!("{LONG_SEQUENCE}\n    G-->>G: 参数校验"),
+            48,
+        ));
+        assert!(
+            out.contains("↻─  参数校验") && out.contains("↻┄  参数校验"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn mermaid_grouped_flow_and_long_sequence() {
+        let ui = Ui::new(Default::default());
+        let (flow, sequence) = (GROUPED_FLOW, LONG_SEQUENCE);
+        let bare = format!("{flow}\n\n{sequence}\n\n**结束**");
+        let fenced = format!("```mermaid\n{flow}\n```\n\n```mermaid\n{sequence}\n```\n\n**结束**");
+        for columns in [48, 80, 160] {
+            let out = clean(&render(ui, &bare, columns));
+            assert_eq!(out, clean(&render(ui, &fenced, columns)));
+            assert!(out.lines().all(|s| s.width() <= columns));
+            assert!(
+                !out.contains("flowchart") && !out.contains("sequenceDiagram"),
+                "{out}"
+            );
+            for label in [
+                "浏览器 Browser",
+                "后端",
+                "PostgreSQL",
+                "查询页面",
+                "GET /api/search/results",
+                "更新页面状态",
+            ] {
+                assert!(out.contains(label), "{out}");
+            }
+            if columns == 48 {
+                assert_eq!(
+                    out.matches(" ──▸ ").count(),
+                    flow.matches("-->").count(),
+                    "{out}"
+                );
+                assert!(out.contains("API Client ──▸ Gateway Service"));
+                assert!(out.contains("├───▸   ┆   fetchSearchResults(query)"));
+                assert!(out.contains("┆   ┆   ↻─  参数校验"));
+                assert!(out.contains("◂┄┄┄┄┄┄┄┤   更新页面状态"));
+            }
+            assert!(out.ends_with(" │  结束"));
+        }
+        let raw = clean(&render(ui, &bare, 20));
+        assert!(raw.contains("API --> G") && raw.contains("G-->>P: 更新页面状态"));
+    }
+
+    #[test]
+    fn mermaid_nested_group_links() {
+        let ui = Ui::new(Default::default());
+        let source = r#"flowchart TB
+    subgraph Frontend["前端"]
+        Shell["Application Shell<br/>导航 / 工作区 / 用户中心"]
+        Router["Router"]
+
+        subgraph Modules["业务领域模块"]
+            Search["搜索"]
+            History["历史记录"]
+        end
+
+        subgraph Foundation["前端公共基础设施"]
+            UI["Design System"]
+            SDK["Typed API Client"]
+        end
+
+        Shell --> Router
+        Router --> Modules
+        Modules --> Foundation
+    end
+
+    subgraph Backend["服务端"]
+        API["Search API"]
+    end
+
+    SDK --> API
+    API --> DB[("PostgreSQL")]"#;
+        let fenced = format!("```mermaid\n{source}\n```");
+        for columns in [48, 80, 120, 160, 240] {
+            let out = clean(&render(ui, source, columns));
+            assert_eq!(out.matches("PostgreSQL").count(), 1, "{out}");
+            assert_eq!(out, clean(&render(ui, &fenced, columns)));
+            assert!(out.lines().all(|s| s.width() <= columns), "{out}");
+            assert_eq!(
+                out.matches("──▸").count(),
+                source.matches("-->").count(),
+                "{out}"
+            );
+            assert_eq!(out.matches("╰─").count(), 4);
+            for label in [
+                "Application Shell ──▸ Router",
+                "│    导航 / 工作区 / 用户中心",
+                "Router ──▸ 业务领域模块",
+                "业务领域模块 ──▸ 前端公共基础设施",
+                "│  ╭─ 业务领域模块",
+                "│  │  搜索",
+                "│  │  历史记录",
+                "│  ╭─ 前端公共基础设施",
+                "│  │  Typed API Client ──▸ Search API",
+                "│  Search API ──▸ PostgreSQL",
+            ] {
+                assert!(out.contains(label), "{out}");
+            }
+        }
+        assert!(clean(&render(ui, source, 20)).contains("Modules --> Foundation"));
+        let mut live = ui;
+        live.live = true;
+        check_splits_at(
+            live,
+            source,
+            "Modules --> Foundation",
+            (80, 12),
+            source.match_indices("\n\n").map(|(i, _)| i + 2),
+        );
+    }
+
+    #[test]
+    fn mermaid_nested_group_without_group_links() {
+        let ui = Ui::new(Default::default());
+        let source = GROUPED_FLOW.replace(
+            "G[\"Gateway Service\"]",
+            "subgraph Inner\nG[\"Gateway Service\"]\nend",
+        );
+        let narrow = clean(&render(ui, &source, 48));
+        assert!(
+            narrow.contains("│  ╭─ Inner")
+                && narrow.contains("│  │  Gateway Service ──▸ Search Service"),
+            "{narrow}"
+        );
+        assert_eq!(narrow.matches("──▸").count(), source.matches("-->").count());
+        let wide = clean(&render(ui, &source, 240));
+        assert!(wide.contains('▾') && wide.contains("Inner"), "{wide}");
+    }
+
+    #[test]
+    fn mermaid_compact_rejects_features_it_cannot_draw() {
+        let ui = Ui::new(Default::default());
+        for source in [
+            GROUPED_FLOW.replace("G --> A", "G -.-> A"),
+            GROUPED_FLOW.replace("G --> A", "G <--> A"),
+            format!("{LONG_SEQUENCE}\nNote over G: Done"),
+            format!("{LONG_SEQUENCE}\nactivate G\nG->>G: work\ndeactivate G"),
+            format!("{LONG_SEQUENCE}\nloop retry\nG->>G: work\nend"),
+            LONG_SEQUENCE.replace(
+                "participant C as API Client",
+                "box Client\nparticipant C as API Client\nend",
+            ),
+            LONG_SEQUENCE.replace("sequenceDiagram", "sequenceDiagram\nautonumber"),
+            format!("{LONG_SEQUENCE}\nG->P: data"),
+            format!("{LONG_SEQUENCE}\nG-->P: data"),
+        ] {
+            let fenced = format!("```mermaid\n{source}\n```");
+            let raw = format!("```text\n{source}\n```");
+            assert_ne!(
+                clean(&render(ui, &fenced, 240)),
+                clean(&render(ui, &raw, 240)),
+                "{source}"
+            );
+            let expected = clean(&render(ui, &raw, 48));
+            assert_eq!(clean(&render(ui, &fenced, 48)), expected, "{source}");
+            assert_eq!(clean(&render(ui, &source, 48)), expected, "{source}");
+        }
+    }
+
+    #[test]
     fn mermaid_branches_stay_outside_class_boxes() {
         let ui = Ui::new(Default::default());
         let draw = |body: &str| {
@@ -903,7 +1291,7 @@ mod tests {
             ("flowchart TD\nA([开始]) --> B([结束])", "│  开始  │"),
             (
                 "flowchart TD\nA[用户登录] --> B{账号是否存在？}\nB -->|否| C[注册账号]\nB -->|是| D[验证密码]\nC --> D\nD --> E{密码正确？}\nE -->|否| F[提示错误]\nF --> D\nE -->|是| G[进入工作台]",
-                "否 ││",
+                "▾ 否",
             ),
             (
                 "sequenceDiagram\nparticipant U as 用户\nparticipant W as 工作台\nparticipant A as Agent\nparticipant D as 数据库\nU->>W: 提交开发需求\nW->>D: 读取源码快照\nW->>A: 发送开发任务",
@@ -985,17 +1373,52 @@ mod tests {
             "图\n```mermaid\nflowchart TD\nA -->|是| B\n```\n\ngraph LR\nX --> Y\n\n**结束**",
             "|是",
         );
+        check_splits(
+            ui,
+            "flowchart TB\nsubgraph Group\nA --> B\nend\n\nB --> C\n\nsequenceDiagram\nparticipant U as 用户\n\nU->>A: 发送\nNote over A: 校验\nA-->>U: 返回\n\n**结束**",
+            "B --> C",
+        );
+    }
+
+    #[test]
+    fn mermaid_compact_stream_matches_final_layout() {
+        let mut ui = Ui::new(crate::style::Theme::Dark);
+        ui.live = true;
+        let source = format!("{GROUPED_FLOW}\n\n{LONG_SEQUENCE}\n\n**结束**");
+        let expected = clean(&render(ui, &source, 48));
+        assert!(expected.contains("API Client ──▸ Gateway Service") && expected.contains("↻─"));
+        let splits = source
+            .match_indices("\n\n")
+            .flat_map(|(i, _)| [i, i + 1, i + 2]);
+        check_splits_at(ui, &source, "sequenceDiagram", (48, 12), splits);
     }
 
     fn check_splits(ui: Ui, source: &str, marker: &str) {
-        let expected = render(ui, source, crate::style::size().0.max(5));
-        for (i, _) in source.char_indices() {
+        check_splits_at(
+            ui,
+            source,
+            marker,
+            crate::style::size(),
+            source.char_indices().map(|(i, _)| i),
+        );
+    }
+
+    fn check_splits_at(
+        ui: Ui,
+        source: &str,
+        marker: &str,
+        size: (usize, usize),
+        splits: impl Iterator<Item = usize>,
+    ) {
+        let expected = render(ui, source, size.0.max(5));
+        for i in splits {
             let mut stream = Stream::default();
-            let mut raw = stream.push(ui, &source[..i], false);
             let split = source.find(marker).unwrap().max(i);
-            raw += &stream.push(ui, &source[i..split], false);
-            raw += &stream.push(ui, &source[split..], false);
-            raw += &stream.push(ui, "", true);
+            let mut raw = String::new();
+            for delta in [&source[..i], &source[i..split], &source[split..]] {
+                raw += &stream.push_with_size(ui, delta, false, || size);
+            }
+            raw += &stream.push_with_size(ui, "", true, || size);
             let mut rows = vec![String::new()];
             for (index, update) in raw.split("\r\x1b[2K").enumerate() {
                 if index > 0 {

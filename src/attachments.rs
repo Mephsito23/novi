@@ -63,17 +63,17 @@ pub fn snapshot(dir: &Path, url: &str) -> Result<String> {
 pub fn journal(
     dir: &Path,
     item: &Value,
-    draft: &crate::tui::Draft,
+    input: &crate::agent::TaskInput<'_>,
     service: &crate::model::Model,
 ) -> Result<Value> {
-    let input = service.redact(crate::bash::redact_output(&draft.history_text()));
-    let mut entry = json!({"type":"message","role":"user","content":[item["content"][0]],"input_history":input});
+    let history = service.redact(crate::bash::redact_output(&input.history));
+    let mut entry = json!({"type":"message","role":"user","content":[item["content"][0]],"input_history":history});
     for (part, label) in item["content"]
         .as_array()
         .context("missing attachments")?
         .iter()
         .skip(1)
-        .zip(draft.image_names())
+        .zip(input.images.iter().map(|(_, label)| label))
     {
         let url = part["image_url"].as_str().context("missing image")?;
         let label = service.redact(format!("{label} · {}", describe(url)));

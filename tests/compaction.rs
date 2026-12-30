@@ -30,7 +30,7 @@ fn enabled() -> Value {
     json!({"compaction":{"enabled":true,"threshold_tokens":1000,"keep_recent_tokens":0}})
 }
 
-const ARGS: &[&str] = &["--yes", "--resume", "old", "continue"];
+const ARGS: &[&str] = &["--resume", "old", "continue"];
 
 #[tokio::test]
 async fn summary_is_isolated_and_keeps_the_original_history_and_call_ids() {
@@ -80,7 +80,7 @@ async fn summary_is_isolated_and_keeps_the_original_history_and_call_ids() {
     assert!(journal.contains("earlier answer") && !journal.contains("hidden summary"));
     let (out, _) = run(
         dir,
-        &["-c", "--yes", "again"],
+        &["-c", "again"],
         vec![complete(vec![call("written", "touch marker")])],
     )
     .await;
@@ -469,7 +469,7 @@ async fn edited_context_and_compaction_use_the_same_estimate() {
     let edit = call("edit", r#"cp edited "$NOVI_SESSION/transcript.json""#);
     let (out, _) = run(
         dir,
-        &["-p", "--json", "--yes", "--resume", "old", "go"],
+        &["-p", "--json", "--resume", "old", "go"],
         vec![complete(vec![edit]), reply("checkpoint"), reply("done")],
     )
     .await;
@@ -496,7 +496,7 @@ async fn tool_progress_can_trigger_compaction_without_replaying_the_command() {
     first["usage"]["input_tokens"] = json!(1500);
     let (out, req) = run(
         dir,
-        &["--yes", &"request ".repeat(200)],
+        &[&"request ".repeat(200)],
         vec![first, reply("task so far"), reply("finished")],
     )
     .await;

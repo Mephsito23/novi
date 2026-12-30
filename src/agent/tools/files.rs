@@ -70,6 +70,19 @@ pub(super) fn line(out: &mut String, prefix: &str, body: &str) {
     out.push('\n');
 }
 
+#[derive(Debug)]
+pub(super) struct ReadFailure {
+    message: String,
+    pub outcomes: Vec<&'static str>,
+}
+
+impl std::fmt::Display for ReadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for ReadFailure {}
+
 pub(super) fn read(
     root: &Path,
     skills: &[PathBuf],
@@ -89,7 +102,6 @@ pub(super) fn read(
     );
     let mut output = Output::default();
     let out = &mut output.text;
-    let mut any_read = false;
     for name in names {
         if out.len() >= MAX_OUTPUT {
             out.push_str("[batch truncated]\n");
@@ -112,11 +124,17 @@ pub(super) fn read(
         let (data, path) = match result {
             Ok(pair) => pair,
             Err(err) => {
+                let missing = err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                output
+                    .reads
+                    .push(if missing { "missing" } else { "failed" });
                 out.push_str(&format!("{name}: {err:#}\n"));
                 continue;
             }
         };
-        any_read = true;
+        output.reads.push("succeeded");
         if skill.is_none() {
             output.versions.insert(path, Sha256::digest(&data).into());
         }
@@ -130,7 +148,13 @@ pub(super) fn read(
             line(out, &format!("{} | ", i + 1), body);
         }
     }
-    ensure!(any_read, "{}", out.trim_end());
+    if !output.reads.contains(&"succeeded") {
+        return Err(ReadFailure {
+            message: out.trim_end().to_owned(),
+            outcomes: output.reads,
+        }
+        .into());
+    }
     Ok(output)
 }
 

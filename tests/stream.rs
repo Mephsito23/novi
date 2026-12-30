@@ -29,12 +29,7 @@ async fn stream_orders_items_and_executes_a_replayed_tool_only_once() {
         event(json!({"type":"response.output_text.delta","delta":"完成"})),
         json!({"response":complete(vec![text("完成")])})
     );
-    let (out, requests) = run(
-        dir.path(),
-        &["--yes", "task"],
-        vec![first.into(), last.into()],
-    )
-    .await;
+    let (out, requests) = run(dir.path(), &["task"], vec![first.into(), last.into()]).await;
     assert!(
         out.status.success(),
         "{}",
@@ -81,7 +76,7 @@ async fn final_message_supersedes_an_earlier_streamed_tool() {
     let home = tempdir().unwrap();
     let body = done(0, call("old", "touch forbidden"))
         + &event(json!({"type":"response.completed","response":complete(vec![text("final")])}));
-    let (out, _) = run(home.path(), &["--yes", "test"], vec![body.into()]).await;
+    let (out, _) = run(home.path(), &["test"], vec![body.into()]).await;
     assert!(out.status.success());
     assert_eq!(out.stdout, b"final\n");
     assert!(!home.path().join("forbidden").exists());
@@ -98,7 +93,7 @@ async fn incomplete_stream_keeps_text_but_discards_commands() {
     );
     let (out, req) = run(
         dir.path(),
-        &["--yes", "task"],
+        &["task"],
         vec![partial.into(), complete(vec![text("ok")])],
     )
     .await;
@@ -136,7 +131,7 @@ async fn failed_or_cut_stream_never_commits_or_runs_pending_items() {
             event(json!({"type":"response.output_text.delta","delta":"unfinished"})),
             done(0, call("a", "touch forbidden"))
         );
-        let (out, _) = run(dir.path(), &["--yes", "task"], vec![stream.into()]).await;
+        let (out, _) = run(dir.path(), &["task"], vec![stream.into()]).await;
         let error = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success() && error.contains(reason), "{error}");
         assert_eq!(out.status.code(), Some(1));
@@ -271,7 +266,7 @@ async fn retry_explicit_busy_stream_only_before_output() {
         if allowed {
             responses.push(complete(vec![text("ok")]));
         }
-        let (out, requests) = run(dir.path(), &["--yes", "task"], responses).await;
+        let (out, requests) = run(dir.path(), &["task"], responses).await;
         assert_eq!(out.status.success(), allowed, "{out:?}");
         if allowed {
             assert_eq!(requests[0], requests[1]);
@@ -324,7 +319,7 @@ async fn disconnected_text_retries_only_the_current_model_step() {
     let cut = event(json!({"type":"response.output_text.delta","delta":"lost fragment"}));
     let (out, requests) = run(
         dir.path(),
-        &["--yes", "task"],
+        &["task"],
         vec![
             complete(vec![call("once", "echo once >> marker")]),
             cut.into(),
@@ -372,7 +367,7 @@ async fn interruption_stops_at_irreversible_output_tool_and_budget_boundaries() 
     let tool =
         event(json!({"type":"response.function_call_arguments.delta","delta":"touch forbidden"}));
     for (settings, args, stream, reason) in [
-        (json!({}), vec!["--yes", "task"], tool, "not replayed"),
+        (json!({}), vec!["task"], tool, "not replayed"),
         (
             json!({}),
             vec!["-p", "--json", "task"],

@@ -116,6 +116,10 @@ pub async fn run_with(
             } else {
                 requests.push(read_request(&mut socket, auth.as_deref()).await);
             }
+            if response["mock_stall"] == true {
+                // Leave this request in flight until the child's own deadline expires.
+                std::future::pending::<()>().await;
+            }
             let status = match response.get("mock_http").and_then(Value::as_u64) {
                 Some(422) => "422 Unprocessable Entity",
                 Some(429) => "429 Too Many Requests",

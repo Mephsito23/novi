@@ -75,7 +75,6 @@ async fn ssh_routes_the_whole_batch_and_never_replays_on_disconnect() {
     let (out, requests) = run_with(
         dir,
         &[
-            "--yes",
             "--remote",
             "user@server -p 2202 -i ~/.ssh/test -J relay",
             "--remote-dir",
@@ -137,7 +136,7 @@ async fn ssh_routes_the_whole_batch_and_never_replays_on_disconnect() {
             && log.contains("-J relay")
     );
     assert!(!log.contains("touch"));
-    let (out, _) = run(dir, &["-p", "--yes", "-c", "next"], vec![]).await;
+    let (out, _) = run(dir, &["-p", "-c", "next"], vec![]).await;
     assert!(
         !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("--remote HOST")
     );
@@ -170,7 +169,7 @@ async fn ssh_reports_timeout_and_verifies_directory_move_versions() {
         ];
         let (out, _) = run_with(
             d,
-            &["--yes", "--remote", "user@server", "-p", "--json", "check"],
+            &["--remote", "user@server", "-p", "--json", "check"],
             vec![complete(calls), complete(vec![text("ok")])],
             |cmd| {
                 cmd.env("PATH", path);
@@ -211,7 +210,7 @@ async fn failed_ssh_resume_does_not_create_a_fork() {
     let path = ssh(dir);
     let (out, _) = run_with(
         dir,
-        &["-p", "--yes", "--remote", "user@server", "first"],
+        &["-p", "--remote", "user@server", "first"],
         vec![complete(vec![text("done")])],
         |cmd| {
             cmd.env("PATH", &path);
@@ -229,8 +228,8 @@ async fn failed_ssh_resume_does_not_create_a_fork() {
         .to_str()
         .unwrap();
     for args in [
-        vec!["-p", "--yes", "-c", "--fork", "next"],
-        vec!["-p", "--yes", "--resume", id, "--fork", "next"],
+        vec!["-p", "-c", "--fork", "next"],
+        vec!["-p", "--resume", id, "--fork", "next"],
     ] {
         let (out, _) = run(dir, &args, vec![]).await;
         assert!(
@@ -242,15 +241,7 @@ async fn failed_ssh_resume_does_not_create_a_fork() {
     fs::write(dir.join("remote/offline"), "").unwrap();
     let (out, _) = run_with(
         dir,
-        &[
-            "-p",
-            "--yes",
-            "-c",
-            "--fork",
-            "--remote",
-            "user@server",
-            "next",
-        ],
+        &["-p", "-c", "--fork", "--remote", "user@server", "next"],
         vec![],
         |cmd| {
             cmd.env("PATH", path);
@@ -291,7 +282,7 @@ async fn ssh_reads_referenced_skills_locally_but_not_project_files() {
     ];
     let (out, req) = run_with(
         &dir,
-        &["-p", "--yes", "--remote", "user@server", "/demo check"],
+        &["-p", "--remote", "user@server", "/demo check"],
         vec![complete(calls), complete(vec![text("done")])],
         |cmd| {
             cmd.env("PATH", path);
@@ -361,7 +352,7 @@ async fn ssh_without_remote_novi_uses_python_without_installing_anything() {
     ];
     let (out, requests) = run_with(
         dir,
-        &["--yes", "--remote", "user@server", "-p", "check"],
+        &["--remote", "user@server", "-p", "check"],
         vec![complete(calls), complete(vec![text("done")])],
         |cmd| {
             cmd.env("PATH", path);
@@ -451,15 +442,14 @@ async fn slash_commands_change_only_the_selected_workspace() {
 }
 
 #[tokio::test]
-async fn ssh_requires_explicit_permission_and_rejects_untrusted_options() {
+async fn ssh_rejects_untrusted_options_and_unauthorized_worker() {
     let home = tempdir().unwrap();
     let dir = home.path();
     let path = ssh(dir);
     for args in [
-        vec!["--remote", "user@server"],
-        vec!["--yes", "--remote", "user@server -o ProxyCommand=bad"],
-        vec!["--yes", "--remote", "user@server -p 0"],
-        vec!["--yes", "--remote", "user:password@server"],
+        vec!["--remote", "user@server -o ProxyCommand=bad"],
+        vec!["--remote", "user@server -p 0"],
+        vec!["--remote", "user:password@server"],
         vec!["ssh-worker"],
     ] {
         let (out, _) = run_with(dir, &args, vec![], |cmd| {

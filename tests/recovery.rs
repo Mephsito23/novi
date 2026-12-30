@@ -24,8 +24,8 @@ fn failed(code: &str, message: &str) -> Value {
         json!({"type":"response.failed","response":{"error":{"code":code,"message":message}}});
     json!(format!("data: {failure}\n\n"))
 }
-const RESUME: &[&str] = &["-c", "--yes", "next"];
-const LEGACY: &[&str] = &["--resume", "old", "--yes", "next"];
+const RESUME: &[&str] = &["-c", "next"];
+const LEGACY: &[&str] = &["--resume", "old", "next"];
 
 #[tokio::test]
 async fn stream_rejects_pending_edit_and_keeps_completed_tool_once() {
@@ -35,7 +35,7 @@ async fn stream_rejects_pending_edit_and_keeps_completed_tool_once() {
     let command = r#"cp edit "$NOVI_SESSION/transcript.json"; echo ran >> count"#;
     let (out, requests) = run(
         d,
-        &["--yes", "initial"],
+        &["initial"],
         vec![
             complete(vec![call("once", command)]),
             failed(
@@ -127,7 +127,7 @@ async fn bad_reasoning_retries_without_opaque_items_but_keeps_answers_and_tool_r
     let err = json!({"error":{"message":"Invalid encrypted reasoning item"}});
     let (out, req) = run(
         d,
-        &["--yes", "first"],
+        &["first"],
         vec![
             complete(vec![
                 reason,

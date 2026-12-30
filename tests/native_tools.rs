@@ -10,7 +10,7 @@ fn tool(id: &str, name: &str, args: Value) -> Value {
 async fn batch(dir: &Path, calls: Vec<Value>) -> Vec<String> {
     let (out, req) = run(
         dir,
-        &["--yes", "test"],
+        &["test"],
         vec![complete(calls), complete(vec![text("done")])],
     )
     .await;
@@ -236,8 +236,13 @@ async fn hooks_and_noninteractive_policy_cover_native_calls() {
     let home = tempdir().unwrap();
     let dir = home.path();
     let write = tool("a", "write", json!({"path":"bad","content":"example"}));
-    let (out, _) = run(dir, &["-p", "test"], vec![complete(vec![write.clone()])]).await;
-    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("--yes"));
+    let (out, _) = run(
+        dir,
+        &["-p", "--ask", "test"],
+        vec![complete(vec![write.clone()])],
+    )
+    .await;
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("--ask"));
     fs::write(
         dir.join(".novi/config.json"),
         r#"{"hooks":{"pre_bash":"cat > hook; exit 1"}}"#,
@@ -262,7 +267,7 @@ async fn image_follows_all_results_and_is_not_sent_to_event_stream() {
         .unwrap();
     let (out, req) = run(
         dir,
-        &["-p", "test", "--yes", "--json"],
+        &["-p", "test", "--json"],
         vec![
             complete(vec![
                 tool("a", "view_image", json!({"path":"test.png"})),

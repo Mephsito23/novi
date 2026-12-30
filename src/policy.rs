@@ -104,10 +104,39 @@ pub fn load(path: &Path) -> Result<()> {
     );
     Ok(())
 }
+// A planner/reviewer may only narrow the caller's policy. Check both advertised
+// tools and actual invocations, before the native tool leaves this task.
+pub(crate) const READ_TOOLS: &[&str] = &[
+    "read",
+    "glob",
+    "search",
+    "symbols",
+    "ast_search",
+    "view_image",
+];
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Scope {
+    ReadOnly,
+    Verify,
+    NoTools,
+}
+tokio::task_local! { pub(crate) static SCOPE: Scope; }
 pub fn active() -> bool {
-    POLICY.get().is_some()
+    SCOPE.try_with(|_| ()).is_ok() || POLICY.get().is_some()
+}
+pub(crate) fn text_only() -> bool {
+    matches!(SCOPE.try_with(|s| *s), Ok(Scope::NoTools))
 }
 pub fn allows(name: &str) -> bool {
+    let permitted = match SCOPE.try_with(|s| *s) {
+        Ok(Scope::NoTools) => false,
+        Ok(Scope::ReadOnly) => READ_TOOLS.contains(&name),
+        Ok(Scope::Verify) => READ_TOOLS.contains(&name) || name == "bash",
+        Err(_) => true,
+    };
+    if !permitted {
+        return false;
+    }
     POLICY
         .get()
         .is_none_or(|p| p.tools.get(name) == Some(&Access::Allow))

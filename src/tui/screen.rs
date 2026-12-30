@@ -110,6 +110,7 @@ enum Message {
     Prompt,
     User(std::ops::Range<usize>),
     Reply(String),
+    Notice,
 }
 #[derive(Clone, Copy)]
 enum LineKind {
@@ -125,7 +126,7 @@ impl LineKind {
             Some(Message::User(_)) if tool => Self::Prompt(ui),
             Some(Message::Prompt) => Self::Prompt(ui),
             Some(Message::User(_)) => Self::User(ui),
-            Some(Message::Reply(_)) => Self::Reply(ui),
+            Some(Message::Reply(_) | Message::Notice) => Self::Reply(ui),
             None if tool => Self::Tool(ui),
             None => Self::Plain,
         }
@@ -846,6 +847,14 @@ impl Screen {
         }
         self.width = 0;
         self.dirty = true;
+    }
+    // Keep the original lines for reflow, search and copying, without parsing Markdown.
+    pub(super) fn notice(&mut self, rendered: String) {
+        if !self.partial.is_empty() {
+            self.append("\n");
+        }
+        self.push(rendered, Some(Message::Notice));
+        self.trim_log();
     }
     pub fn reply(&mut self, raw: String) {
         if raw.is_empty() {
@@ -2197,6 +2206,24 @@ mod tests {
         }
         assert_eq!(search([line].into_iter(), 3, 12, "中文"), [(0, 10, 13, 4)]);
         assert_eq!(search([line].into_iter(), 3, 12, "abc"), [(1, 7, 9, 4)]);
+    }
+    #[test]
+    fn notice_reflows_without_losing_or_inserting_text() {
+        let mut ui = Ui::new(Default::default());
+        ui.live = true;
+        let body = "① 请确认 `webportal/app/page.tsx`。② 请确认接口来源。";
+        let text = ui.paint(Rule, " │  ") + body;
+        let line = LineKind::entry(ui, false, Some(&Message::Notice)).line(&text);
+        for width in [80, 14, 46, 120] {
+            let (rows, guide) = line.layout(width);
+            assert!(rows.iter().all(|row| clean(row).width() <= width));
+            let mut joins = vec![Some(guide.width()); rows.len()];
+            joins[0] = None;
+            assert_eq!(
+                super::super::select::selected(&rows, &joins, (0, 0), (rows.len() - 1, 150)),
+                body
+            );
+        }
     }
     #[test]
     fn cjk_punctuation() {

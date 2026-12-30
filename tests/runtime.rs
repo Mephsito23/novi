@@ -8,6 +8,23 @@ use std::{fs, io::Write};
 use tempfile::tempdir;
 
 #[tokio::test]
+async fn removed_yes_option_is_rejected_before_starting_a_session() {
+    let dir = tempdir().unwrap();
+    for args in [
+        &["--yes", "task"][..],
+        &["-p", "--yes", "task"],
+        &["acp", "--yes"],
+        &["goal", "--yes", "task"],
+    ] {
+        let (out, _) = run(dir.path(), args, vec![]).await;
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--yes"));
+    }
+    assert!(!dir.path().join(".novi/sessions").exists());
+}
+
+#[tokio::test]
 async fn bash_result_and_encrypted_reasoning_reach_the_next_request() {
     let dir = tempdir().unwrap();
     let reasoning =
@@ -19,7 +36,7 @@ async fn bash_result_and_encrypted_reasoning_reach_the_next_request() {
     first["usage"] = json!({"input_tokens":1000,"input_tokens_details":{"cached_tokens":900},"output_tokens":50});
     let (out, req) = run(
         dir.path(),
-        &["--yes", "create file"],
+        &["create file"],
         vec![first, complete(vec![text("written")])],
     )
     .await;
@@ -107,7 +124,7 @@ async fn incomplete_message_never_authorizes_the_accompanying_command() {
     partial["status"] = json!("incomplete");
     let (out, req) = run(
         dir.path(),
-        &["--yes", "task"],
+        &["task"],
         vec![
             complete(vec![partial, call("cut", "touch marker")]),
             complete(vec![text("recovered")]),
@@ -127,7 +144,7 @@ async fn max_turns_stops_after_the_last_allowed_tool_result() {
     let dir = tempdir().unwrap();
     let (out, _) = run_with(
         dir.path(),
-        &["--yes", "task"],
+        &["task"],
         vec![
             complete(vec![call("one", "echo one >> steps")]),
             complete(vec![call("two", "echo two >> steps")]),
@@ -163,7 +180,7 @@ async fn terminal_resets_budget_but_keeps_history_across_submissions() {
     terminal.write_all(b"first\nsecond\n/exit\n").unwrap();
     let (out, req) = run_with(
         dir.path(),
-        &["--yes"],
+        &[],
         vec![
             complete(vec![call("a", "echo first")]),
             complete(vec![text("answer one")]),
@@ -203,7 +220,7 @@ async fn editing_history_keeps_prefix_and_new_results_without_reloading_settings
     echo "step two summarized""#;
     let (out, req) = run(
         dir.path(),
-        &["--yes", "task"],
+        &["task"],
         vec![
             complete(vec![call("one", "echo hello > file")]),
             complete(vec![call("two", snapshot)]),
@@ -242,7 +259,7 @@ async fn rejected_image_edit_rolls_back_without_replaying_the_command() {
     let edit = r#"cp edited.json "$NOVI_SESSION/transcript.json"; echo once >> log"#;
     let (out, req) = run(
         dir.path(),
-        &["--yes", "task"],
+        &["task"],
         vec![
             complete(vec![call("image", edit)]),
             json!({"error":{"message":"invalid image"}}),
@@ -270,7 +287,7 @@ async fn unknown_tool_and_invalid_timeout_are_returned_by_call_id() {
         json!(json!({"command":"touch forbidden","timeout_s":"soon"}).to_string());
     let (out, req) = run(
         dir.path(),
-        &["--yes", "task"],
+        &["task"],
         vec![
             complete(vec![unknown, invalid, call("valid", "echo ok")]),
             complete(vec![text("done")]),
@@ -301,7 +318,7 @@ async fn api_failure_without_pending_edit_stops_without_replaying_tools() {
     let dir = tempdir().unwrap();
     let (out, _) = run(
         dir.path(),
-        &["--yes", "task"],
+        &["task"],
         vec![
             complete(vec![call("a", "echo once >> log")]),
             json!({"error":{"message":"bad request unit-secret"}}),
@@ -427,7 +444,7 @@ async fn trust_gates_instructions_and_templates_but_not_skills() {
     )
     .unwrap();
     for (args, expected) in [
-        (vec!["--yes", "/explain main"], "/explain main"),
+        (vec!["/explain main"], "/explain main"),
         (vec!["--trust-project", "/explain main"], "explain main"),
         (vec!["use /tester now"], "read-on-demand"),
     ] {
@@ -449,7 +466,7 @@ async fn trust_gates_instructions_and_templates_but_not_skills() {
     }
 }
 #[tokio::test]
-async fn hook_blocks_execution_even_with_yes() {
+async fn hook_blocks_automatic_execution() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path();
     write_config(
@@ -458,7 +475,7 @@ async fn hook_blocks_execution_even_with_yes() {
     );
     let (out, req) = run(
         dir,
-        &["--yes", "go"],
+        &["go"],
         vec![
             complete(vec![call("a", "touch forbidden")]),
             complete(vec![text("blocked")]),
@@ -520,7 +537,7 @@ async fn http_retry_is_bounded_and_does_not_replay_tools() {
     .unwrap();
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_novi"))
-        .args(["--yes", "run"])
+        .arg("run")
         .env_clear()
         .env("HOME", home.path())
         .env(
@@ -569,7 +586,7 @@ async fn trace_is_opt_in_and_omits_media_reasoning_and_keys() {
     write_config(path, json!({"trace_requests":true}));
     let (out, req) = run(
         path,
-        &["--yes", "hello"],
+        &["hello"],
         vec![
             complete(vec![
                 json!({"type":"reasoning","encrypted_content":"opaque-secret","summary":[]}),
@@ -617,7 +634,7 @@ async fn copilot_adapter_does_not_grant_permission_or_inherit_openai_credentials
     let reply = json!({"result":{"status":"completed","usage":{"input_tokens":10},"output":{"role":"assistant","content":"","tool_calls":[{"id":"one","type":"function","function":{"name":"bash","arguments":"{\"command\":\"touch forbidden\"}"}}]}}});
     fs::write(&bin,format!("#!/bin/sh\n[ -z \"$OPENAI_API_KEY\" ] && [ \"$COPILOT_GITHUB_TOKEN\" = mock ] || exit 1\ncat > \"$HOME/request\"\nprintf '%s\\n' '{reply}'\n")).unwrap();
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
-    let (out, _) = run_with(dir, &["hi"], vec![], |cmd| {
+    let (out, _) = run_with(dir, &["--ask", "hi"], vec![], |cmd| {
         cmd.env("NOVI_COPILOT_PYTHON", bin)
             .env("COPILOT_GITHUB_TOKEN", "mock");
     })
@@ -647,7 +664,7 @@ async fn transcript_local_paths_cannot_authorize_upload_in_headless_mode() {
     image::RgbImage::new(1, 1)
         .save(home.join("shot.png"))
         .unwrap();
-    let (out, _) = run(home, &["--yes", "--resume", "old", "continue"], vec![]).await;
+    let (out, _) = run(home, &["--resume", "old", "continue"], vec![]).await;
     assert!(!out.status.success() && out.stdout.is_empty());
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("image paths require terminal confirmation")
@@ -746,7 +763,7 @@ async fn hook_refusal_explains_why_without_running_or_leaking() {
     );
     let (_, r) = run(
         d,
-        &["--yes", "test"],
+        &["test"],
         vec![
             complete(vec![call("t", "touch forbidden")]),
             complete(vec![text("ok")]),
@@ -793,7 +810,7 @@ async fn herdr_context_reaches_hooks_but_not_model_commands() {
     );
     let (out, _) = run_with(
         d,
-        &["--yes", "test"],
+        &["test"],
         vec![
             complete(vec![call("t", &format!("{probe} > bash"))]),
             complete(vec![text("ok")]),
@@ -826,7 +843,7 @@ async fn hook_payloads_report_actual_process_and_turn_outcomes() {
     );
     let (out, _) = run(
         d,
-        &["--yes", "test"],
+        &["test"],
         vec![
             complete(vec![call("t", "exit 13")]),
             complete(vec![text("ok")]),
@@ -858,7 +875,7 @@ async fn local_hook_checks_original_command_even_if_it_contains_a_sensitive_labe
     );
     let (_, requests) = run(
         d,
-        &["--yes", "task"],
+        &["task"],
         vec![
             complete(vec![call("a", "TOKEN=dummy touch blocked")]),
             complete(vec![text("ok")]),
@@ -1003,7 +1020,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ping","descri
     let cmd = r#"test -z "${DEMO_VALUE+x}" && "$NOVI_BIN" mcp tools demo"#;
     let (out, req) = run_with(
         home.path(),
-        &["--yes", "inspect"],
+        &["inspect"],
         vec![
             complete(vec![call("tools", cmd)]),
             complete(vec![text("done")]),
@@ -1037,9 +1054,9 @@ async fn manual_reference_is_readable_only_on_explicit_invocation() {
     )
     .unwrap();
     for (id, args, allowed) in [
-        ("a", vec!["--yes", "/demo check"], true),
-        ("b", vec!["--yes", "-c", "again"], false),
-        ("c", vec!["--yes", "-c", "use /demo now"], true),
+        ("a", vec!["/demo check"], true),
+        ("b", vec!["-c", "again"], false),
+        ("c", vec!["-c", "use /demo now"], true),
     ] {
         if id == "c" {
             fs::write(root.join(".novi/config.json"), "{}").unwrap();
@@ -1101,7 +1118,7 @@ async fn session_read_accepts_only_discovered_skill_paths_outside_project() {
         "arguments":json!({"files":[skill,other,hidden]}).to_string()});
     let (out, req) = run_with(
         &root,
-        &["--yes", "inspect"],
+        &["inspect"],
         vec![complete(vec![read]), complete(vec![text("ok")])],
         |cmd| {
             cmd.current_dir(&repo);
@@ -1227,21 +1244,29 @@ async fn skills_command_respects_project_skills_without_model_requests() {
 }
 
 #[tokio::test]
-async fn print_dash_reads_standard_input_as_task() {
+async fn print_dash_reads_standard_input_and_runs_tools_by_default() {
     let home = tempdir().unwrap();
     let file = home.path().join("input");
     fs::write(&file, "hello\nworld\n").unwrap();
     let (out, req) = run_with(
         home.path(),
         &["-p", "-"],
-        vec![complete(vec![text("ok")])],
+        vec![
+            complete(vec![call("write", "printf done > marker")]),
+            complete(vec![text("ok")]),
+        ],
         |cmd| {
             cmd.stdin(fs::File::open(&file).unwrap());
         },
     )
     .await;
     assert_eq!(out.stdout, b"ok\n");
+    assert!(out.status.success());
     assert_eq!(common::first_task(&req[0]), "hello\nworld");
+    assert_eq!(
+        fs::read_to_string(home.path().join("marker")).unwrap(),
+        "done"
+    );
     let (out, _) = run(home.path(), &["-p", "-"], vec![]).await;
     assert!(!out.status.success() && out.stdout.is_empty());
 }
@@ -1447,7 +1472,7 @@ async fn project_context_is_editable_once_and_stays_out_of_replay() {
         r#"echo '{"items":[{"role":"user","content":"short"}]}' > "$NOVI_SESSION/transcript.json""#;
     let (out, r) = run(
         d,
-        &["--trust-project", "--yes", "task"],
+        &["--trust-project", "task"],
         vec![complete(vec![call("a", edit)]), complete(vec![text("ok")])],
     )
     .await;

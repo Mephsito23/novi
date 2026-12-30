@@ -1,0 +1,26 @@
+pkgbase = novi-bin
+	pkgdesc = Terminal coding assistant written in Rust (prebuilt)
+	pkgver = 0.1.1
+	pkgrel = 1
+	url = https://github.com/Mephsito23/novi
+	arch = x86_64
+	arch = aarch64
+	license = LicenseRef-unknown
+	depends = bash
+	depends = dbus
+	depends = glibc
+	depends = libgcc_s.so=1-64
+	depends = libcrypto.so=3-64
+	depends = libssl.so=3-64
+	optdepends = openssh: remote SSH workspaces
+	optdepends = xdg-utils: open browser login links
+	provides = novi=0.1.1
+	conflicts = novi
+	options = !strip
+	options = !debug
+	source_x86_64 = https://github.com/Mephsito23/novi/releases/download/v0.1.1/novi-v0.1.1-linux-x86_64.tar.gz
+	sha256sums_x86_64 = 8e66e17c8a531309973297353ab76ea7ddfcbe1745c51aac90ab3c13bd417117
+	source_aarch64 = https://github.com/Mephsito23/novi/releases/download/v0.1.1/novi-v0.1.1-linux-arm64.tar.gz
+	sha256sums_aarch64 = 18d75f4d2fdf6e64ef500bb9f5ed264d746e335ec38e3cff008a3af5d1199174
+
+pkgname = novi-bin

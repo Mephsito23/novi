@@ -65,8 +65,10 @@ class Novi < Formula
 end
 EOF
 
-if ! git diff --quiet -- "$formula"; then
+bash scripts/arch.sh update "$tag"
+recipes=("$formula" aur/novi-bin/PKGBUILD aur/novi-bin/.SRCINFO)
+if ! git diff --quiet -- "${recipes[@]}"; then
   git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-    commit -m "brew: update novi to $tag" -- "$formula"
+    commit -m "packaging: update Homebrew and AUR recipes to $tag" -- "${recipes[@]}"
   git push origin HEAD
 fi

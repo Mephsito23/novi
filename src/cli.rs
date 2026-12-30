@@ -1,6 +1,7 @@
 mod automation;
 mod event_log;
 pub(crate) mod events;
+mod goal;
 mod pipe;
 use serde_json::json;
 pub(crate) mod interactive;
@@ -25,15 +26,12 @@ use std::{
 #[derive(Parser)]
 #[command(
     version,
-    about = "Start a conversation with an optional first message, or use -p for one task.",
+    about = "Start a conversation or use -p for one task. Tools, including unsandboxed Bash, run automatically by default.",
     after_help = "Config: ~/.novi/config.json\nEnvironment: OPENAI_API_KEY, OPENAI_BASE_URL, NOVI_HOME, NOVI_MODEL, NOVI_MAX_TURNS\nType /help in a conversation for local commands."
 )]
 struct Cli {
-    /// Allow native tools and unsandboxed Bash even without a terminal (automatic in a terminal)
+    /// Require terminal confirmation before each tool call, including Bash
     #[arg(long)]
-    yes: bool,
-    /// Ask before each tool call, including Bash
-    #[arg(long, conflicts_with = "yes")]
     ask: bool,
     /// Run one non-interactive task (use -p - to read stdin)
     #[arg(short = 'p', long)]
@@ -44,7 +42,7 @@ struct Cli {
     #[command(flatten)]
     automation: automation::Options,
     /// Local tool allowlist and native write rules (JSON)
-    #[arg(long,requires="print",conflicts_with_all=["yes","ask","remote"])]
+    #[arg(long,requires="print",conflicts_with_all=["ask","remote"])]
     policy: Option<PathBuf>,
     /// Limit model steps for this invocation
     #[arg(long, requires = "print")]
@@ -108,15 +106,14 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Run a persistent, multi-session goal or inspect a checkpoint
+    Goal(goal::Options),
     /// List or manage saved sessions locally, without calling a model
     Sessions(Sessions),
-    /// Serve ACP v1 sessions over stdio in this directory
+    /// Serve trusted ACP clients over stdio with tools, unsandboxed Bash and client MCP servers by default
     Acp {
-        /// Allow native tools, unsandboxed Bash and client-supplied MCP servers
-        #[arg(long)]
-        yes: bool,
         /// Local allowlist, excluding client-supplied MCP servers
-        #[arg(long, conflicts_with = "yes")]
+        #[arg(long)]
         policy: Option<PathBuf>,
     },
     /// Run a read-only native tool locally without starting a session
@@ -258,8 +255,9 @@ enum Action {
     #[command(alias = "delete")]
     Rm {
         id: String,
-        #[arg(short, long)]
-        yes: bool,
+        /// Skip the session deletion confirmation
+        #[arg(short = 'y')]
+        skip_confirmation: bool,
     },
     /// Return a trashed session to the active list
     Restore { id: String },
@@ -383,10 +381,13 @@ impl Sessions {
             Action::Export { id, output, html } => export(&Session::open(&id)?, output, html)?,
             Action::Rename { id, title } => Session::open(&id)?.rename(&title.join(" "))?,
             Action::Fork { id } => println!("{}", Session::open(&id)?.fork(None)?.info.id),
-            Action::Rm { id, yes } => {
+            Action::Rm {
+                id,
+                skip_confirmation,
+            } => {
                 let session = Session::open(&id)?;
                 let id = &session.info.id;
-                if !yes {
+                if !skip_confirmation {
                     tui::line!("{}", session.info.label());
                     confirm_delete(id, terminal).await?;
                 }
@@ -463,7 +464,7 @@ async fn pick(ui: Ui, current: Option<&str>) -> Result<Option<String>> {
 struct Console {
     interactive: bool,
     ui: Ui,
-    yes: bool,
+    ask: bool,
     terminal: bool,
     max_turns: usize,
     max_cost_usd: Option<f64>,
@@ -558,7 +559,7 @@ impl Console {
         self.active = Some(Agent::new(
             session,
             config,
-            self.yes,
+            self.ask,
             self.terminal,
             self.max_turns,
             self.ui,
@@ -596,7 +597,7 @@ impl Console {
         self.effort = None;
         tui::clear();
         if let Some(connection) = connection {
-            self.ui.banner(self.yes, &connection);
+            self.ui.banner(self.ask, &connection);
         } else {
             self.ui.notice(&format!(
                 "New session {} · empty context; previous session kept",
@@ -759,6 +760,7 @@ impl Console {
         let arg = arg.trim();
         match cmd {
             "/help" => tui::help(self.ui),
+            "/goal" => Box::pin(goal::interactive(self, arg)).await?,
             "/mcp" => interactive::mcp(arg).await?,
             "/remote" => tui::work(true, self.remote(arg)).await?,
             "/login" | "/logout" => {
@@ -999,7 +1001,7 @@ impl Console {
         let cmd = task[if private { 2 } else { 1 }..].trim();
         ensure!(!cmd.is_empty(), "expected a shell command");
         let remote = self.workspace().filter(|w| w.active);
-        if !self.yes {
+        if self.ask {
             ensure!(
                 crate::bash::confirm(cmd, 120, !private, remote).await?,
                 "Bash denied; command not run"
@@ -1041,7 +1043,7 @@ impl Console {
         let agent = self.active.as_mut().context("missing agent")?;
         let mut task = task.to_owned();
         loop {
-            let turn = agent.submit(&task, &draft);
+            let turn = agent.submit(draft.submission(&task));
             #[cfg(unix)]
             let turn = Box::pin(self.broker.during(turn));
             turn.await?;
@@ -1136,7 +1138,9 @@ pub async fn run() -> Result<()> {
     let mut options = std::mem::take(&mut args.automation);
     let task_frame = options.control && (args.task.is_empty() || args.task == ["-"]);
     options.task_frame = task_frame;
-    let handle_term = print || (args.command.is_none() && !io::stdin().is_terminal());
+    let handle_term = print
+        || matches!(args.command, Some(Command::Goal(_)))
+        || (args.command.is_none() && !io::stdin().is_terminal());
     // Don't carry the entire conversation future through the JSON event wrapper.
     let task = interruptible(
         handle_term,
@@ -1170,7 +1174,6 @@ async fn execute(args: Cli) -> Result<()> {
     if let Some(command) = args.command {
         ensure!(
             !args.print
-                && !args.yes
                 && !args.ask
                 && !args.fork
                 && !args.cont
@@ -1205,7 +1208,7 @@ async fn execute(args: Cli) -> Result<()> {
                     "features":{"non_interactive":true,"resume":true,"fork":true,"streaming":true,
                                 "acp":true,"tool_permissions":true,"tool_output_streaming":true,
                                 "graceful_sigterm":cfg!(unix),"events":true,"control":true,"heartbeat":true,"run_limits":true,
-                                "control_ack":true,"event_log_limits":true,"text_replace":true},
+                                "control_ack":true,"goals":true,"goal_supervisor":true,"event_log_limits":true,"text_replace":true},
                     "tools":crate::agent::tools::specs().as_array().into_iter().flatten().map(|v|&v["name"]).collect::<Vec<_>>()
                 })
             ),
@@ -1228,12 +1231,13 @@ async fn execute(args: Cli) -> Result<()> {
                     print!("{}", project.skill_list());
                 }
             }
+            Command::Goal(options) => return Box::pin(options.run()).await,
             Command::Sessions(sessions) => return sessions.run(terminal).await,
-            Command::Acp { yes, policy } => {
+            Command::Acp { policy } => {
                 if let Some(path) = policy {
                     crate::policy::load(&path).context("invalid policy")?;
                 }
-                return crate::acp::run(yes, max_turns()?).await;
+                return crate::acp::run(max_turns()?).await;
             }
             Command::Tool(tool) => return tool.run(),
             Command::Mcp(mcp) => return mcp.run().await,
@@ -1356,10 +1360,6 @@ async fn execute(args: Cli) -> Result<()> {
         !args.fork || args.cont || args.resume.is_some(),
         "--fork requires --resume or -c"
     );
-    ensure!(
-        terminal || args.remote.is_none() || args.yes,
-        "--remote requires --yes without a terminal"
-    );
     if let Some(path) = &args.policy {
         crate::policy::load(path).context("invalid policy")?;
     }
@@ -1392,14 +1392,13 @@ async fn conversation(
     ui: Ui,
     label: &str,
 ) -> Result<()> {
-    let yes = args.yes || crate::policy::active() || (terminal && !args.ask);
     if tui::active() {
         let connection = if args.cont || args.resume.is_some() {
             Overrides::default().label(args.model.as_deref())?
         } else {
             args.overrides.label(args.model.as_deref())?
         };
-        ui.banner(yes, &connection);
+        ui.banner(args.ask, &connection);
         if connection.ends_with(" · no key")
             && io::stdout().is_terminal()
             && args.task.is_empty()
@@ -1420,7 +1419,7 @@ async fn conversation(
         model: args.model,
         effort: None,
         ui,
-        yes,
+        ask: args.ask,
         terminal,
         max_turns,
         max_cost_usd: args.max_cost_usd,
@@ -1483,7 +1482,7 @@ async fn conversation(
     } else {
         ensure!(
             terminal || !saved.is_some_and(|w| w.active),
-            "resuming an SSH workspace without a terminal requires --remote HOST --yes"
+            "resuming an SSH workspace without a terminal requires --remote HOST"
         );
         None
     };

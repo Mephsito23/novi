@@ -68,7 +68,7 @@ impl Conversation {
                 draft.context(invalid("Invalid prompt content"))?,
         };
         let result = events::acp(async {
-            let turn = agent.submit(&text, &draft);
+            let turn = agent.submit(draft.submission(&text));
             #[cfg(unix)]
             let turn = self.broker.during(turn);
             tokio::select! {
@@ -89,15 +89,8 @@ impl Conversation {
             };
             agent.session.recover()?;
             wire::buffered(async { CURRENT.with(|out| out.interrupt(denial.is_some())) }).await??;
-            if let Some(reason) = denial {
-                bail!(RpcError(
-                    -32000,
-                    match reason {
-                        Denied::Policy => "Tool not run: denied by policy",
-                        Denied::Disabled(_) =>
-                            "Tool execution disabled. Start novi acp --yes only for a trusted client and project",
-                    }
-                ))
+            if denial.is_some() {
+                bail!(RpcError(-32000, "Tool not run: denied by policy"))
             }
         }
         let reason = match result {
@@ -124,7 +117,7 @@ struct Server {
     idle: HashMap<String, Box<Conversation>>,
     busy: HashMap<String, Pending>,
     turns: FuturesUnordered<Turn>,
-    yes: bool,
+    client_mcp: bool,
     max_turns: usize,
 }
 impl Server {
@@ -152,8 +145,8 @@ impl Server {
             None => &[],
         };
         ensure!(
-            servers.is_empty() || (self.yes && cfg!(unix)),
-            invalid("Client MCP servers require novi acp --yes on Unix")
+            servers.is_empty() || self.client_mcp,
+            invalid("Client MCP servers require Unix and are unavailable with --policy")
         );
         let mut project = Project::load(false)?;
         #[cfg(unix)]
@@ -204,12 +197,12 @@ impl Server {
             session.initialize()?;
         }
         let id = session.info.id.clone();
-        let (yes, max_turns) = (self.yes || crate::policy::active(), self.max_turns);
+        let max_turns = self.max_turns;
         let build = move || {
             Agent::new(
                 session,
                 cfg,
-                yes,
+                false,
                 false,
                 max_turns,
                 Ui::new(Default::default()),
@@ -275,7 +268,7 @@ impl Server {
                 "agentCapabilities": {
                     "loadSession": true,
                     "promptCapabilities": {"image":true,"embeddedContext":true},
-                    "mcpCapabilities": {"http":self.yes && cfg!(unix),"sse":false}
+                    "mcpCapabilities": {"http":self.client_mcp,"sse":false}
                 },
                 "authMethods": []
             })));
@@ -433,13 +426,13 @@ impl Server {
         Ok(())
     }
 }
-pub async fn run(yes: bool, max_turns: usize) -> Result<()> {
+pub async fn run(max_turns: usize) -> Result<()> {
     let server = Server {
         initialized: false,
         idle: HashMap::new(),
         busy: HashMap::new(),
         turns: FuturesUnordered::new(),
-        yes,
+        client_mcp: cfg!(unix) && !crate::policy::active(),
         max_turns,
     };
     wire::run(server.serve()).await

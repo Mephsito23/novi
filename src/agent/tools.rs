@@ -33,7 +33,7 @@ impl std::fmt::Display for Denied {
             Self::Policy => f.write_str("tool denied by policy; nothing was run"),
             Self::Disabled(label) => write!(
                 f,
-                "{label} requires terminal confirmation or --yes; nothing was run"
+                "{label} requires terminal confirmation with --ask; nothing was run"
             ),
         }
     }
@@ -343,6 +343,9 @@ pub(crate) struct Output {
     notes: String,
     image: Option<String>,
     versions: Versions,
+    // In-process observers pair outcomes with the already redacted arguments by index.
+    #[serde(skip)]
+    reads: Vec<&'static str>,
     #[serde(skip)]
     change: Option<files::Change>,
 }
@@ -568,8 +571,9 @@ impl Agent {
         steered: &[usize],
         remaining: &mut usize,
     ) -> Result<()> {
+        ensure!(!crate::policy::text_only(), Denied::Policy);
         self.session.checkpoint(&turn.items, &[], None)?;
-        crate::tui::consume_steered(steered, &mut self.turn_skills);
+        self.acknowledge_steering(steered);
         let mut images = Vec::new();
         for &index in &turn.calls {
             let call = &turn.items[index];
@@ -706,7 +710,7 @@ impl Agent {
                 eprintln!("bash: {:?}", display.description);
             }
         }
-        if !self.yes {
+        if self.ask {
             ensure!(self.terminal, Denied::Disabled(label.to_owned()));
             let allowed = if name == "bash" {
                 bash::confirm(&command, timeout, true, remote.as_ref()).await?
@@ -840,6 +844,7 @@ impl Agent {
                     {
                         change = None;
                     }
+                    events::read_results(&result.reads);
                     self.versions.extend(result.versions);
                     if let Some(url) = result.image {
                         images.push((
@@ -852,7 +857,12 @@ impl Agent {
                     }
                     (result.text, 0)
                 }
-                Err(err) => (format!("{name}: {err:#}"), 1),
+                Err(err) => {
+                    if let Some(failure) = err.downcast_ref::<files::ReadFailure>() {
+                        events::read_results(&failure.outcomes);
+                    }
+                    (format!("{name}: {err:#}"), 1)
+                }
             };
             let safe = bash::redact_output(&text);
             (

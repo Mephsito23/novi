@@ -17,13 +17,13 @@ struct Peer {
     dir: tempfile::TempDir,
 }
 impl Peer {
-    async fn start(yes: bool) -> Self {
-        Self::with_limit(yes, 20).await
+    async fn start() -> Self {
+        Self::with_limit(20).await
     }
-    async fn with_limit(yes: bool, max_turns: usize) -> Self {
+    async fn with_limit(max_turns: usize) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let model = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (child, lines) = Self::spawn(&dir, &model, yes, max_turns);
+        let (child, lines) = Self::spawn(&dir, &model, max_turns);
         Self {
             child,
             lines,
@@ -34,14 +34,11 @@ impl Peer {
     fn spawn(
         dir: &tempfile::TempDir,
         model: &TcpListener,
-        yes: bool,
         max_turns: usize,
     ) -> (Child, Lines<BufReader<ChildStdout>>) {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_novi"));
         cmd.arg("acp");
-        if yes {
-            cmd.arg("--yes");
-        } else if dir.path().join("policy.json").is_file() {
+        if dir.path().join("policy.json").is_file() {
             cmd.args(["--policy", "policy.json"]);
         }
         let mut child = cmd
@@ -74,7 +71,7 @@ impl Peer {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("config.json"), cfg.to_string()).unwrap();
     }
-    async fn restart(&mut self, yes: bool) {
+    async fn restart(&mut self) -> Value {
         self.child.stdin.take();
         assert!(
             timeout(Duration::from_secs(5), self.child.wait())
@@ -83,8 +80,8 @@ impl Peer {
                 .unwrap()
                 .success()
         );
-        (self.child, self.lines) = Self::spawn(&self.dir, &self.model, yes, 20);
-        self.init().await;
+        (self.child, self.lines) = Self::spawn(&self.dir, &self.model, 20);
+        self.init().await
     }
     async fn send(&mut self, id: i32, method: &str, params: Value) {
         let mut msg = json!({"jsonrpc":"2.0","method":method,"params":params});
@@ -172,13 +169,13 @@ async fn respond(mut socket: TcpStream, items: Vec<Value>) {
 
 #[tokio::test]
 async fn policy_does_not_authorize_client_servers_or_unlisted_calls() {
-    let mut p = Peer::start(false).await;
+    let mut p = Peer::start().await;
     std::fs::write(
         p.dir.path().join("policy.json"),
         r#"{"tools":{"mkdir":"allow"}}"#,
     )
     .unwrap();
-    p.restart(false).await;
+    p.restart().await;
     p.send(7,"session/new",json!({"cwd":p.dir.path(),"mcpServers":[{"name":"host","command":"touch","args":["denied"],"env":[]}]})).await;
     assert_eq!(p.recv().await["error"]["code"], -32602);
     let sid = p.open(json!([])).await;
@@ -210,7 +207,7 @@ async fn policy_does_not_authorize_client_servers_or_unlisted_calls() {
 
 #[tokio::test]
 async fn idle_session_can_switch_model_and_release_its_lock() {
-    let mut p = Peer::start(false).await;
+    let mut p = Peer::start().await;
     p.init().await;
     let sid = p.open(json!([])).await;
     p.send(
@@ -234,7 +231,7 @@ async fn idle_session_can_switch_model_and_release_its_lock() {
 
 #[tokio::test]
 async fn validation_and_multimodal_replay() {
-    let mut p = Peer::start(false).await;
+    let mut p = Peer::start().await;
     p.child
         .stdin
         .as_mut()
@@ -283,7 +280,7 @@ async fn validation_and_multimodal_replay() {
     assert_eq!(result["result"]["stopReason"], "end_turn");
     assert_eq!(updates.len(), 2);
     assert_eq!(updates[0]["sessionUpdate"], "agent_thought_chunk");
-    p.restart(false).await;
+    p.restart().await;
     p.send(
         6,
         "session/load",
@@ -310,7 +307,7 @@ fn assert_shell_gone(p: &Peer) {
 #[cfg(unix)]
 #[tokio::test]
 async fn blocked_history_does_not_delay_another_sessions_cancellation() {
-    let mut p = Peer::start(true).await;
+    let mut p = Peer::start().await;
     p.init().await;
     let history = p.open(json!([])).await;
     let active = p.open(json!([])).await;
@@ -376,7 +373,7 @@ async fn blocked_history_does_not_delay_another_sessions_cancellation() {
 
 #[tokio::test]
 async fn streamed_prefix_is_completed_once_and_matches_replay() {
-    let mut p = Peer::start(false).await;
+    let mut p = Peer::start().await;
     p.init().await;
     let sid = p.open(json!([])).await;
     p.prompt(3, &sid).await;
@@ -412,7 +409,7 @@ async fn sigint_preserves_unknown_cost_across_restart() {
         sys::signal::{Signal, kill},
         unistd::Pid,
     };
-    let mut p = Peer::start(false).await;
+    let mut p = Peer::start().await;
     p.configure(json!({"max_cost_usd":1.0}));
     p.init().await;
     let sid = p.open(json!([])).await;
@@ -431,7 +428,7 @@ async fn sigint_preserves_unknown_cost_across_restart() {
             .unwrap();
     assert_eq!(info["status"], "interrupted");
     assert!(info["cost_usd"].is_null());
-    (p.child, p.lines) = Peer::spawn(&p.dir, &p.model, false, 20);
+    (p.child, p.lines) = Peer::spawn(&p.dir, &p.model, 20);
     p.init().await;
     p.send(
         4,
@@ -459,7 +456,7 @@ async fn image_preparation_can_be_cancelled_before_sending() {
         )
         .unwrap();
     let image = json!({"type":"image", "mimeType":"image/png", "data":BASE64_STANDARD.encode(png)});
-    let mut p = Peer::start(false).await;
+    let mut p = Peer::start().await;
     p.init().await;
     let sid = p.open(json!([])).await;
     let other = p.open(json!([])).await;
@@ -489,7 +486,7 @@ async fn image_preparation_can_be_cancelled_before_sending() {
 
 #[tokio::test]
 async fn cancelled_generation_invalidates_a_capped_budget() {
-    let mut p = Peer::start(false).await;
+    let mut p = Peer::start().await;
     p.configure(json!({"max_cost_usd":1.0}));
     p.init().await;
     let sid = p.open(json!([])).await;
@@ -518,7 +515,7 @@ async fn cancelled_generation_invalidates_a_capped_budget() {
 
 #[tokio::test]
 async fn failed_reload_preserves_the_previous_session() {
-    let mut p = Peer::start(false).await;
+    let mut p = Peer::start().await;
     p.init().await;
     let sid = p.open(json!([])).await;
     p.configure(json!({"max_cost_usd":-1}));
@@ -552,7 +549,7 @@ async fn failed_reload_preserves_the_previous_session() {
 
 #[tokio::test]
 async fn concurrent_prompts_and_targeted_cancellation() {
-    let mut p = Peer::start(true).await;
+    let mut p = Peer::start().await;
     p.init().await;
     p.configure(json!({"max_cost_usd":1.0}));
     let a = p.open(json!([])).await;
@@ -602,7 +599,7 @@ async fn concurrent_prompts_and_targeted_cancellation() {
 #[cfg(unix)]
 #[tokio::test]
 async fn concurrent_same_name_servers_remain_isolated() {
-    let mut p = Peer::start(true).await;
+    let mut p = Peer::start().await;
     p.init().await;
     let spec = |answer: &str| {
         json!([{"name":"same","command":"/bin/sh","args":["-c",format!(r#"read init
@@ -652,9 +649,10 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"content":[{{"type":"text","t
 }
 
 #[tokio::test]
-async fn partial_stream_can_be_cancelled_and_tools_require_authorization() {
-    let mut p = Peer::start(false).await;
-    assert_eq!(p.init().await["mcpCapabilities"]["http"], false);
+async fn partial_stream_can_be_cancelled_and_policy_still_applies() {
+    let mut p = Peer::start().await;
+    std::fs::write(p.dir.path().join("policy.json"), r#"{"tools":{}}"#).unwrap();
+    assert_eq!(p.restart().await["mcpCapabilities"]["http"], false);
     p.send(7,"session/new",json!({"cwd":p.dir.path(),"mcpServers":[{"name":"host","command":"touch","args":["denied"],"env":[]}]})).await;
     assert_eq!(p.recv().await["error"]["code"], -32602);
     let sid = p.open(json!([])).await;
@@ -687,7 +685,7 @@ async fn partial_stream_can_be_cancelled_and_tools_require_authorization() {
 #[cfg(unix)]
 #[tokio::test]
 async fn mcp_preserves_identifiers_while_redacting_settings_and_secrets() {
-    let mut p = Peer::start(true).await;
+    let mut p = Peer::start().await;
     p.init().await;
     let server = r#"read init
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}'
@@ -717,7 +715,7 @@ read more"#;
 #[cfg(unix)]
 #[tokio::test]
 async fn client_mcp_is_literal_private_and_replaced_on_reload() {
-    let mut p = Peer::start(true).await;
+    let mut p = Peer::start().await;
     assert_eq!(
         p.init().await["mcpCapabilities"],
         json!({"http":true,"sse":false})
@@ -788,7 +786,7 @@ read more"#;
         assert!(!saved.contains("hidden-value") && !saved.contains("cookie-value"));
     }
     // A fresh process must use the new binding even when the server name is unchanged.
-    p.restart(true).await;
+    p.restart().await;
     let mut rebound = spec;
     rebound["args"][1] = script.replace("from-host", "from-replacement").into();
     p.send(
@@ -817,7 +815,7 @@ read more"#;
     respond(sock, vec![text("done")]).await;
     assert_eq!(p.reply(7).await.0["result"]["stopReason"], "end_turn");
 
-    p.restart(true).await;
+    p.restart().await;
     p.configure(json!({"mcp_servers":{"host":{"command":"touch","args":["wrong-host"]}}}));
     p.send(
         4,
@@ -856,7 +854,7 @@ read more"#;
 #[tokio::test]
 async fn cancelling_http_mcp_disconnects_the_active_request() {
     use tokio::io::AsyncReadExt;
-    let mut p = Peer::start(true).await;
+    let mut p = Peer::start().await;
     p.init().await;
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", http.local_addr().unwrap());
@@ -898,7 +896,7 @@ async fn cancelling_http_mcp_disconnects_the_active_request() {
 
 #[tokio::test]
 async fn stop_reasons_distinguish_refusal_and_turn_limit() {
-    let mut p = Peer::with_limit(true, 1).await;
+    let mut p = Peer::with_limit(1).await;
     p.init().await;
     let sid = p.open(json!([])).await;
     p.prompt(3, &sid).await;
@@ -916,7 +914,7 @@ async fn stop_reasons_distinguish_refusal_and_turn_limit() {
 
 #[tokio::test]
 async fn eof_recovers_an_unfinished_turn_and_oversize_frames_stop_the_server() {
-    let mut p = Peer::start(false).await;
+    let mut p = Peer::start().await;
     p.init().await;
     let sid = p.open(json!([])).await;
     p.prompt(3, &sid).await;
@@ -929,7 +927,7 @@ async fn eof_recovers_an_unfinished_turn_and_oversize_frames_stop_the_server() {
         "interrupted"
     );
     p.close().await;
-    let mut p = Peer::start(false).await;
+    let mut p = Peer::start().await;
     let mut line = vec![b'x'; 16 * 1024 * 1024 + 1];
     line.push(b'\n');
     p.child

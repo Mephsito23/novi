@@ -19,10 +19,14 @@ fn pty() -> nix::pty::OpenptyResult {
 }
 
 fn pty_rows(ws_row: u16) -> nix::pty::OpenptyResult {
+    pty_size(ws_row, 80)
+}
+
+fn pty_size(ws_row: u16, ws_col: u16) -> nix::pty::OpenptyResult {
     openpty(
         Some(&Winsize {
             ws_row,
-            ws_col: 80,
+            ws_col,
             ws_xpixel: 0,
             ws_ypixel: 0,
         }),
@@ -452,6 +456,440 @@ async fn session_start_hook_runs_before_input_and_only_once_per_session() {
 }
 
 #[tokio::test]
+async fn goal_decline_then_confirm_and_return_to_original_chat() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    let project = dir.join("project");
+    fs::create_dir(&project).unwrap();
+    let p = pty_rows(38);
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "original task\r"),
+            ("Done in", "/goal skip\r"),
+            ("Run independent", "n\r"),
+            ("cancelled", "/goal save result\r"),
+            ("Run independent", "y\r"),
+            ("final milestone accepted", "continue original\r"),
+            ("chat resumed", "\x04"),
+        ],
+    );
+    let long = format!("{}hidden-report-tail", "这是很长的规划摘要。".repeat(68));
+    let plan = serde_json::json!({"outcome":"plan","summary":long,"tasks":["save result"]});
+    let replies = vec![
+        complete(vec![text("first answer")]),
+        complete(vec![text(&plan.to_string())]),
+        complete(vec![call("a", "echo ok > result")]),
+        complete(vec![text("Saved result")]),
+        complete(vec![text(r#"{"outcome":"done","summary":"saved"}"#)]),
+        complete(vec![
+            serde_json::json!({"type":"function_call","name":"read","call_id":"r","arguments":"{\"path\":\"result\"}"}),
+        ]),
+        complete(vec![text(
+            r#"{"outcome":"approved","summary":"final milestone accepted"}"#,
+        )]),
+        complete(vec![text("chat resumed")]),
+    ];
+    let (o, r) = run_with(dir, &[], replies, |cmd| {
+        cmd.current_dir(project)
+            .env("TERM", "xterm")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    assert!(o.status.success(), "{log}");
+    let last = r.last().unwrap()["input"].to_string();
+    assert!(last.contains("original task") && !last.contains("save result"));
+    assert!(common::first_task(&r[2]).contains("hidden-report-tail"));
+    assert!(r[4].get("tools").is_none());
+    assert!(r[4]["input"].to_string().contains("Reformat only"));
+    assert!(
+        !log.contains("hidden-report-tail"),
+        "intermediate report filled the log"
+    );
+    assert!(!log.contains("Local command running"));
+    assert!(log.contains("1 milestone planned"));
+    assert!(
+        !last_screen(&log)
+            .lines()
+            .rev()
+            .take(3)
+            .any(|s| s.contains("Goal"))
+    );
+}
+
+#[tokio::test]
+async fn goal_verify_wraps_full_milestone_and_report() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    let project = dir.join("project");
+    fs::create_dir(&project).unwrap();
+    let p = pty_size(38, 60);
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "/goal verify\r"),
+            ("Run independent", "y\r"),
+            ("audit complete", "\x04"),
+        ],
+    );
+    let title = "P0.1 核实 Git 与工程基线。成功执行 git status --short --branch、git rev-parse HEAD、跟踪文件盘点、暂存及未暂存差异检查。\n补查未跟踪文件和测试清单。";
+    let summary = "核验结果：已核对分支、提交、暂存和未暂存差异，并检查所有未跟踪文件。\n最后一项：未修改工作区。";
+    let plan = serde_json::json!({"outcome":"plan","summary":"inventory","tasks":[{"title":title,"kind":"verify"}]});
+    let done = serde_json::json!({"outcome":"done","summary":summary});
+    let replies = vec![
+        complete(vec![text(&plan.to_string())]),
+        complete(vec![call("inspect", "pwd")]),
+        complete(vec![text(&done.to_string())]),
+        complete(vec![
+            serde_json::json!({"type":"function_call","name":"glob","call_id":"audit","arguments":"{\"pattern\":\"*\"}"}),
+        ]),
+        complete(vec![text(
+            r#"{"outcome":"approved","summary":"audit complete"}"#,
+        )]),
+    ];
+    let (out, _) = run_with(dir, &[], replies, |cmd| {
+        cmd.current_dir(project)
+            .env("TERM", "xterm")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let frame = last_screen(&reader.join().unwrap());
+    assert!(
+        out.status.success() && frame.contains("Verify #1"),
+        "{frame}"
+    );
+    let body: String = frame
+        .lines()
+        .filter_map(|line| line.strip_prefix(" │  "))
+        .collect();
+    for text in [title, summary] {
+        assert!(body.contains(&text.replace('\n', "")), "{frame}");
+    }
+    assert!(
+        frame.contains("│  补查未跟踪文件") && frame.contains("│  最后一项"),
+        "{frame}"
+    );
+}
+
+#[tokio::test]
+async fn goal_status_shows_failed_controller_check_and_returns_to_chat() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    let project = dir.join("project");
+    fs::create_dir(&project).unwrap();
+    let (out, _) = run_with(
+        dir,
+        &[
+            "goal",
+            "save",
+            "--check",
+            "echo check-failed; exit 1",
+            "--max-stagnation",
+            "1",
+        ],
+        vec![
+            complete(vec![text(
+                r#"{"outcome":"plan","summary":"plan","tasks":["save"]}"#,
+            )]),
+            complete(vec![call("save", "echo ok > result")]),
+            complete(vec![text(r#"{"outcome":"done","summary":"saved"}"#)]),
+        ],
+        |cmd| {
+            cmd.current_dir(&project);
+        },
+    )
+    .await;
+    assert!(!out.status.success());
+    let id = fs::read_dir(dir.join(".novi/goals"))
+        .unwrap()
+        .flatten()
+        .find(|e| e.path().join("state.json").exists())
+        .unwrap()
+        .file_name();
+    let p = pty_rows(24);
+    let reader = interact(
+        p.master,
+        &[
+            (
+                "Ask novi anything",
+                &format!("/goal status {}\r", id.to_str().unwrap()),
+            ),
+            ("check-failed", "new question\r"),
+            ("back in chat", "\x04"),
+        ],
+    );
+    let (out, r) = run_with(
+        dir,
+        &[],
+        vec![complete(vec![text("back in chat")])],
+        |cmd| {
+            cmd.current_dir(project)
+                .env("TERM", "xterm")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(
+        out.status.success() && log.contains("Controller check failed"),
+        "{log}"
+    );
+    assert_eq!(common::first_task(&r[0]), "new question");
+}
+
+#[tokio::test]
+async fn goal_budget_limit_restores_normal_chat() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    fs::create_dir(dir.join("project")).unwrap();
+    fs::create_dir(dir.join(".novi")).unwrap();
+    fs::write(dir.join(".novi/config.json"), r#"{"max_cost_usd":0.01}"#).unwrap();
+    let p = pty_rows(24);
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "/goal test budget\r"),
+            ("Run independent", "y\r"),
+            ("max_cost_usd", "new question\r"),
+            ("back in chat", "\x04"),
+        ],
+    );
+    let (out, r) = run_with(
+        dir,
+        &[],
+        vec![
+            complete(vec![text("Partial plan")]),
+            complete(vec![text("back in chat")]),
+        ],
+        |cmd| {
+            cmd.current_dir(dir.join("project"))
+                .env("TERM", "xterm")
+                .stdin(p.slave.try_clone().unwrap())
+                .stderr(p.slave);
+        },
+    )
+    .await;
+    let log = reader.join().unwrap();
+    assert!(out.status.success() && log.contains("BudgetLimit"), "{log}");
+    assert_eq!(common::first_task(&r[1]), "new question");
+    assert!(
+        !last_screen(&log)
+            .lines()
+            .rev()
+            .take(3)
+            .any(|s| s.contains("Goal"))
+    );
+}
+
+#[tokio::test]
+async fn goal_blocked_shows_one_actionable_notice_and_preserves_full_reason() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    let project = dir.join("project");
+    fs::create_dir(&project).unwrap();
+    let p = pty_rows(32);
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "/goal migrate\r"),
+            ("Run independent", "y\r"),
+            ("/goal status ", "\x04"),
+        ],
+    );
+    let reason = format!(
+        "P0-02 当前仓库没有可直接开发的正式前端。\n请确认交付目录。{}\n② 请确认接口来源。",
+        "原工程仅作只读参考。".repeat(36)
+    );
+    let blocked = serde_json::json!({"outcome":"blocked", "summary":reason});
+    let replies = vec![
+        complete(vec![text(
+            r#"{"outcome":"plan","summary":"plan","tasks":["confirm target"]}"#,
+        )]),
+        complete(vec![text(
+            r#"{"outcome":"blocked","summary":"need target"}"#,
+        )]),
+        complete(vec![text(&blocked.to_string())]),
+    ];
+    let (out, _) = run_with(dir, &[], replies, |cmd| {
+        cmd.current_dir(project)
+            .env("TERM", "xterm")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    let frame = last_screen(&log);
+    assert!(out.status.success() && out.stdout.is_empty(), "{frame}");
+    assert!(!log.contains("novi: blocked:"), "{frame}");
+    let body: String = frame
+        .lines()
+        .filter_map(|line| line.strip_prefix(" │  "))
+        .skip_while(|line| !line.starts_with("P0-02"))
+        .collect();
+    assert_eq!(body, reason.replace('\n', ""), "{frame}");
+    assert_eq!(frame.matches("Goal blocked").count(), 1, "{frame}");
+    assert!(
+        frame.contains("0/1 done") && frame.contains("3 sessions"),
+        "{frame}"
+    );
+    assert!(
+        frame.contains("P0-02") && frame.contains("请确认交付目录"),
+        "{frame}"
+    );
+    let state = fs::read_dir(dir.join(".novi/goals"))
+        .unwrap()
+        .flatten()
+        .find_map(|e| fs::read(e.path().join("state.json")).ok())
+        .unwrap();
+    let s: serde_json::Value = serde_json::from_slice(&state).unwrap();
+    let id = s["id"].as_str().unwrap();
+    assert!(
+        frame.contains(&format!("/goal status {id}"))
+            && frame.contains(&format!("/goal resume {id}")),
+        "{frame}"
+    );
+    assert_eq!(s["status"], "blocked");
+    assert_eq!(s["history"][2]["phase"], "replanner");
+    assert_eq!(s["history"][2]["summary"], reason);
+}
+
+#[tokio::test]
+async fn goal_blocked_before_planning_fits_a_small_terminal() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    let project = dir.join("project");
+    fs::create_dir(&project).unwrap();
+    let p = pty_size(15, 46);
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "/goal plan\r"),
+            ("Run independent", "y\r"),
+            ("/goal resume ", "\x1b[5~"),
+            ("End for latest", "\x1b[F"),
+            ("/goal resume ", "\x04"),
+        ],
+    );
+    let reason = format!(
+        "请确认交付范围。\n{}\n② 请确认接口来源。",
+        "原工程仅作只读参考。".repeat(20)
+    );
+    let blocked = serde_json::json!({"outcome":"blocked", "summary":reason});
+    let replies = vec![
+        complete(vec![text(
+            r#"{"outcome":"blocked","summary":"need scope"}"#,
+        )]),
+        complete(vec![text(&blocked.to_string())]),
+    ];
+    let (out, _) = run_with(dir, &[], replies, |cmd| {
+        cmd.current_dir(project)
+            .env("TERM", "xterm")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    let frame = last_screen(&log);
+    assert!(
+        out.status.success() && log.contains("Goal blocked"),
+        "{frame}"
+    );
+    assert!(
+        log.contains("2 sessions ·") && !log.contains("0/0 done"),
+        "{frame}"
+    );
+    assert!(log.contains("请确认交付范围。"), "{frame}");
+    assert!(frame.contains("② 请确认接口来源。"), "{frame}");
+    assert!(
+        frame.contains("│  /goal status ") && frame.contains("╰─ /goal resume "),
+        "{frame}"
+    );
+}
+
+#[tokio::test]
+async fn goal_escape_interrupts_worker_and_restores_input() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    let project = dir.join("project");
+    fs::create_dir(&project).unwrap();
+    let p = pty_rows(13);
+    let reader = interact(
+        p.master,
+        &[
+            ("Ask novi anything", "/goal long task\r"),
+            ("Run independent", "y\r"),
+            ("sleep 30", "\x1b[5~"),
+            ("End for latest", "\x1b"),
+            ("Interrupted", "new question\r"),
+            ("back in chat", "\x04"),
+        ],
+    );
+    let replies = vec![
+        complete(vec![text(
+            r#"{"outcome":"plan","summary":"plan","tasks":["do work"]}"#,
+        )]),
+        complete(vec![
+            serde_json::json!({"type":"function_call","name":"write","call_id":"save","arguments":"{\"path\":\"result\",\"content\":\"ok\"}"}),
+            call("wait", "sleep 30"),
+        ]),
+        complete(vec![text("back in chat")]),
+    ];
+    let (o, r) = run_with(dir, &[], replies, |cmd| {
+        cmd.current_dir(project)
+            .env("TERM", "xterm")
+            .stdin(p.slave.try_clone().unwrap())
+            .stderr(p.slave);
+    })
+    .await;
+    let log = reader.join().unwrap();
+    assert!(o.status.success(), "{log}");
+    assert_eq!(common::first_task(&r[2]), "new question");
+    let at = log.find("End for latest").unwrap();
+    let viewed = last_screen(&log[..at + log[at..].find("\x1b[?2026l").unwrap()]);
+    let bar = viewed
+        .lines()
+        .rev()
+        .take(3)
+        .find(|line| line.contains("Goal"))
+        .unwrap_or_else(|| panic!("missing pinned goal status: {viewed}"));
+    assert!(
+        bar.contains("Worker #1")
+            && bar.contains("0/1 done")
+            && bar.contains("2/32")
+            && bar.contains("$0.02"),
+        "{viewed}"
+    );
+    assert!(!viewed.contains("enter queues") && !viewed.contains("Local command running"));
+    assert!(
+        viewed.contains("do work") && viewed.contains("Esc to interrupt"),
+        "{viewed}"
+    );
+    assert_eq!(viewed.matches("$0.").count(), 1, "{viewed}");
+    assert!(
+        !last_screen(&log)
+            .lines()
+            .rev()
+            .take(3)
+            .any(|s| s.contains("Goal"))
+    );
+    let state = fs::read_dir(dir.join(".novi/goals"))
+        .unwrap()
+        .flatten()
+        .find_map(|e| fs::read(e.path().join("state.json")).ok())
+        .unwrap();
+    let s = serde_json::from_slice::<serde_json::Value>(&state).unwrap();
+    assert_eq!(s["status"], "interrupted");
+    assert_eq!(
+        s["history"][1]["evidence"]["changed"],
+        serde_json::json!(["result"])
+    );
+}
+
+#[tokio::test]
 async fn new_session_restores_welcome_and_separates_first_message() {
     let home = tempdir().unwrap();
     let p = pty();
@@ -657,7 +1095,7 @@ async fn stopping_a_running_command_keeps_the_editor_and_does_not_replay_it() {
     );
     let (out, req) = run_with(
         home.path(),
-        &["--yes"],
+        &[],
         vec![
             complete(vec![
                 call("a", "echo once >> marker; sleep 60"),
@@ -869,7 +1307,7 @@ async fn status_separates_request_cache_from_session_totals_and_keeps_rankings_i
     answer["usage"]["input_tokens_details"] = serde_json::json!({"cached_tokens":106487});
     let (out, _) = common::run(
         dir,
-        &["--yes", "go"],
+        &["go"],
         vec![complete(vec![call("one", "echo ok")]), answer],
     )
     .await;
@@ -1224,7 +1662,7 @@ async fn click_command_tail_toggles_only_that_group_without_rerunning_it() {
     );
     let (out, _) = run_with(
         home.path(),
-        &["--yes"],
+        &[],
         vec![
             complete(vec![call("a", "echo other-command")]),
             complete(vec![text("next"), call("b", "bash job")]),
@@ -1304,7 +1742,7 @@ wait_for finish
     );
     let (out, _) = run_with(
         home.path(),
-        &["--yes"],
+        &[],
         vec![
             complete(vec![call("a", "bash job")]),
             complete(vec![text("done")]),
@@ -1358,7 +1796,7 @@ async fn consecutive_calls_switch_the_open_preview_before_output_or_reply() {
     );
     let (out, _) = run_with(
         home.path(),
-        &["--yes"],
+        &[],
         vec![
             complete(vec![call("one", "bash first"), call("two", "bash second")]),
             complete(vec![text("done")]),
@@ -1415,7 +1853,7 @@ async fn streaming_previews_only_the_latest_tool_until_the_next_command() {
     };
     let (out, _) = run_with(
         home.path(),
-        &["--yes"],
+        &[],
         vec![
             complete(vec![call("one", "printf 'first-%02d\\n' {1..20}")]),
             stream("first reply"),
@@ -1612,7 +2050,7 @@ async fn drag_at_tool_window_edge_scrolls_and_copies_only_source_text() {
     );
     let (out, _) = run_with(
         home.path(),
-        &["--yes"],
+        &[],
         vec![complete(vec![read]), complete(vec![text("done")])],
         |cmd| {
             cmd.env("TERM", "xterm-256color")
@@ -1651,7 +2089,7 @@ async fn ctrl_o_toggles_only_the_latest_bounded_preview() {
     );
     let (out, _) = run_with(
         home.path(),
-        &["--yes"],
+        &[],
         vec![
             complete(vec![call("one", "echo earlier-output")]),
             complete(vec![text("first reply")]),
@@ -1693,7 +2131,7 @@ async fn click_opens_a_bounded_tool_window_and_wheel_scrolls_only_its_contents()
     );
     let (out, _) = run_with(
         home.path(),
-        &["--yes"],
+        &[],
         vec![
             complete(vec![call("a", "printf 'detail-%02d\\n' {1..30}")]),
             complete(vec![text("done")]),
@@ -1735,10 +2173,10 @@ async fn native_tools_show_targets_without_shell_prompts_and_replay_the_same() {
     for resume in [false, true] {
         let p = pty();
         let (args, responses, trigger) = if resume {
-            (vec!["--yes", "-c"], vec![], "Ask novi anything")
+            (vec!["-c"], vec![], "Ask novi anything")
         } else {
             (
-                vec!["--yes"],
+                vec![],
                 vec![
                     complete(vec![read.clone(), write.clone()]),
                     complete(vec![text("done")]),
@@ -1792,7 +2230,7 @@ async fn nested_arrow_functions_do_not_block_tool_preview_or_reply() {
         &[("Ask novi anything", "go\r"), ("Done in", "\x04")],
     );
     let responses = vec![complete(vec![read]), complete(vec![text(&reply)])];
-    let (out, requests) = run_with(home.path(), &["--yes"], responses, |cmd| {
+    let (out, requests) = run_with(home.path(), &[], responses, |cmd| {
         cmd.env("TERM", "xterm-256color")
             .stdin(p.slave.try_clone().unwrap())
             .stderr(p.slave);
@@ -1835,8 +2273,8 @@ async fn expanded_code_and_edits_keep_their_colors_on_replay() {
             ]
         };
         let reader = interact(p.master, &script);
-        let args = if resume { ["-c"] } else { ["--yes"] };
-        let (out, _) = run_with(dir, &args, std::mem::take(&mut responses), |cmd| {
+        let args: &[&str] = if resume { &["-c"] } else { &[] };
+        let (out, _) = run_with(dir, args, std::mem::take(&mut responses), |cmd| {
             cmd.env("TERM", "xterm-256color")
                 .stdin(p.slave.try_clone().unwrap())
                 .stderr(p.slave);
@@ -1897,7 +2335,7 @@ async fn tool_batches_expand_and_collapse_together() {
     .into();
     let (out, _) = run_with(
         home.path(),
-        &["--yes"],
+        &[],
         vec![
             complete(vec![
                 call("a", "echo first-body"),
@@ -1951,7 +2389,6 @@ async fn esc_keeps_visible_text_but_never_executes_incomplete_call() {
         ],
     );
     let child = Command::new(env!("CARGO_BIN_EXE_novi"))
-        .arg("--yes")
         .env_clear()
         .env("TERM", "xterm-256color")
         .env("HOME", home.path())
@@ -2155,7 +2592,7 @@ async fn finished_shell_output_stays_bounded_including_wrapped_lines_and_replay(
     .unwrap();
     for (args, keys) in [
         (
-            vec!["--yes"],
+            vec![],
             vec![
                 ("Ask novi anything", "!!bash wide\r"),
                 ("Ask novi anything", "!bash job\r"),
@@ -2183,7 +2620,7 @@ async fn finished_shell_output_stays_bounded_including_wrapped_lines_and_replay(
             rows.contains("result-18") && !rows.contains("result-10"),
             "{rows}"
         );
-        assert_eq!(screen.contains("end-wide"), args == ["--yes"]);
+        assert_eq!(screen.contains("end-wide"), args.is_empty());
         assert!(!rows.contains("start-wide"));
         assert!(!history.contains("result-") && !history.contains("end-wide"));
     }
@@ -2242,7 +2679,7 @@ sleep 60
         } else {
             vec![complete(vec![call("a", "bash job")])]
         };
-        let (out, _) = run_with(home.path(), &["--yes"], responses, |cmd| {
+        let (out, _) = run_with(home.path(), &[], responses, |cmd| {
             cmd.env("TERM", "xterm-256color")
                 .stdin(p.slave.try_clone().unwrap())
                 .stderr(p.slave);
@@ -2313,7 +2750,7 @@ async fn folded_command_appears_once_and_keeps_the_newest_output() {
         );
         let (out, _) = run_with(
             home.path(),
-            &["--yes"],
+            &[],
             vec![complete(vec![call("preview", "bash preview-job")])],
             |cmd| {
                 cmd.env("TERM", "xterm-256color")
@@ -2361,7 +2798,7 @@ async fn live_tail_after_capture_limit_can_be_cancelled_before_exit() {
     );
     fs::write(home.join("job"),"printf '%050000d\\n' 0; echo API_KEY=hide-this-value; echo live-tail-ready; sleep 60; touch forbidden").unwrap();
     let command = "bash job";
-    let (out,_)=run_with(home,&["--yes"],vec![complete(vec![serde_json::json!({"type":"function_call","name":"bash","arguments":serde_json::json!({"command":command,"timeout_s":5}).to_string(),"call_id":"a"})])],|cmd|{cmd.env("TERM","xterm").stdin(p.slave.try_clone().unwrap()).stderr(p.slave);}).await;
+    let (out,_)=run_with(home,&[],vec![complete(vec![serde_json::json!({"type":"function_call","name":"bash","arguments":serde_json::json!({"command":command,"timeout_s":5}).to_string(),"call_id":"a"})])],|cmd|{cmd.env("TERM","xterm").stdin(p.slave.try_clone().unwrap()).stderr(p.slave);}).await;
     let log = reader.join().unwrap();
     assert!(out.status.success(), "{log}");
     assert!(!home.join("forbidden").exists());
@@ -3048,7 +3485,7 @@ async fn references_in_code_and_literal_shell_input_do_not_run_or_attach() {
             ("Done in", "\x04"),
         ],
     );
-    let (out, req) = run_with(dir, &["--yes"], vec![complete(vec![text("ok")])], |cmd| {
+    let (out, req) = run_with(dir, &[], vec![complete(vec![text("ok")])], |cmd| {
         cmd.env("TERM", "xterm")
             .stdin(p.slave.try_clone().unwrap())
             .stderr(p.slave);
@@ -3229,7 +3666,7 @@ async fn busy_editor_keeps_draft_then_double_ctrl_d_stops_process_group() {
     );
     let (out, _) = run_with(
         dir,
-        &["--yes"],
+        &[],
         vec![complete(vec![call("slow", "sleep 6; touch forbidden")])],
         |cmd| {
             cmd.env("TERM", "xterm")
@@ -3305,7 +3742,7 @@ async fn escaped_project_image_is_rejected_without_an_upload() {
             ("Done in", "\x04"),
         ],
     );
-    let (out, req) = run_with(dir, &["--yes"], vec![complete(vec![text("ok")])], |cmd| {
+    let (out, req) = run_with(dir, &[], vec![complete(vec![text("ok")])], |cmd| {
         cmd.current_dir(&root)
             .env("TERM", "xterm")
             .stdin(p.slave.try_clone().unwrap())
@@ -4065,7 +4502,7 @@ async fn first_message_uses_interactive_dispatch() {
         } else {
             vec![]
         };
-        let (out, requests) = run_with(home.path(), &["--yes", first], replies, |cmd| {
+        let (out, requests) = run_with(home.path(), &[first], replies, |cmd| {
             cmd.env("TERM", "xterm")
                 .stdin(p.slave.try_clone().unwrap())
                 .stdout(p.slave.try_clone().unwrap())
@@ -4156,7 +4593,7 @@ async fn queued_templates_and_skills_are_expanded_once() {
     );
     let (out, req) = run_with(
         dir,
-        &["--yes"],
+        &[],
         vec![
             complete(vec![call(
                 "a",
@@ -4217,7 +4654,7 @@ async fn resumed_tools_expand_full_redacted_capture_only() {
     .unwrap();
     let (out, req) = common::run(
         dir,
-        &["--yes", "run"],
+        &["run"],
         vec![
             complete(vec![call("read", "bash job")]),
             complete(vec![text("ok")]),
@@ -4313,7 +4750,7 @@ async fn carriage_return_refreshes_before_newline_and_can_be_stopped() {
             ("Interrupted", "\x04"),
         ],
     );
-    let (out, _) = run_with(dir.path(), &["--yes"], vec![], |cmd| {
+    let (out, _) = run_with(dir.path(), &[], vec![], |cmd| {
         cmd.env("TERM", "xterm")
             .stdin(p.slave.try_clone().unwrap())
             .stderr(p.slave);
@@ -4401,7 +4838,7 @@ echo 'fresh-skill' > "$HOME/.novi/skills/newskill/SKILL.md"
     );
     let (out, req) = run_with(
         home.path(),
-        &["--yes"],
+        &[],
         vec![
             complete(vec![text("first result")]),
             complete(vec![text("second result")]),
@@ -4489,12 +4926,8 @@ async fn compaction_notices_replay_without_requesting_another_summary() {
 async fn noninteractive_shell_prefix_remains_model_input() {
     let home = tempdir().unwrap();
     let task = "!!touch should-not-run";
-    let (out, req) = common::run(
-        home.path(),
-        &["--yes", "-p", task],
-        vec![complete(vec![text("ok")])],
-    )
-    .await;
+    let (out, req) =
+        common::run(home.path(), &["-p", task], vec![complete(vec![text("ok")])]).await;
     assert!(out.status.success() && !home.path().join("should-not-run").exists());
     assert_eq!(common::first_task(&req[0]), task);
 }
@@ -4545,7 +4978,7 @@ async fn expanding_a_silent_process_recovers_output_before_the_tail() {
     );
     let (out, _) = run_with(
         tmp.path(),
-        &["--yes"],
+        &[],
         vec![complete(vec![call("a", "bash job")])],
         |c| {
             c.env("TERM", "xterm")
@@ -4620,7 +5053,7 @@ async fn recalled_commands_exclude_private_shell_login_and_other_directories() {
             ("--trust-project", "\x04"),
         ],
     );
-    let (out, _) = run_with(home, &["--yes"], vec![], |c| {
+    let (out, _) = run_with(home, &[], vec![], |c| {
         c.env("TERM", "xterm")
             .stdin(p.slave.try_clone().unwrap())
             .stderr(p.slave);
@@ -5771,7 +6204,7 @@ async fn edit_animation_holds_following_reply_until_skipped() {
     edit["usage"]["input_tokens"] = serde_json::json!(6800);
     let (out, _) = run_with(
         d,
-        &["--yes"],
+        &[],
         vec![edit, complete(vec![text("after-animation")])],
         |cmd| {
             cmd.env("TERM", "xterm")

@@ -452,7 +452,7 @@ impl Ui {
         })
     }
 
-    pub fn banner(self, yes: bool, connection: &str) {
+    pub fn banner(self, ask: bool, connection: &str) {
         let (w, h) = size();
         let path = env::current_dir().unwrap_or_default();
         let path = env::var_os("HOME")
@@ -474,10 +474,10 @@ impl Ui {
         {
             folder = format!("…/{}", single(&name.to_string_lossy()));
         }
-        let tools = if yes {
-            self.paint(Warn, "Tools · auto-approved")
-        } else {
+        let tools = if ask {
             self.paint(Dim, "Tools · ask before running")
+        } else {
+            self.paint(Warn, "Tools · auto-approved")
         };
         // Use the spacer above the connection for the model and provider if needed.
         let connection = single(connection);
@@ -614,6 +614,10 @@ impl Ui {
     }
 
     pub fn receipt(self, info: &Info, elapsed: Duration, context: Option<u64>) {
+        // Goal Mode reports the controller's verdict, not the end of each model turn.
+        if crate::tui::goal::active() {
+            return;
+        }
         if crate::tui::active() {
             let note = format!("✓ Done in {:.1}s", elapsed.as_secs_f64());
             let _ = crate::tui::write(&self.tui_receipt(&note));

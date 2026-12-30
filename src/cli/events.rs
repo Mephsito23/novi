@@ -26,8 +26,29 @@ struct Output {
 }
 tokio::task_local! { static OUTPUT: RefCell<Output>; }
 
+// In-process consumers receive the same redacted events without opening stdout.
+type Observer = Box<dyn Fn(&Value) -> io::Result<()>>;
+tokio::task_local! { static CAPTURE: Observer; }
+pub(super) async fn capture(
+    observe: impl Fn(&Value) -> io::Result<()> + 'static,
+    task: impl Future<Output = Result<()>>,
+) -> Result<Value> {
+    CAPTURE
+        .scope(
+            Box::new(observe),
+            OUTPUT.scope(RefCell::default(), async {
+                task.await?;
+                Ok(OUTPUT.with(|o| o.take().result))
+            }),
+        )
+        .await
+}
+
 pub fn active() -> bool {
     OUTPUT.try_with(|_| ()).is_ok()
+}
+pub fn shared_budget() -> bool {
+    active() && !crate::acp::active()
 }
 pub fn reasoning() -> bool {
     OUTPUT.try_with(|o| o.borrow().reasoning).unwrap_or(false)
@@ -35,6 +56,9 @@ pub fn reasoning() -> bool {
 fn write(event: &Value) -> io::Result<()> {
     if crate::acp::active() {
         return crate::acp::event(event);
+    }
+    if let Ok(delivery) = CAPTURE.try_with(|observe| observe(event)) {
+        return delivery;
     }
     automation::write(event)
 }
@@ -147,7 +171,9 @@ pub fn session(session: &Session, model: &Model, resumed: bool) -> Result<()> {
     if !active() {
         return Ok(());
     }
-    automation::bind(session)?;
+    if CAPTURE.try_with(|_| ()).is_err() {
+        automation::bind(session)?;
+    }
     let reasoning = crate::config::thinking()? != "off";
     let dir = &session.transcript.dir;
     OUTPUT.with(|o| {
@@ -289,6 +315,11 @@ fn update_tool(f: impl FnOnce(&mut Value)) {
             f(t)
         }
     });
+}
+pub fn read_results(outcomes: &[&str]) {
+    if !outcomes.is_empty() && CAPTURE.try_with(|_| ()).is_ok() {
+        update_tool(|t| t["read_results"] = json!(outcomes));
+    }
 }
 pub fn tool_denied() {
     update_tool(|t| t["status"] = "denied".into());

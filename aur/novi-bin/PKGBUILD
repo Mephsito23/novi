@@ -1,0 +1,23 @@
+pkgname=novi-bin
+pkgver=0.1.1
+pkgrel=1
+pkgdesc='Terminal coding assistant written in Rust (prebuilt)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/Mephsito23/novi'
+# The bundled MIT notices cover third-party code, not novi as a whole.
+license=('LicenseRef-unknown')
+depends=('bash' 'dbus' 'glibc' 'libgcc_s.so=1-64' 'libcrypto.so=3-64' 'libssl.so=3-64')
+optdepends=('openssh: remote SSH workspaces'
+            'xdg-utils: open browser login links')
+provides=("novi=$pkgver")
+conflicts=('novi')
+options=('!strip' '!debug')
+source_x86_64=("$url/releases/download/v$pkgver/novi-v$pkgver-linux-x86_64.tar.gz")
+source_aarch64=("$url/releases/download/v$pkgver/novi-v$pkgver-linux-arm64.tar.gz")
+sha256sums_x86_64=('8e66e17c8a531309973297353ab76ea7ddfcbe1745c51aac90ab3c13bd417117')
+sha256sums_aarch64=('18d75f4d2fdf6e64ef500bb9f5ed264d746e335ec38e3cff008a3af5d1199174')
+
+package() {
+    install -Dm755 novi "$pkgdir/usr/bin/novi"
+    install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE-FreeHand LICENSE-pi-mono
+}

@@ -21,7 +21,7 @@ async fn protocol(anth: bool, cut: bool, reject_reasoning: bool) {
     let route = if anth { "messages" } else { "chat/completions" };
     let model = if anth { "mock" } else { "deepseek-v4-pro" };
     let child = Command::new(env!("CARGO_BIN_EXE_novi"))
-        .args(["--yes", "--model", model, "-p", "--json", "run"])
+        .args(["--model", model, "-p", "--json", "run"])
         .env_clear()
         .current_dir(dir)
         .env("HOME", dir)
@@ -369,7 +369,6 @@ async fn check_keepalive(limit: usize) {
         .env("SOURCE_A", "token-a")
         .current_dir(root)
         .args([
-            "--yes",
             "-p",
             "--json",
             "--max-turns",
@@ -824,7 +823,7 @@ async fn chat_remembers_rejected_usage_option_without_replaying_tools() {
     let (out, req) = probe(
         d,
         &listener,
-        &["-p", "test", "--yes", "--json"],
+        &["-p", "test", "--json"],
         vec![(400, rejection), (200, tool), (200, done)],
     )
     .await;
@@ -899,7 +898,7 @@ async fn mistral_maps_both_sides_without_collision() {
     let (out, req) = probe(
         d,
         &listener,
-        &["-p", "--yes", "test"],
+        &["-p", "test"],
         vec![(200, first), (200, done)],
     )
     .await;
@@ -954,7 +953,7 @@ async fn anthropic_compaction_keeps_tools_without_reusing_old_thinking() {
     let (out, requests) = probe(
         root,
         &server,
-        &["-p", "--yes", &"x".repeat(4000)],
+        &["-p", &"x".repeat(4000)],
         vec![
             (200, tool),
             (200, reply("checkpoint")),

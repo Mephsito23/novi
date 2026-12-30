@@ -1,0 +1,189 @@
+//! The request boundary owns transport retries and acceptance of a model response.
+use super::{
+    Agent, budget::input_tokens, context::Compacted, output::Output, progress::Progress,
+    recovery::Repairs,
+};
+use crate::{
+    bash,
+    cli::events,
+    config::Provider,
+    model::{self, Delta, Response, Turn, cache::Cache},
+    transcript::message,
+};
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, time::Instant};
+
+#[derive(Default)]
+pub(super) struct Requests {
+    ongoing: BTreeMap<String, Value>,
+    repaired: Repairs,
+    forced: Option<Compacted>,
+}
+
+pub(super) struct Step {
+    pub turn: Turn,
+    pub output: Output,
+    pub status: String,
+    pub steered: Vec<usize>,
+    pub cache: Option<Cache>,
+}
+
+impl Requests {
+    // A forced replacement already contains the input for this attempt.
+    pub fn accepts_followups(&self) -> bool {
+        self.forced.is_none()
+    }
+
+    pub async fn next(
+        &mut self,
+        agent: &mut Agent,
+        remaining: &mut usize,
+        progress: Option<&mut Progress>,
+    ) -> Result<Option<Step>> {
+        let before = *remaining;
+        let mut compacted = match self.forced.take() {
+            Some(items) => Some(items),
+            None => agent.compact(false, remaining).await?,
+        };
+        // Anthropic signs thinking against the pre-compaction prefix.
+        if compacted.is_some() && agent.model.config.provider == Provider::Anthropic {
+            self.ongoing.clear();
+        }
+        let summary_requested = *remaining < before;
+        agent.check_budget()?;
+        if let Some(note) = progress.and_then(|p| p.note(Instant::now())) {
+            let item = message("developer", note);
+            if let Some(summary) = &mut compacted {
+                summary.items.push(item);
+            } else {
+                agent.session.append(vec![item])?;
+            }
+        }
+        let replacement = compacted.as_ref().map(|summary| summary.items.as_slice());
+        let (mut response, mut output) = match agent
+            .request_step(replacement, &mut self.ongoing, remaining)
+            .await
+        {
+            Ok(step) => step,
+            Err(e) => {
+                self.forced = self
+                    .repaired
+                    .recover(
+                        agent,
+                        e,
+                        compacted.is_some(),
+                        summary_requested,
+                        remaining,
+                        &mut self.ongoing,
+                    )
+                    .await?;
+                return Ok(None);
+            }
+        };
+        crate::tui::committed();
+        let used = input_tokens(&response.usage);
+        let generated = response.usage["output_tokens"].as_u64();
+        agent.record_context(used, &response.usage, replacement);
+        // digest also needs these indices to recognize in-stream user messages.
+        let steered = response.steered.clone();
+        for usage in &response.prior_usage {
+            agent.account(usage);
+        }
+        let status = agent.account(&response.usage);
+        agent.refresh_usage();
+        agent.session.save_info()?;
+        output.finish_stream(agent, &response)?;
+        let cache = response.cache.take();
+        let turn = match response.digest(&mut agent.seen) {
+            Ok(turn) => turn,
+            Err(err) if events::active() => {
+                events::step_usage(used, generated)?;
+                if err.is::<model::Refusal>() {
+                    return Err(err);
+                }
+                bail!(agent.model.redact(bash::redact_output(&err.to_string())));
+            }
+            Err(err) => return Err(err),
+        };
+        output.complete(&agent.model, &turn)?;
+        events::step_usage(used, generated)?;
+        agent.accept_context(compacted, used)?;
+        Ok(Some(Step {
+            turn,
+            output,
+            status,
+            steered,
+            cache,
+        }))
+    }
+}
+
+impl Agent {
+    async fn request_step(
+        &mut self,
+        compacted: Option<&[Value]>,
+        ongoing: &mut BTreeMap<String, Value>,
+        remaining: &mut usize,
+    ) -> Result<(Response, Output)> {
+        self.model.config.authorize().await?;
+        self.session.info.turns = self.session.info.turns.saturating_add(1);
+        crate::tui::session_status(&self.session.info, &self.model.config);
+        *remaining -= 1;
+        events::usage(&self.session.info);
+        events::emit(json!({"type":"model_call","turn":self.session.info.turns}))?;
+        let input = compacted.unwrap_or_else(|| self.session.transcript.items());
+        let mut retries = model::Retries::default();
+        loop {
+            let mut output = Output::new(self.ui, self.model.config.stream);
+            let activity = self.ui.activity("Thinking");
+            let before_send = *remaining;
+            let request = self.model.call(input, ongoing, remaining, |model, delta| {
+                if matches!(delta, Delta::Text(_)) {
+                    activity.stop();
+                }
+                Ok(output.push(model, delta)?)
+            });
+            let result = activity
+                .wait(
+                    self.session
+                        .info
+                        .during_request(&self.session.transcript.dir, request),
+                )
+                .await;
+            self.session.info.turns = self
+                .session
+                .info
+                .turns
+                .saturating_add((before_send - *remaining) as u64);
+            let err = match result {
+                Ok(response) => return Ok((response, output)),
+                Err(err) => err,
+            };
+            if err.is::<model::stream::Interrupted>() {
+                self.refresh_usage();
+                if self.cost_limited() {
+                    output.close();
+                    return Err(err.context(
+                        "Stream interrupted · cost unknown, cannot enforce max_cost_usd",
+                    ));
+                }
+                if output.published() {
+                    output.close();
+                    return Err(
+                        err.context("Stream interrupted after text was emitted · not replayed")
+                    );
+                }
+            }
+            if compacted.is_some()
+                || *remaining == 0
+                || !retries.backoff(&err, &self.model, self.ui).await?
+            {
+                output.close();
+                return Err(err);
+            }
+            *remaining -= 1;
+            self.session.info.turns = self.session.info.turns.saturating_add(1);
+        }
+    }
+}
